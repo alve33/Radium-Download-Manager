@@ -42,9 +42,12 @@ public class WindowCapture {
 
 Add-Type -TypeDefinition $cSource -ReferencedAssemblies System.Drawing
 
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$radiumBin = Join-Path $repoRoot 'dist\Radium.exe'
+
 $p = Get-Process -Name 'radium','Radium' -ErrorAction SilentlyContinue
 if (-not $p) {
-    $p = Start-Process -FilePath 'c:\Users\sayed\Downloads\Radium\dist\Radium.exe' -PassThru
+    $p = Start-Process -FilePath $radiumBin -PassThru
     Start-Sleep -Seconds 2
 }
 
@@ -53,6 +56,6 @@ if ($hwnd -eq [IntPtr]::Zero) {
     $hwnd = [WindowCapture]::FindWindowW($null, "Radium Download Manager")
 }
 
-$outPath = 'C:\Users\sayed\.gemini\antigravity\brain\2edbb647-4e27-4c7b-aa5c-bbf101ff3796\live_app_capture_v2.png'
+$outPath = if ($args.Count -gt 0) { $args[0] } else { Join-Path $repoRoot 'dist\live_app_capture.png' }
 [WindowCapture]::Capture($hwnd, $outPath)
 Write-Output "Captured to: $outPath"

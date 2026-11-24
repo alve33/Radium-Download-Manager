@@ -81,9 +81,16 @@ def find_window(cls):
 subprocess.run(['powershell', '-Command', "Stop-Process -Name 'radium','Radium' -Force -ErrorAction SilentlyContinue"], capture_output=True)
 time.sleep(0.5)
 
-proc = subprocess.Popen([r'C:\Users\sayed\Downloads\Radium\dist\Radium.exe'])
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+RADIUM_BIN = ROOT / 'dist' / 'Radium.exe'
+OUT_PATH = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'dist' / 'live_app_capture.png'
+
+proc = subprocess.Popen([str(RADIUM_BIN)])
 time.sleep(2.0)
 hwnd = find_window('Radium_MainWindowClass')
 print('Found hwnd:', hwnd)
 if hwnd:
-    capture_window(hwnd, r'C:\Users\sayed\.gemini\antigravity\brain\2edbb647-4e27-4c7b-aa5c-bbf101ff3796\live_app_capture_v3.png')
+    capture_window(hwnd, str(OUT_PATH))
