@@ -105,6 +105,23 @@ async function refreshNativeCaptureSettings(force = false) {
   return captureSettingsPromise;
 }
 
+function safeTabsQuery(queryInfo) {
+  return new Promise((resolve) => {
+    if (typeof chrome === "undefined" || !chrome.tabs || typeof chrome.tabs.query !== "function") {
+      resolve([]);
+      return;
+    }
+    try {
+      chrome.tabs.query(queryInfo, (tabs) => {
+        if (typeof chrome !== "undefined" && chrome.runtime) void chrome.runtime.lastError;
+        resolve(Array.isArray(tabs) ? tabs : []);
+      });
+    } catch (_) {
+      resolve([]);
+    }
+  });
+}
+
 function getStorageStore(customStore = null) {
   if (customStore) return customStore;
   if (typeof chrome !== "undefined" && chrome.storage) {
@@ -345,6 +362,35 @@ function updateTabDocument(tabId, url) {
     }
   }
   G.tabUrlMap.set(tabId, url);
+  // Adopt any orphan candidates captured under tabId -1 (e.g. from worker/pre-registration requests) matching this tab's URL/origin
+  const orphanList = G.cacheData.get(-1);
+  if (Array.isArray(orphanList) && orphanList.length > 0) {
+    let tabOrigin = "";
+    try { tabOrigin = new URL(url).origin; } catch (_) {}
+    let adoptedAny = false;
+    for (let i = orphanList.length - 1; i >= 0; --i) {
+      const c = orphanList[i];
+      const candRef = (c && (c.tabUrl || (c.headers && (c.headers.Referer || c.headers.referer)))) || "";
+      if (!candRef) continue;
+      let candOrigin = "";
+      try { candOrigin = new URL(candRef).origin; } catch (_) {}
+      if (candRef === url || url.startsWith(candRef) || (tabOrigin && candOrigin && tabOrigin === candOrigin)) {
+        orphanList.splice(i, 1);
+        c.tabId = tabId;
+        c.tabUrl = url;
+        addOrDeduplicateMediaCandidate(tabId, c);
+        adoptedAny = true;
+      }
+    }
+    if (orphanList.length === 0) {
+      G.cacheData.delete(-1);
+    }
+    if (adoptedAny) {
+      updateTabBadge(tabId);
+      persistSessionState().catch(() => {});
+      notifyPopupMediaUpdated(tabId);
+    }
+  }
   return previousUrl !== url;
 }
 
@@ -737,16 +783,35 @@ async function probeMediaSize(tabId, candidate, fetchImpl = (typeof fetch === "f
   return probe;
 }
 
-function resolveEffectiveTabId(details) {
+function resolveEffectiveTabId(details, reqHeaders = null) {
   if (details && typeof details.tabId === "number" && details.tabId > 0) {
     return details.tabId;
   }
-  const sourceUrl = (details && (details.documentUrl || details.initiator)) || "";
-  if (sourceUrl) {
+  const refHeader = reqHeaders && (reqHeaders.Referer || reqHeaders.referer);
+  const sources = [
+    details && details.documentUrl,
+    refHeader,
+    details && details.initiator
+  ].filter(s => typeof s === "string" && s.length > 0 && !s.startsWith("chrome-extension:"));
+
+  for (const sourceUrl of sources) {
     for (const [tid, turl] of G.tabUrlMap.entries()) {
-      if (turl && (turl === sourceUrl || turl.startsWith(sourceUrl))) {
+      if (tid > 0 && turl && (turl === sourceUrl || turl.startsWith(sourceUrl))) {
         return tid;
       }
+    }
+  }
+  for (const sourceUrl of sources) {
+    let sourceOrigin = "";
+    try { sourceOrigin = new URL(sourceUrl).origin; } catch (_) {}
+    if (!sourceOrigin) continue;
+    for (const [tid, turl] of G.tabUrlMap.entries()) {
+      if (tid <= 0 || !turl) continue;
+      try {
+        if (new URL(turl).origin === sourceOrigin) {
+          return tid;
+        }
+      } catch (_) {}
     }
   }
   return (details && typeof details.tabId === "number") ? details.tabId : 0;
@@ -777,7 +842,7 @@ function onBeforeSendHeadersHandler(details) {
     G.requestMetaMap.set(details.requestId, Object.assign(prev, {
       initialUrl: prev.initialUrl || details.url,
       currentUrl: details.url,
-      tabId: resolveEffectiveTabId(details),
+      tabId: resolveEffectiveTabId(details, captured),
       headers: captured,
       timestamp: Date.now()
     }));
@@ -790,9 +855,9 @@ function onBeforeSendHeadersHandler(details) {
 // 2. Inspect incoming response headers to track redirects, attachment downloads, and media resources
 function onHeadersReceivedHandler(details) {
   if (!details || !details.url) return null;
-  const effectiveTabId = resolveEffectiveTabId(details);
   const hmap = parseResponseHeaderMap(details.responseHeaders);
   const reqHeaders = Object.assign({}, G.requestHeadersMap.get(details.requestId) || {});
+  const effectiveTabId = resolveEffectiveTabId(details, reqHeaders);
   const tabUrl = G.tabUrlMap.get(effectiveTabId) || details.documentUrl || details.initiator || details.url;
   if (!reqHeaders.Referer && !reqHeaders.referer && tabUrl && !tabUrl.startsWith("chrome-extension:")) {
     reqHeaders.Referer = tabUrl;
@@ -1190,7 +1255,7 @@ async function transferBlobToRadium(tabId, blobUrl, filename, mime, correlationI
       if (blobUrl && (blobUrl.startsWith("blob:http://") || blobUrl.startsWith("blob:https://"))) {
         const origin = new URL(blobUrl.replace(/^blob:/i, "")).origin;
         if (origin && origin !== "null") {
-          const originTabs = await new Promise(r => chrome.tabs.query({ url: origin + "/*" }, r));
+          const originTabs = await safeTabsQuery({ url: origin + "/*" });
           if (Array.isArray(originTabs) && originTabs.length > 0) {
             const activeOriginTab = originTabs.find(t => t.active) || originTabs[0];
             if (activeOriginTab && activeOriginTab.id > 0) {
@@ -1200,7 +1265,7 @@ async function transferBlobToRadium(tabId, blobUrl, filename, mime, correlationI
         }
       }
       if (resolvedTabId <= 0) {
-        const activeTabs = await new Promise(r => chrome.tabs.query({ active: true, lastFocusedWindow: true }, r));
+        const activeTabs = await safeTabsQuery({ active: true, lastFocusedWindow: true });
         if (Array.isArray(activeTabs) && activeTabs[0] && activeTabs[0].id > 0) {
           resolvedTabId = activeTabs[0].id;
         }
@@ -1327,7 +1392,7 @@ async function onDownloadCreatedHandler(
   const isBlob = targetUrl.startsWith("blob:");
   const isData = targetUrl.startsWith("data:");
   const isInternal = downloadItem.byExtensionId || targetUrl.startsWith("chrome-extension:") || targetUrl.startsWith("chrome:") || targetUrl.startsWith("brave:");
-  const isWebBlob = targetUrl.startsWith("blob:http://") || targetUrl.startsWith("blob:https://");
+  const isWebBlob = targetUrl.startsWith("blob:http://") || targetUrl.startsWith("blob:https://") || targetUrl.startsWith("blob:null/");
 
   // 3. Extension-internal URLs must stay in browser memory without disrupting user gestures.
   if (isInternal) {
@@ -1407,7 +1472,7 @@ async function onDownloadCreatedHandler(
         if (origin && origin !== "null") originPattern = origin + "/*";
       } catch (_) {}
       if (originPattern) {
-        const originTabs = await new Promise(r => chrome.tabs.query({ url: originPattern }, r));
+        const originTabs = await safeTabsQuery({ url: originPattern });
         if (Array.isArray(originTabs) && originTabs.length > 0) {
           const activeOriginTab = originTabs.find(t => t.active) || originTabs[0];
           if (activeOriginTab && activeOriginTab.id > 0) {
@@ -1416,7 +1481,7 @@ async function onDownloadCreatedHandler(
         }
       }
       if (effectiveTabId <= 0) {
-        const activeTabs = await new Promise(r => chrome.tabs.query({ active: true, lastFocusedWindow: true }, r));
+        const activeTabs = await safeTabsQuery({ active: true, lastFocusedWindow: true });
         if (Array.isArray(activeTabs) && activeTabs[0] && activeTabs[0].id > 0) {
           effectiveTabId = activeTabs[0].id;
         }
@@ -2161,7 +2226,8 @@ function resolveCandidateForDownloadRequest(tabId, msg, sender) {
   }
 
   // 2. Direct non-blob URL match
-  if (msg.url && !msg.url.startsWith("blob:") && !isWebpageWatchUrl(msg.url)) {
+  if (msg.url && !msg.url.startsWith("blob:") && !isWebpageWatchUrl(msg.url) &&
+      !isMediaSegmentRequest(msg.url, extractUrlExtension(msg.url), {}, tabId)) {
     const normUrl = normalizeMediaUrl(msg.url);
 
     // If downloading on a YouTube watch page or via googlevideo URL, prefer the rich YouTube extraction candidate
@@ -2301,7 +2367,7 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
       let resolvedTabId = tabId;
       if (resolvedTabId <= 0 && typeof chrome !== "undefined" && chrome.tabs && typeof chrome.tabs.query === "function") {
         try {
-          const activeTabs = await new Promise((res) => chrome.tabs.query({ active: true, lastFocusedWindow: true }, res));
+          const activeTabs = await safeTabsQuery({ active: true, lastFocusedWindow: true });
           if (activeTabs && activeTabs[0] && activeTabs[0].id) {
             resolvedTabId = activeTabs[0].id;
           }
@@ -2420,6 +2486,10 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
             candidates: G.cacheData.get(resolvedTabId) || []
           });
         });
+    }).catch((err) => {
+      try {
+        sendResponse({ success: false, error: err && err.message ? err.message : String(err || "Failed to get media list") });
+      } catch (_) {}
     });
     return true;
   }
@@ -2466,6 +2536,10 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
         candidate: best,
         playerError: (G.playerErrors && G.playerErrors.get(tabId)) || ""
       });
+    }).catch((err) => {
+      try {
+        sendResponse({ success: false, error: err && err.message ? err.message : String(err || "Failed to discover blob media") });
+      } catch (_) {}
     });
     return true;
   }
@@ -2473,6 +2547,11 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
   if (msg.action === "addMedia") {
     if (!msg.url || (isWebpageWatchUrl(msg.url) && msg.streamType !== "YOUTUBE" && msg.streamType !== "SITE_EXTRACTION" && msg.sourceType !== SourceType.YOUTUBE_EXTRACTION)) {
       sendResponse({ success: false, added: false, error: "Invalid or webpage URL" });
+      return true;
+    }
+    const incomingExt = msg.ext || extractUrlExtension(msg.url) || "";
+    if (isMediaSegmentRequest(msg.url, incomingExt, {}, tabId)) {
+      sendResponse({ success: false, added: false, error: "Ignored media segment or init fragment" });
       return true;
     }
     const sourceTabUrl = msg.tabUrl || (sender && sender.tab ? sender.tab.url : "") || G.tabUrlMap.get(tabId) || "";
@@ -2683,6 +2762,15 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
     });
 
     (async () => {
+      let responseSent = false;
+      let acceptedTaskId = "";
+      const replyOnce = (payload) => {
+        if (!responseSent) {
+          responseSent = true;
+          try { sendResponse(payload); } catch (_) {}
+        }
+      };
+
       try {
         // If dataBase64 was not supplied by page context, attempt background fetch first,
         // then fall back to querying the tab's ISOLATED content script (radiumFetchBlobData)
@@ -2753,6 +2841,13 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
         }
 
         const effectiveTaskId = startRes.taskId || transferId;
+        acceptedTaskId = effectiveTaskId;
+
+        // Acknowledge immediately once Radium accepts the transfer so content-script.js
+        // never triggers radiumBlobFallback (duplicate browser Save As dialog) if chunk
+        // streaming or MV3 message-port lifetime takes longer than expected.
+        replyOnce({ success: true, accepted: true, taskId: effectiveTaskId, filename });
+
         const chunkSize = 262144; // 256 KiB base64 chunk
         let chunkIndex = 0;
         for (let offset = 0; offset < dataB64.length; offset += chunkSize) {
@@ -2779,14 +2874,15 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
           filename: completeRes.fileName || filename,
           totalBytes
         });
-
-        sendResponse({ success: true, taskId: effectiveTaskId, filename: completeRes.fileName || filename });
       } catch (err) {
+        if (acceptedTaskId) {
+          sendNativeRpc("download.abortChunkedTransfer", { taskId: acceptedTaskId }).catch(() => {});
+        }
         logPipelineStage(correlationId, "BLOB_DIRECT_INTERCEPTION_FAILED", {
           error: err ? err.message : String(err),
-          fallbackToBrowser: true
+          fallbackToBrowser: !responseSent
         });
-        sendResponse({ success: false, fallbackToBrowser: true, error: err ? err.message : String(err) });
+        replyOnce({ success: false, fallbackToBrowser: true, error: err ? err.message : String(err) });
       }
     })();
     return true;
@@ -3007,9 +3103,10 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
         const offerPromise = sendNativeRpc("download.offer", clickOfferPayload);
 
         G.inFlightClickOffers.set(clickKey, offerPromise);
-        offerPromise.finally(() => {
+        const cleanupClickOffer = () => {
           if (G.inFlightClickOffers) G.inFlightClickOffers.delete(clickKey);
-        });
+        };
+        offerPromise.then(cleanupClickOffer, cleanupClickOffer);
 
         const result = await offerPromise;
 

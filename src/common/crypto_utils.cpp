@@ -276,16 +276,17 @@ std::string CryptoUtils::Base64Encode(std::string_view data) {
 
     size_t i = 0;
     while (i < data.size()) {
+        const size_t rem = data.size() - i;
         uint32_t octet_a = static_cast<uint8_t>(data[i++]);
-        uint32_t octet_b = (i < data.size()) ? static_cast<uint8_t>(data[i++]) : 0;
-        uint32_t octet_c = (i < data.size()) ? static_cast<uint8_t>(data[i++]) : 0;
+        uint32_t octet_b = (rem > 1) ? static_cast<uint8_t>(data[i++]) : 0;
+        uint32_t octet_c = (rem > 2) ? static_cast<uint8_t>(data[i++]) : 0;
 
         uint32_t triple = (octet_a << 16) | (octet_b << 8) | octet_c;
 
         out.push_back(kChars[(triple >> 18) & 0x3F]);
         out.push_back(kChars[(triple >> 12) & 0x3F]);
-        out.push_back((i > data.size() + 1) ? '=' : kChars[(triple >> 6) & 0x3F]);
-        out.push_back((i > data.size()) ? '=' : kChars[triple & 0x3F]);
+        out.push_back((rem > 1) ? kChars[(triple >> 6) & 0x3F] : '=');
+        out.push_back((rem > 2) ? kChars[triple & 0x3F] : '=');
     }
     return out;
 }

@@ -371,9 +371,6 @@ void IpcServer::AcceptLoop() {
                 if (!WriteFile(clientPipe, resp.data(), resp_len, &written, nullptr)) break;
                 FlushFileBuffers(clientPipe);
             }
-            DisconnectNamedPipe(clientPipe);
-            CloseHandle(clientPipe);
-
             {
                 std::lock_guard<std::mutex> lk(m_clients_mutex);
                 auto it = std::find(m_active_pipe_handles.begin(), m_active_pipe_handles.end(), clientPipe);
@@ -381,6 +378,8 @@ void IpcServer::AcceptLoop() {
                     m_active_pipe_handles.erase(it);
                 }
             }
+            DisconnectNamedPipe(clientPipe);
+            CloseHandle(clientPipe);
             done_flag->store(true);
         });
 

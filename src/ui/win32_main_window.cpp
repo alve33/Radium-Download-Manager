@@ -4163,14 +4163,14 @@ struct ConflictDialogLayout { RECT card, path, rename_edit, checkbox, rename, ov
 ConflictDialogLayout ComputeConflictDialogLayout(int client_w, int client_h, int dpi) {
     const auto scale = [dpi](int v) { return MulDiv(v, dpi, 96); };
     const int width = std::min(scale(444), std::max(scale(280), client_w - scale(32)));
-    const int height = std::min(scale(244), std::max(scale(210), client_h - scale(24)));
+    const int height = std::min(scale(264), std::max(scale(226), client_h - scale(24)));
     const int left = (client_w - width) / 2;
     const int top = (client_h - height) / 2;
     const int pad_x = scale(18);
     ConflictDialogLayout l{};
     l.card = RECT{left, top, left + width, top + height};
     l.close = RECT{left + width - scale(32), top + scale(8), left + width - scale(8), top + scale(32)};
-    l.path = RECT{left + pad_x, top + scale(40), left + width - pad_x, top + height - scale(122)};
+    l.path = RECT{left + pad_x, top + scale(40), left + width - pad_x, top + height - scale(142)};
     l.rename_edit = RECT{left + pad_x, top + height - scale(116), left + width - pad_x, top + height - scale(88)};
     l.checkbox = RECT{left + pad_x, top + height - scale(78), left + width - pad_x, top + height - scale(54)};
     const int button_h = scale(32), gap = scale(8), right = left + width - pad_x, bottom = top + height - scale(14);
@@ -10966,10 +10966,10 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
         if (!ctx->conflict_validation_error.empty()) {
             SelectObject(hdc, hFontSmall);
             SetTextColor(hdc, RGB(239, 68, 68));
-            RECT err_rc{l.card.left + DesignSystem::ScaleForDpi(18, m.dpi), l.rename_edit.top - DesignSystem::ScaleForDpi(16, m.dpi),
-                        l.card.right - DesignSystem::ScaleForDpi(18, m.dpi), l.rename_edit.top - DesignSystem::ScaleForDpi(2, m.dpi)};
+            RECT err_rc{l.card.left + DesignSystem::ScaleForDpi(18, m.dpi), l.rename_edit.top - DesignSystem::ScaleForDpi(32, m.dpi),
+                        l.card.right - DesignSystem::ScaleForDpi(18, m.dpi), l.rename_edit.top - DesignSystem::ScaleForDpi(4, m.dpi)};
             std::wstring werr = Utf8ToW(ctx->conflict_validation_error);
-            DrawTextW(hdc, werr.c_str(), static_cast<int>(werr.size()), &err_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DrawTextW(hdc, werr.c_str(), static_cast<int>(werr.size()), &err_rc, DT_LEFT | DT_BOTTOM | DT_WORDBREAK | DT_NOPREFIX);
         }
         if (ctx->hConflictRenameEdit && IsWindow(ctx->hConflictRenameEdit)) {
             MoveWindow(ctx->hConflictRenameEdit, l.rename_edit.left, l.rename_edit.top,
@@ -13324,7 +13324,9 @@ int DesktopView::RunWin32MessageLoop() {
                 // Browser file offers are held as pending drafts until the UI resolves any
                 // file conflict or confirms them; `.torrent` offers fetch metainfo first.
                 auto* offer = new OfferNotificationData(task);
-                PostMessageW(hwnd, WM_RADIUM_SHOW_NEW_DOWNLOAD, 0, reinterpret_cast<LPARAM>(offer));
+                if (!PostMessageW(hwnd, WM_RADIUM_SHOW_NEW_DOWNLOAD, 0, reinterpret_cast<LPARAM>(offer))) {
+                    delete offer;
+                }
             });
     }
 

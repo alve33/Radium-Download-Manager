@@ -329,8 +329,9 @@ std::optional<uint32_t> HostLimits::RecordRefusal(const std::string& host, uint3
     auto& l = m_hosts[host];
     if (l.seen == 0 || (now - l.at >= std::chrono::minutes(10))) {
         l = Learned{w, 0, now};
+    } else {
+        l.cap = std::min(l.cap, w);
     }
-    l.cap = std::max(l.cap, w);
     l.seen += 1;
     l.at = now;
     if (l.seen >= 2) return l.cap;
@@ -891,12 +892,23 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                     last_progress_offset = cur_pos;
                     retries = 0;
                     scheduler->RecordSuccess();
-                    scheduler->TryRampUpConnections(max_conns);
+                    if (!disable_splitting.load()) {
+                        scheduler->TryRampUpConnections(max_conns);
+                    }
                 }
 
                 if (cancel_reason == "trickle_recycle") {
                     // Immediately reconnect on a fresh TCP socket without penalty
                     continue;
+                }
+                if (cancel_reason == "range_split") {
+                    if (seg->current_offset.load() <= seg->end_offset.load()) {
+                        continue;
+                    }
+                    break;
+                }
+                if (cancel_reason == "segment_complete") {
+                    break;
                 }
 
                 if (!res.ok()) {
@@ -908,13 +920,13 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
 
                     if (is_server_overloaded) {
                         disable_splitting.store(true);
+                        scheduler->ReduceConnectionsStepped();
+                        uint32_t reduced_max = scheduler->GetMaxConnections();
                         if (!target_host.empty()) {
-                            uint32_t working_now = static_cast<uint32_t>(std::max<size_t>(1, scheduler->ActiveWorkerCount()));
-                            if (auto cap = HostLimits::Global().RecordRefusal(target_host, working_now)) {
-                                scheduler->SetMaxConnections(std::min(scheduler->GetMaxConnections(), *cap));
+                            if (auto cap = HostLimits::Global().RecordRefusal(target_host, reduced_max)) {
+                                scheduler->SetMaxConnections(std::min(reduced_max, *cap));
                             }
                         }
-                        scheduler->ReduceConnectionsStepped();
                         if (captured_retry_after_sec_w > 15) {
                             seg->active_worker.store(false);
                             std::lock_guard<std::mutex> lk(err_mu);
@@ -958,6 +970,10 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                     uint32_t max_streak = is_server_overloaded ? 16 : 12;
 
                     if (!res.error->retryable || retries >= max_retries || fail_streak > max_streak) {
+                        RADIUM_LOG_ERROR("BriskEngine", "Task " + task.task_id + " segment #" +
+                            std::to_string(seg->segment_id) + " fatal error: " + res.error->code +
+                            " (" + res.error->message + "), cancel_reason=" + cancel_reason +
+                            ", retries=" + std::to_string(retries) + ", fail_streak=" + std::to_string(fail_streak));
                         seg->active_worker.store(false);
                         std::lock_guard<std::mutex> lk(err_mu);
                         if (!fatal_error.has_value()) {
@@ -1130,7 +1146,29 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
 
                 if (!task.user_edited_filename && !meta.content_disposition.empty()) {
                     std::string cd_name = PathSanitizer::ExtractFromContentDisposition(meta.content_disposition);
-                    if (!cd_name.empty()) task.file_name = cd_name;
+                    if (!cd_name.empty()) {
+                        auto is_opaque_hash = [](const std::string& fn) {
+                            auto dot = fn.rfind('.');
+                            std::string stem = (dot != std::string::npos) ? fn.substr(0, dot) : fn;
+                            if (stem.size() < 16) return false;
+                            for (unsigned char ch : stem) {
+                                if (!std::isxdigit(ch) && ch != '-') return false;
+                            }
+                            return true;
+                        };
+                        bool keep_existing = !task.file_name.empty() &&
+                                             task.file_name != "download" &&
+                                             task.file_name != "download.bin" &&
+                                             task.file_name != "video" &&
+                                             task.file_name != "video.mp4" &&
+                                             task.file_name != "index.html" &&
+                                             task.file_name != "file" &&
+                                             is_opaque_hash(cd_name) &&
+                                             !is_opaque_hash(task.file_name);
+                        if (!keep_existing) {
+                            task.file_name = cd_name;
+                        }
+                    }
                 }
                 if (task.file_name.empty() || (!task.user_edited_filename && (task.file_name == "download" || task.file_name == "index.html" || task.file_name == "file"))) {
                     std::string url_name = PathSanitizer::ExtractFromUrl(task.url);
@@ -1679,6 +1717,11 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
             task.state = TaskState::kCanceled;
             task.status_detail = "Canceled";
             return Result<std::filesystem::path>::Err("ERR_CANCELED", "Task canceled by user");
+        }
+        if (pause_requested.load()) {
+            task.state = TaskState::kPaused;
+            task.status_detail = "Paused";
+            return Result<std::filesystem::path>::Err("ERR_PAUSED", "Task paused by user");
         }
     }
     if (speculative_hooks && speculative_hooks->sync_before_commit) {

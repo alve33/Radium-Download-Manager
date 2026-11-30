@@ -214,7 +214,7 @@ function isDownloadEligible(params = {}) {
   } = params;
 
   const targetUrl = finalUrl || url;
-  const isWebBlob = targetUrl.startsWith("blob:http://") || targetUrl.startsWith("blob:https://");
+  const isWebBlob = targetUrl.startsWith("blob:http://") || targetUrl.startsWith("blob:https://") || targetUrl.startsWith("blob:null/");
   if (!targetUrl) return { eligible: false, reason: "EMPTY_URL" };
 
   const isAiWebHost = (u) => Boolean(u && (
@@ -595,15 +595,16 @@ function normalizeMediaUrl(url) {
 }
 
 function isMediaSegmentRequest(url, ext, responseHeaderMap, tabId) {
-  if (G.SegmentExts.has(ext)) return true;
+  const urlExt = extractUrlExtension(url);
+  if (G.SegmentExts.has(ext) || G.SegmentExts.has(urlExt)) return true;
   try {
     const u = new URL(url);
     const host = u.hostname.toLowerCase();
-    if (/\/(seg|segment|chunk|frag)[-_0-9]+/i.test(u.pathname) && ext !== "m3u8" && ext !== "mpd") {
+    if (/\/(seg|segment|chunk|frag)[-_0-9]+/i.test(u.pathname) && ext !== "m3u8" && ext !== "mpd" && urlExt !== "m3u8" && urlExt !== "mpd") {
       return true;
     }
-    // Suppress init segments when an HLS/DASH manifest is active
-    if (/\/(init|header)[-_0-9]*\.(mp4|m4s|cmfv|cmfa)$/i.test(u.pathname)) {
+    // Suppress init segments when an HLS/DASH manifest is active (e.g. init.mp4, init-0.mp4, init-v1-a1.mp4)
+    if (/\/(init|header)(?:[-_](?:[a-z]*\d+[a-z0-9]*))*\.(mp4|m4s|cmfv|cmfa)$/i.test(u.pathname)) {
       return true;
     }
     // Suppress Bilibili raw DASH .m4s chunks from flooding the popup as individual files
@@ -1225,10 +1226,12 @@ function addOrDeduplicateMediaCandidate(tabId, candidate) {
     const prefix = getParentUrlPrefix(candidate.url);
 
     if (!isMaster) {
+      const normCandUrl = normalizeMediaUrl(candidate.url);
       const parentMaster = list.find(item =>
         item.streamType === "HLS" &&
         item.isMaster &&
-        prefix.startsWith(getParentUrlPrefix(item.url))
+        (prefix.startsWith(getParentUrlPrefix(item.url)) ||
+         (Array.isArray(item.qualities) && item.qualities.some(q => q && q.variantUrl && normalizeMediaUrl(q.variantUrl) === normCandUrl)))
       );
       if (parentMaster) {
         parentMaster.variants.push(candidate);
@@ -1247,7 +1250,9 @@ function addOrDeduplicateMediaCandidate(tabId, candidate) {
     } else {
       for (let i = list.length - 1; i >= 0; --i) {
         const item = list[i];
-        if (item.streamType === "HLS" && !item.isMaster && getParentUrlPrefix(item.url).startsWith(prefix)) {
+        if (item.streamType === "HLS" && !item.isMaster &&
+            (getParentUrlPrefix(item.url).startsWith(prefix) ||
+             (Array.isArray(candidate.qualities) && candidate.qualities.some(q => q && q.variantUrl && normalizeMediaUrl(q.variantUrl) === normalizeMediaUrl(item.url))))) {
           candidate.variants.push(item);
           const childRes = item.resolution || inferResolutionLabelFromUrl(item.url) || `Variant ${candidate.variants.length}`;
           candidate.qualities = mergeQualityLists(candidate.qualities || [], [{
@@ -1569,6 +1574,7 @@ var exportedFns = {
   parseResponseHeaderMap,
   parseTotalSizeFromHeaders,
   normalizeMediaUrl,
+  isMediaSegmentRequest,
   classifyNetworkResource,
   inferResolutionLabelFromUrl,
   heightFromResolutionLabel,

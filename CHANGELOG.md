@@ -4,6 +4,37 @@ All notable changes to **Radium Download Manager** will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-11-30
+
+### New Features
+- **Orphan Media Candidate Adoption (`extension/js/background.js`):** Media candidates captured under `tabId: -1` (such as service-worker or pre-registration requests) are now matched by document URL or origin and automatically adopted into the active tab's media list, with effective tab resolution from `documentUrl`, `Referer`, and `initiator`.
+- **Actionable File Conflict Diagnostics (`src/common/path_sanitizer.cpp`, `src/ui/win32_main_window.cpp`):** `CommitPartFile` now distinguishes sharing/lock violations (files open in another app) and read-only destination files, and the File Conflict dialog expands with word-wrapped error text so messages remain readable.
+
+### Improvements
+- **Cross-CDN HLS Variant Grouping (`extension/js/function.js`):** HLS variant playlists hosted on different CDN paths than their `master.m3u8` now group cleanly under the parent master candidate via `variantUrl` matching.
+- **Media Segment & Fragment Filtering (`extension/catch-script/catch.js`, `extension/js/function.js`):** Suppressed `.m4s` segments, `init-v1-a1.mp4` / `seg-*` fragments, and `m4s`/`ts`/`cmfv`/`cmfa` MSE buffer matches from flooding the media list while preserving legitimate files such as `init_video.mp4`.
+- **Browser Extension Blob & Quality Fallback (`extension/js/content-script.js`, `extension/js/background.js`):** Added `blob:null/` URL support, `variantUrl` fallback when dispatching overlay downloads, and clearer blob fetch failure reporting instead of generic timeouts.
+- **Stream Verification & Path Handling (`src/engine_stream/nm3u8dl_re_adapter.cpp`):** Used UTF-8 path conversion (`PathToUtf8`) when invoking `ffprobe`/`ffmpeg` and permitted resolution mismatch checks when validated lower-resolution output is retained.
+- **Webpage Watch URL Matching (`src/common/path_sanitizer.cpp`):** `IsWebpageWatchUrl` now strips scheme, host, and trailing slashes before extension checks.
+
+### Bug Fixes
+- **Deferred Speculative Acceptance ("Download Later") (`src/core/download_controller.cpp`):** Fixed an issue where a background-prepared download that had already completed in staging would still be treated as completed when the user chose **Download Later**; it now remains paused until explicitly resumed.
+- **Base64 Padding for Basic Auth (`src/common/crypto_utils.cpp`):** Fixed `Base64Encode` padding for 1-mod-3 and 2-mod-3 byte remainders (including 4-byte and 5-byte `user:pass` credentials).
+- **MV3 Unchecked `lastError` & Promise Rejections (`extension/js/background.js`, `extension/js/popup.js`):** Added `safeTabsQuery` and guarded `chrome.runtime.lastError` and async message handlers to eliminate unchecked `lastError` warnings and unhandled promise rejections.
+- **Unexpected WinHTTP Cancel vs. Connection Reset (`src/brisk_engine/http_client.cpp`):** `ERROR_WINHTTP_OPERATION_CANCELLED` is now treated as retryable `ERR_NET_CONNECTION_RESET` when the user did not trigger cancellation.
+- **Host Connection Cap & Overloaded Server Backoff (`src/brisk_engine/http_download_engine.cpp`):** Fixed `HostLimits::RecordRefusal` to track the minimum observed cap (`std::min`), stepped down connections before recording refusal, handled `range_split` and `segment_complete` worker exits cleanly, and skipped connection ramp-up when splitting is disabled.
+- **Antivirus Strict Mode & Refresh State (`src/core/download_controller.cpp`):** Snapshotted `av_strict_mode` under `m_mutex` during post-download scanning and cleared `pause_reason` on `RefreshTaskUrl`.
+- **SQLite Unicode Paths & Step Error Checking (`src/storage/sqlite_store.cpp`):** Used `sqlite3_open16` on Windows for full Unicode database paths and checked `sqlite3_step` return codes in `UpdateTaskProgressAndSegments` and `SetSetting`.
+- **Windows Argument Escaping & Credential Cleanup (`src/worker_stream/nm3u8dl_re_worker.cpp`, `src/engine_stream/nm3u8dl_re_adapter.cpp`):** Properly escaped quotes in `RunFfmpegMux` command lines and securely wiped/deleted temporary `@job.rsp` files if `CreateProcessW` fails.
+- **Named Pipe & UI Offer Cleanup (`src/ipc/ipc_server.cpp`, `src/ui/win32_main_window.cpp`):** Removed client pipe handles from `m_active_pipe_handles` before `DisconnectNamedPipe`/`CloseHandle` and freed `OfferNotificationData` if `PostMessageW` fails.
+
+### Performance and Stability
+- **Buffered Stream Segment Assembly (`src/worker_stream/nm3u8dl_re_worker.cpp`):** Switched segment assembly (`DownloadAndAssembleTrack` and `DownloadAndAssembleLiveTrack`) to 1 MiB buffered file I/O (`AppendBinaryFile` + `pubsetbuf`).
+
+### Other Changes
+- **Video Extractor Cleanup (`src/engine_stream/video_extractor.cpp`, `extension/`):** Removed custom adult-website extraction rules and associated test cases.
+- **Expanded Regression Coverage (`tests/cpp/unit_tests.cpp`, `tests/test_extension_detection.js`):** Added unit tests for Base64 padding, deferred speculative acceptance, `.m4s`/`init-v1-a1.mp4` suppression, `tabId: -1` manifest adoption, and cross-CDN HLS variant grouping.
+
 ## [2.1.0] - 2026-11-26
 
 ### New Features

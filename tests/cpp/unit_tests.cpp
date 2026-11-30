@@ -3354,12 +3354,21 @@ bool TestUrlUserinfoExtractionAndBasicAuthGeneration() {
     ASSERT_TRUE(p1.value->port == 8080, "Extracted port 8080");
     ASSERT_TRUE(p1.value->path_and_query == "/downloads/file.bin?token=abc", "Path and query correct");
 
-    // 2. Base64 encoding/decoding of credentials
+    // 2. Base64 encoding/decoding of credentials (including 1-mod-3 and 2-mod-3 padding)
     std::string b64 = CryptoUtils::Base64Encode(p1.value->userinfo);
     ASSERT_TRUE(b64 == "YWRtaW46c2VjcmV0MTIz", "Base64 encoding matches admin:secret123");
     auto dec = CryptoUtils::Base64Decode(b64);
     std::string dec_str(dec.begin(), dec.end());
     ASSERT_TRUE(dec_str == "admin:secret123", "Base64 decoding restores original string");
+
+    ASSERT_TRUE(CryptoUtils::Base64Encode("a") == "YQ==", "Base64 1-byte padding");
+    ASSERT_TRUE(CryptoUtils::Base64Encode("ab") == "YWI=", "Base64 2-byte padding");
+    ASSERT_TRUE(CryptoUtils::Base64Encode("u:pw") == "dTpwdw==", "Base64 4-byte Basic Auth padding");
+    ASSERT_TRUE(CryptoUtils::Base64Encode("u:pwd") == "dTpwd2Q=", "Base64 5-byte Basic Auth padding");
+    auto dec4 = CryptoUtils::Base64Decode("dTpwdw==");
+    ASSERT_TRUE(std::string(dec4.begin(), dec4.end()) == "u:pw", "Base64 4-byte decode round-trip");
+    auto dec5 = CryptoUtils::Base64Decode("dTpwd2Q=");
+    ASSERT_TRUE(std::string(dec5.begin(), dec5.end()) == "u:pwd", "Base64 5-byte decode round-trip");
 
     // 3. Parse URL with IPv6 host and userinfo
     auto p2 = HttpClient::ParseUrl("https://user:p@ss@[::1]:8443/api/v1");
@@ -8039,7 +8048,7 @@ bool TestSpeculativeBackgroundDownloadAndConfirmation() {
                 const std::vector<uint8_t>* payload = &large_payload;
                 bool support_range = true;
                 int pace_ms = 25;
-                if (path == "/small.bin") {
+                if (path == "/small.bin" || path == "/small_deferred.bin") {
                     small_requests.fetch_add(1);
                     payload = &small_payload;
                     pace_ms = 0;
@@ -8276,6 +8285,35 @@ bool TestSpeculativeBackgroundDownloadAndConfirmation() {
         auto out_sha = CryptoUtils::ComputeFileSha256Hex(cfg.default_download_dir / "small_renamed.bin");
         ASSERT_TRUE(out_sha.ok() && *out_sha.value == small_sha, "Renamed output SHA-256 matches");
         ASSERT_TRUE(small_requests.load() == 1, "Zero duplicate requests when background finished first");
+    }
+
+    // [4b/6] Background completes in staging, user chooses "Download Later" (start_immediately = false), then resumes
+    {
+        TaskModel offer;
+        offer.url = "http://127.0.0.1:" + std::to_string(port) + "/small_deferred.bin";
+        offer.file_name = "small_deferred.bin";
+        offer.save_dir = cfg.default_download_dir.string();
+
+        auto res = ctrl.BeginSpeculativeOffer(offer, nullptr);
+        ASSERT_TRUE(res.ok(), "BeginSpeculativeOffer succeeds for deferred acceptance");
+        const std::string tx_id = *res.value;
+
+        for (int i = 0; i < 60; ++i) {
+            if (auto snap = ctrl.GetSpeculativeSnapshot(tx_id); snap && snap->downloaded_bytes == small_payload.size()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+
+        auto acc = ctrl.AcceptSpeculativeTransaction(tx_id, "small_deferred.bin", cfg.default_download_dir.string(), false, false, "", ConflictPolicy::kPrompt);
+        ASSERT_TRUE(acc.ok() && acc.value->state == TaskState::kPaused, "Deferred acceptance pauses task");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        ASSERT_TRUE(!std::filesystem::exists(cfg.default_download_dir / "small_deferred.bin", ec),
+                    "Deferred task must not commit file to save_dir while paused");
+
+        ASSERT_TRUE(ctrl.ResumeTask(tx_id).ok(), "ResumeTask succeeds on deferred speculative task");
+        auto done = ctrl.WaitForTaskCompletion(tx_id, 5000);
+        ASSERT_TRUE(done.ok() && done.value->state == TaskState::kCompleted, "Deferred task completes on resume");
+        auto out_sha = CryptoUtils::ComputeFileSha256Hex(cfg.default_download_dir / "small_deferred.bin");
+        ASSERT_TRUE(out_sha.ok() && *out_sha.value == small_sha, "Deferred output SHA-256 matches");
     }
 
     // [5/6] Non-Range server fallback & POST conservative fallback

@@ -1013,8 +1013,9 @@
           scanPageForYouTubeData();
         }
       } else if (/\.(mp4|webm|mkv|mov|flv)(\?.*)?$/i.test(lower)) {
-        // Suppress init segments
-        if (/\/(init|header)[-_0-9]*\.(mp4|m4s)$/i.test(lower)) return;
+        // Suppress init and media segments (e.g. init-v1-a1.mp4, seg-4-v1-a1.mp4)
+        if (/\/(init|header)(?:[-_](?:[a-z]*\d+[a-z0-9]*))*\.(mp4|m4s|cmfv|cmfa)(\?|$)/i.test(lower)) return;
+        if (/\/(seg|segment|chunk|frag)[-_0-9]+/i.test(lower)) return;
         const extMatch = lower.match(/\.(mp4|webm|mkv|mov|flv)(\?.*)?$/i);
         sendMedia({
           streamType: "HTTP_FILE",
@@ -1193,14 +1194,28 @@
                             isProgressiveLocked = next.length === 1 && matches.some(h => h.url === next[0] && h.hasMoov);
                             postToExtension({ action: "catCatchMseBufferMatched", mediaSourceId: msId, mimeType, urls: sourceUrls });
                             if (sourceUrls.length === 1) {
-                              sendMedia({
-                                streamType: "DIRECT",
-                                sourceType: "DIRECT_PROGRESSIVE",
-                                ext: "mp4",
-                                url: sourceUrls[0],
-                                pageTitle: win.document ? win.document.title : "",
-                                referer: win.location ? win.location.href : ""
-                              });
+                              const matchedUrl = sourceUrls[0];
+                              let isSegOrInit = false;
+                              try {
+                                const mu = new URL(matchedUrl, win.location ? win.location.href : undefined);
+                                const mp = mu.pathname.toLowerCase();
+                                isSegOrInit = /\.(m4s|ts|cmfv|cmfa|m4f|aac)$/i.test(mp) ||
+                                  /\/(seg|segment|chunk|frag)[-_0-9]+/i.test(mp) ||
+                                  /\/(init|header)(?:[-_](?:[a-z]*\d+[a-z0-9]*))*\.(mp4|m4s|cmfv|cmfa)$/i.test(mp);
+                              } catch (_) {
+                                isSegOrInit = /\.(m4s|ts|cmfv|cmfa|m4f|aac)(\?|$)/i.test(matchedUrl) ||
+                                  /\/(seg|segment|chunk|frag)[-_0-9]+/i.test(matchedUrl);
+                              }
+                              if (!isSegOrInit) {
+                                sendMedia({
+                                  streamType: "DIRECT",
+                                  sourceType: "DIRECT_PROGRESSIVE",
+                                  ext: "mp4",
+                                  url: matchedUrl,
+                                  pageTitle: win.document ? win.document.title : "",
+                                  referer: win.location ? win.location.href : ""
+                                });
+                              }
                             }
                           }
                         }
