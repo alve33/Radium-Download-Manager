@@ -374,7 +374,7 @@ Result<MediaQualityResult> Nm3u8dlReAdapter::VerifyMediaQuality(
             "-show_entries", "stream=codec_type,codec_name,width,height,duration",
             "-show_entries", "format=duration,size",
             "-of", "json",
-            file_path.string()
+            PathSanitizer::PathToUtf8(file_path)
         };
 
         std::string json_output;
@@ -485,7 +485,7 @@ Result<MediaQualityResult> Nm3u8dlReAdapter::VerifyMediaQuality(
     } else if (!ffmpeg_bin.empty() && std::filesystem::exists(ffmpeg_bin, ec)) {
         // Fallback: Probe container metadata, dimensions, and codecs via ffmpeg -i <file>
         std::vector<std::string> args = {
-            "-i", file_path.string()
+            "-i", PathSanitizer::PathToUtf8(file_path)
         };
 
         std::string ffmpeg_output;
@@ -1805,6 +1805,11 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
         CloseHandle(hReadPipe);
         CloseHandle(hWritePipe);
         CloseHandle(hJob);
+        {
+            std::ofstream wipe(*rsp_res.value, std::ios::binary | std::ios::trunc);
+            wipe << std::string(256, '\0');
+        }
+        std::filesystem::remove(*rsp_res.value, ec);
         return Result<std::filesystem::path>::Err("ERR_OS_SPAWN", "CreateProcessW failed for N_m3u8DL-RE");
     }
     AssignProcessToJobObject(hJob, pi.hProcess);
@@ -2074,6 +2079,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
     MediaQualityExpectations expectations;
     expectations.expected_height = target_height;
     expectations.expected_container = fmt;
+    expectations.allow_resolution_mismatch = true;
     expectations.expect_video = !wants_audio_only;
     expectations.expect_audio = true;
     expectations.expected_min_bytes = 1024;

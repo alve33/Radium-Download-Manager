@@ -460,7 +460,6 @@ Result<void> DownloadController::SaveSettingsLocked() {
     obj["siteRules"] = site_rules_obj;
 
     obj["tableColumnWidths"] = m_settings.table_column_widths;
-    obj["tableColumnWidths"] = m_settings.table_column_widths;
     obj["maxAutoRetries"] = static_cast<int64_t>(m_settings.max_auto_retries);
     obj["retryIntervalSec"] = static_cast<int64_t>(m_settings.retry_interval_sec);
     obj["queueCompletionAction"] = m_settings.queue_completion_action;
@@ -1173,7 +1172,7 @@ Result<TaskModel> DownloadController::IngestCompletedTask(TaskModel task, const 
                 } else if (scan_res.value->status == security::ScanStatus::kClean) {
                     task.status_detail = "Completed (Antivirus Clean)";
                 } else if (scan_res.value->status == security::ScanStatus::kScannerError) {
-                    if (m_settings.av_strict_mode) {
+                    if (settings_snapshot.av_strict_mode) {
                         task.state = TaskState::kFailed;
                         task.error_code = "ERR_AV_SCAN_FAILED";
                         task.error_message = "Antivirus scanner failed in strict mode";
@@ -1185,7 +1184,7 @@ Result<TaskModel> DownloadController::IngestCompletedTask(TaskModel task, const 
                     task.status_detail = "Completed (Antivirus Skipped)";
                 }
             } else {
-                if (m_settings.av_strict_mode) {
+                if (settings_snapshot.av_strict_mode) {
                     task.state = TaskState::kFailed;
                     task.error_code = "ERR_AV_SCAN_FAILED";
                     task.error_message = "Antivirus scanner error: " + scan_res.error->message;
@@ -1196,7 +1195,7 @@ Result<TaskModel> DownloadController::IngestCompletedTask(TaskModel task, const 
             }
         }
     } else {
-        if (m_settings.av_strict_mode) {
+        if (settings_snapshot.av_strict_mode) {
             task.state = TaskState::kFailed;
             task.error_code = "ERR_AV_UNAVAILABLE";
             task.error_message = "Antivirus scanner is unavailable in strict mode";
@@ -2326,6 +2325,11 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
 
     if (local_task.state == TaskState::kCompleted) {
         // Post-Download Antivirus Scan (outside m_mutex to avoid locking controller for up to 30s)
+        bool av_strict_mode = false;
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            av_strict_mode = m_settings.av_strict_mode;
+        }
         bool av_available = m_cfg.av_available_override ? m_cfg.av_available_override() : security::AntivirusScanner::IsWindowsDefenderAvailable();
         if (av_available) {
             std::filesystem::path final_p = std::filesystem::path(local_task.save_dir) / local_task.file_name;
@@ -2354,7 +2358,7 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
                         local_task.state = TaskState::kCompleted;
                         local_task.status_detail = "Completed (Antivirus Clean)";
                     } else if (scan_res.value->status == security::ScanStatus::kScannerError) {
-                        if (m_settings.av_strict_mode) {
+                        if (av_strict_mode) {
                             local_task.state = TaskState::kFailed;
                             local_task.error_code = "ERR_AV_SCAN_FAILED";
                             local_task.error_message = "Antivirus scanner failed in strict mode";
@@ -2367,7 +2371,7 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
                         local_task.status_detail = "Completed (Antivirus Skipped)";
                     }
                 } else {
-                    if (m_settings.av_strict_mode) {
+                    if (av_strict_mode) {
                         local_task.state = TaskState::kFailed;
                         local_task.error_code = "ERR_AV_SCAN_FAILED";
                         local_task.error_message = "Antivirus scanner error: " + scan_res.error->message;
@@ -2378,7 +2382,7 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
                 }
             }
         } else {
-            if (m_settings.av_strict_mode) {
+            if (av_strict_mode) {
                 local_task.state = TaskState::kFailed;
                 local_task.error_code = "ERR_AV_UNAVAILABLE";
                 local_task.error_message = "Antivirus scanner is unavailable in strict mode";
@@ -2997,6 +3001,7 @@ Result<void> DownloadController::RefreshTaskUrl(
 
     it->second.retry_count = 0;
     it->second.waits_for_address = false;
+    it->second.pause_reason = PauseReason::kNone;
     m_notified_task_ids.erase(task_id);
     it->second.state = TaskState::kQueued;
     it->second.status_detail = "Queued (Refreshed URL)";
@@ -4231,6 +4236,7 @@ Result<TaskModel> DownloadController::AcceptSpeculativeTransaction(
             return Result<TaskModel>::Ok(tx->draft_task);
         }
 
+        const bool was_completed = (tx->state == SpeculativeTxState::kCompleted);
         tx->metrics.t10_user_download_us = QpcNowUs();
         tx->metrics.bytes_before_decision = tx->draft_task.downloaded_bytes;
         tx->accepted = true;
@@ -4253,7 +4259,7 @@ Result<TaskModel> DownloadController::AcceptSpeculativeTransaction(
             need_fallback_start = true;
             tx->draft_task.state = start_immediately ? TaskState::kQueued : TaskState::kPaused;
             tx->draft_task.status_detail = start_immediately ? "Queued" : (scheduled ? "Scheduled" : "Paused");
-        } else if (tx->engine_finished && tx->engine_succeeded && tx->state == SpeculativeTxState::kCompleted) {
+        } else if (tx->engine_finished && tx->engine_succeeded && was_completed) {
             tx->draft_task.state = TaskState::kCompleted;
             tx->draft_task.status_detail = "Completed";
         } else if (!start_immediately || scheduled) {

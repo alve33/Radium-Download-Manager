@@ -969,7 +969,7 @@ function handleLinkClick(ev) {
       note: "Click intent correlated with chrome.downloads.onDeterminingFilename; user gesture preserved"
     });
   } catch (err) {
-    console.error("[Radium] Error in handleLinkClick:", err);
+    console.warn("[Radium] Error in handleLinkClick:", err);
   }
 }
 
@@ -1092,7 +1092,18 @@ function initContentScript() {
 
       if (ev.data.action === "catCatchAddMedia") {
         if (typeof window !== "undefined") {
-          window.__radiumLastCandidate = ev.data;
+          const prevCand = window.__radiumLastCandidate;
+          const prevQCount = (prevCand && Array.isArray(prevCand.qualities)) ? prevCand.qualities.length : 0;
+          const nextQCount = Array.isArray(ev.data.qualities) ? ev.data.qualities.length : 0;
+          const nextUrlLower = String(ev.data.url || "").toLowerCase();
+          const isPreviewClip = /[_\/-]preview\.(mp4|webm|m4v)(\/|\?|$)/i.test(nextUrlLower);
+          const prevSize = Number((prevCand && prevCand.size) || 0);
+          const nextSize = Number(ev.data.size || 0);
+          const isSmallerClip = prevCand && ((isPreviewClip && !/[_\/-]preview\./i.test(String(prevCand.url || ""))) ||
+                                             (prevSize > 2 * 1048576 && nextSize > 0 && nextSize < 2 * 1048576));
+          if (!prevCand || (!isSmallerClip && (prevQCount <= 1 || nextQCount > 1))) {
+            window.__radiumLastCandidate = ev.data;
+          }
         }
         // Dynamically update overlay badge label and quality selector with detected qualities and estimated size
         try {
@@ -1179,7 +1190,11 @@ function initContentScript() {
           pageTitle: ev.data.pageTitle || document.title || "video"
         }, (resp) => {
           if (resp && resp.candidate && resp.candidate.candidateId && typeof window !== "undefined" && window.__radiumLastCandidate) {
-            window.__radiumLastCandidate.candidateId = resp.candidate.candidateId;
+            const curQCount = Array.isArray(window.__radiumLastCandidate.qualities) ? window.__radiumLastCandidate.qualities.length : 0;
+            const respQCount = Array.isArray(resp.candidate.qualities) ? resp.candidate.qualities.length : 0;
+            if (respQCount >= curQCount || resp.candidate.url === window.__radiumLastCandidate.url) {
+              window.__radiumLastCandidate.candidateId = resp.candidate.candidateId;
+            }
           }
         });
       } else if (ev.data.action === "catCatchAddKey") {
@@ -1276,22 +1291,40 @@ function initContentScript() {
 
         const queryCatchScript = () => {
           let resolved = false;
+          let lastFailure = null;
+          let timerId = null;
+          const finish = (resp) => {
+            if (resolved) return;
+            resolved = true;
+            if (timerId !== null) clearTimeout(timerId);
+            window.removeEventListener("message", handler, true);
+            sendResponse(resp);
+          };
           const handler = (ev) => {
             if (!ev || !ev.data || ev.data.action !== "radiumBlobDataResponse" || ev.data.requestId !== requestId) return;
             if (resolved) return;
-            resolved = true;
+            if (ev.data.success) {
+              finish(ev.data);
+              return;
+            }
+            lastFailure = ev.data;
             window.removeEventListener("message", handler, true);
-            sendResponse(ev.data);
+            // Non-top frames must not send a negative response because another frame
+            // (e.g. a sandboxed about:srcdoc iframe owning blob:null/...) may own the blob.
+            // The top frame defers its negative response until the timeout window expires.
+            if (window !== window.top) {
+              resolved = true;
+              if (timerId !== null) clearTimeout(timerId);
+            }
           };
           window.addEventListener("message", handler, true);
           window.postMessage({ action: "radiumGetBlobData", blobUrl, requestId }, "*");
-          window.postMessage({ action: "radiumGetBlobData", blobUrl, requestId }, "*");
-          setTimeout(() => {
+          timerId = setTimeout(() => {
             if (!resolved) {
               resolved = true;
               window.removeEventListener("message", handler, true);
               if (window === window.top) {
-                sendResponse({ success: false, error: "TIMEOUT" });
+                sendResponse(lastFailure || { success: false, error: "TIMEOUT" });
               }
             }
           }, 1500);
@@ -1371,7 +1404,7 @@ function initContentScript() {
     let qualityId = mediaMeta.qualityId || (chosenQ && (chosenQ.id || chosenQ.resolution)) || (lastCand && lastCand.qualityId) || "";
     let resolution = mediaMeta.resolution || (chosenQ && chosenQ.resolution) || (lastCand && lastCand.resolution) || "";
     let videoFilter = mediaMeta.videoFilter || (chosenQ && (chosenQ.videoFilter || chosenQ.resolution)) || "best";
-    let videoSrc = mediaMeta.videoSrc || (chosenQ && chosenQ.videoUrl) || (lastCand ? (lastCand.url || lastCand.videoUrl) : "") || "";
+    let videoSrc = mediaMeta.videoSrc || (chosenQ && (chosenQ.videoUrl || chosenQ.variantUrl)) || (lastCand ? (lastCand.url || lastCand.videoUrl) : "") || "";
     if (videoSrc && (videoSrc.toLowerCase().includes(".srt") || videoSrc.toLowerCase().includes(".vtt"))) {
       videoSrc = "";
       candidateId = "";

@@ -555,7 +555,8 @@ Result<std::filesystem::path> PathSanitizer::CommitPartFile(
         if (MoveFileExW(wsrc.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
             return Result<std::filesystem::path>::Ok(initial_target);
         }
-        if (GetLastError() == ERROR_NOT_SAME_DEVICE) {
+        DWORD move_err = GetLastError();
+        if (move_err == ERROR_NOT_SAME_DEVICE) {
             std::filesystem::path replacement_tmp;
             for (uint32_t i = 0; i < 1000; ++i) {
                 replacement_tmp = initial_target;
@@ -566,13 +567,45 @@ Result<std::filesystem::path> PathSanitizer::CommitPartFile(
                         DeleteFileW(wsrc.c_str());
                         return Result<std::filesystem::path>::Ok(initial_target);
                     }
+                    move_err = GetLastError();
                     DeleteFileW(wtmp.c_str());
                     break;
                 }
-                if (GetLastError() != ERROR_FILE_EXISTS && GetLastError() != ERROR_ALREADY_EXISTS) break;
+                DWORD copy_err = GetLastError();
+                if (copy_err != ERROR_FILE_EXISTS && copy_err != ERROR_ALREADY_EXISTS) {
+                    move_err = copy_err;
+                    break;
+                }
             }
         }
-        return Result<std::filesystem::path>::Err("ERR_STORAGE_COMMIT_FAILED", "Overwrite commit failed: " + std::to_string(GetLastError()));
+        if (move_err == ERROR_SHARING_VIOLATION || move_err == ERROR_LOCK_VIOLATION) {
+            return Result<std::filesystem::path>::Err(
+                "ERR_STORAGE_COMMIT_FAILED",
+                "Cannot overwrite: file is currently open in another app. Close it and try again.");
+        }
+        if (move_err == ERROR_ACCESS_DENIED) {
+            DWORD attrs = GetFileAttributesW(wdst.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+                return Result<std::filesystem::path>::Err(
+                    "ERR_STORAGE_COMMIT_FAILED",
+                    "Cannot overwrite: destination file is marked read-only.");
+            }
+            HANDLE hProbe = CreateFileW(wdst.c_str(), DELETE | GENERIC_WRITE, 0, nullptr,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hProbe == INVALID_HANDLE_VALUE) {
+                DWORD probe_err = GetLastError();
+                if (probe_err == ERROR_SHARING_VIOLATION || probe_err == ERROR_LOCK_VIOLATION || probe_err == ERROR_ACCESS_DENIED) {
+                    return Result<std::filesystem::path>::Err(
+                        "ERR_STORAGE_COMMIT_FAILED",
+                        "Cannot overwrite: file is open in another app or access is denied. Close it and try again.");
+                }
+            } else {
+                CloseHandle(hProbe);
+            }
+        }
+        return Result<std::filesystem::path>::Err(
+            "ERR_STORAGE_COMMIT_FAILED",
+            "Overwrite commit failed (Windows error " + std::to_string(move_err) + ").");
 #else
         std::filesystem::rename(part_file, initial_target, ec);
         if (!ec) return Result<std::filesystem::path>::Ok(initial_target);
@@ -924,7 +957,16 @@ bool PathSanitizer::IsWebpageWatchUrl(std::string_view url) {
     for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
     size_t qmark = lower.find('?');
-    std::string path = (qmark != std::string::npos) ? lower.substr(0, qmark) : lower;
+    std::string full_no_query = (qmark != std::string::npos) ? lower.substr(0, qmark) : lower;
+    std::string path = full_no_query;
+    size_t scheme_pos = full_no_query.find("://");
+    if (scheme_pos != std::string::npos) {
+        size_t slash_pos = full_no_query.find('/', scheme_pos + 3);
+        path = (slash_pos != std::string::npos) ? full_no_query.substr(slash_pos) : std::string();
+    }
+    while (path.size() > 1 && path.back() == '/') {
+        path.pop_back();
+    }
 
     // Never treat direct media or manifest files as HTML watch pages
     if (path.ends_with(".mp4") || path.ends_with(".webm") || path.ends_with(".mkv") ||

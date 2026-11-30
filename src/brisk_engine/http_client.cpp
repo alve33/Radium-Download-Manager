@@ -1117,12 +1117,17 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
             WinHttpAddRequestHeaders(hRequest, wheaders.c_str(), static_cast<DWORD>(wheaders.size()), WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
         }
 
-        auto map_winhttp_err = [](DWORD winhttp_err) -> Result<HttpResponseMeta> {
+        auto map_winhttp_err = [&cancel_flag](DWORD winhttp_err) -> Result<HttpResponseMeta> {
             std::string err_code = "ERR_NET_SEND";
             std::string err_desc = "WinHTTP request/response failed (error " + std::to_string(winhttp_err) + ")";
             bool is_retryable = true;
             if (winhttp_err == ERROR_WINHTTP_OPERATION_CANCELLED) {
-                return Result<HttpResponseMeta>::Err("ERR_CANCELED", "Transfer canceled", false);
+                if (cancel_flag.load(std::memory_order_acquire)) {
+                    return Result<HttpResponseMeta>::Err("ERR_CANCELED", "Transfer canceled", false);
+                }
+                err_code = "ERR_NET_CONNECTION_RESET";
+                err_desc = "WinHTTP operation aborted unexpectedly (connection reset)";
+                is_retryable = true;
             } else if (winhttp_err == ERROR_WINHTTP_TIMEOUT || winhttp_err == ERROR_WINHTTP_RESPONSE_DRAIN_OVERFLOW) {
                 err_code = "ERR_NET_TIMEOUT";
                 err_desc = "WinHTTP request timed out waiting for server response (error " + std::to_string(winhttp_err) + ")";

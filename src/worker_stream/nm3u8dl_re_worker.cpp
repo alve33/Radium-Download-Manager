@@ -1695,6 +1695,15 @@ bool DecryptAes128Cbc(
 #endif
 }
 
+void AppendBinaryFile(std::ofstream& out_f, const std::filesystem::path& src_path, std::vector<char>& copy_buf) {
+    std::ifstream ifs(src_path, std::ios::binary);
+    while (ifs) {
+        ifs.read(copy_buf.data(), static_cast<std::streamsize>(copy_buf.size()));
+        std::streamsize n = ifs.gcount();
+        if (n > 0) out_f.write(copy_buf.data(), n);
+    }
+}
+
 bool DownloadAndAssembleTrack(
     const TrackItem& track,
     const WorkerOptions& opts,
@@ -1851,22 +1860,26 @@ bool DownloadAndAssembleTrack(
 
     std::string assembled_ext = (track.media_type == "SUBTITLES") ? ".vtt" : ".mp4";
     out_assembled = track_dir / ("assembled_" + track.id + assembled_ext);
-    std::ofstream out_f(out_assembled, std::ios::binary);
+    std::vector<char> io_buf(1024 * 1024);
+    std::ofstream out_f;
+    out_f.rdbuf()->pubsetbuf(io_buf.data(), static_cast<std::streamsize>(io_buf.size()));
+    out_f.open(out_assembled, std::ios::binary);
     if (!out_f) return false;
 
+    std::vector<char> copy_buf(1024 * 1024);
+
     if (!init_file.empty() && std::filesystem::exists(init_file, ec)) {
-        std::ifstream ifs(init_file, std::ios::binary);
-        out_f << ifs.rdbuf();
+        AppendBinaryFile(out_f, init_file, copy_buf);
     }
 
     if (track.media_type == "SUBTITLES") {
         bool first_sub = true;
         for (const auto& sf : seg_files) {
-            std::ifstream ifs(sf, std::ios::binary);
             if (first_sub) {
-                out_f << ifs.rdbuf();
+                AppendBinaryFile(out_f, sf, copy_buf);
                 first_sub = false;
             } else {
+                std::ifstream ifs(sf, std::ios::binary);
                 std::string sub_ln;
                 bool skipped_hdr = false;
                 while (std::getline(ifs, sub_ln)) {
@@ -1881,8 +1894,7 @@ bool DownloadAndAssembleTrack(
         }
     } else {
         for (const auto& sf : seg_files) {
-            std::ifstream ifs(sf, std::ios::binary);
-            out_f << ifs.rdbuf();
+            AppendBinaryFile(out_f, sf, copy_buf);
         }
     }
     out_f.close();
@@ -2111,17 +2123,20 @@ bool DownloadAndAssembleLiveTrack(
 
     std::string assembled_ext = (track.media_type == "SUBTITLES") ? ".vtt" : ".mp4";
     out_assembled = track_dir / ("assembled_" + track.id + assembled_ext);
-    std::ofstream out_f(out_assembled, std::ios::binary);
+    std::vector<char> io_buf(1024 * 1024);
+    std::ofstream out_f;
+    out_f.rdbuf()->pubsetbuf(io_buf.data(), static_cast<std::streamsize>(io_buf.size()));
+    out_f.open(out_assembled, std::ios::binary);
     if (!out_f) return false;
 
+    std::vector<char> copy_buf(1024 * 1024);
+
     if (!init_file.empty() && std::filesystem::exists(init_file, ec)) {
-        std::ifstream ifs(init_file, std::ios::binary);
-        out_f << ifs.rdbuf();
+        AppendBinaryFile(out_f, init_file, copy_buf);
     }
 
     for (const auto& sf : seg_files) {
-        std::ifstream ifs(sf, std::ios::binary);
-        out_f << ifs.rdbuf();
+        AppendBinaryFile(out_f, sf, copy_buf);
     }
     out_f.close();
     return true;
@@ -2129,10 +2144,19 @@ bool DownloadAndAssembleLiveTrack(
 
 int RunFfmpegMux(const std::string& ffmpeg_bin, const std::vector<std::string>& args) {
 #ifdef _WIN32
+    auto escape_win_arg = [](const std::string& a) {
+        std::string out = "\"";
+        for (char c : a) {
+            if (c == '"') out += "\\\"";
+            else out.push_back(c);
+        }
+        out.push_back('"');
+        return out;
+    };
     std::ostringstream cmd;
-    cmd << "\"" << ffmpeg_bin << "\"";
+    cmd << escape_win_arg(ffmpeg_bin);
     for (const auto& a : args) {
-        cmd << " \"" << a << "\"";
+        cmd << " " << escape_win_arg(a);
     }
     std::string cmd_s = cmd.str();
     int wlen = MultiByteToWideChar(CP_UTF8, 0, cmd_s.data(), static_cast<int>(cmd_s.size()), nullptr, 0);

@@ -1600,7 +1600,14 @@ runTests().catch((err) => {
     const bgFull = fs.readFileSync(path.join(__dirname, '..', 'extension', 'js', 'background.js'), 'utf8');
     assert.ok(bgFull.includes('action: "radiumFetchBlobData"') && bgFull.includes('Could not read blob payload from page or background context'),
       'background.js interceptBlobDownload must fall back to radiumFetchBlobData when Service Worker fetch fails');
-    console.log('  -> PASS: Unregistered blob XHR lock, ISOLATED fetch, and radiumFetchBlobData fallback assertions passed');
+    const ackIdx = bgFull.indexOf('replyOnce({ success: true, accepted: true, taskId: effectiveTaskId, filename })');
+    const chunkIdx = bgFull.indexOf('sendNativeRpc("download.transferChunk"', ackIdx);
+    const completeIdx = bgFull.indexOf('sendNativeRpc("download.completeChunkedTransfer"', ackIdx);
+    assert.ok(ackIdx > 0 && chunkIdx > ackIdx && completeIdx > chunkIdx,
+      'background.js interceptBlobDownload must acknowledge immediately after startChunkedTransfer acceptance before chunk streaming to prevent radiumBlobFallback races');
+    assert.ok(bgFull.includes('sendNativeRpc("download.abortChunkedTransfer"'),
+      'background.js interceptBlobDownload must abort orphan staging sessions if post-accept chunk streaming fails');
+    console.log('  -> PASS: Unregistered blob XHR lock, ISOLATED fetch, early blob ack, and radiumFetchBlobData fallback assertions passed');
 
     // [22/22] GitHub Actions Artifact Redirect, ChatGPT Signed URL & Gemini Download Regression Tests
     console.log("\n[22/22] Testing GitHub Actions, ChatGPT Signed URL & Gemini Download Capture...");
@@ -1760,6 +1767,78 @@ runTests().catch((err) => {
     assert.strictEqual(sentRepeatCorrs.length, 3, "All 3 consecutive attempts must send download.offer");
     assert.strictEqual(new Set(sentRepeatCorrs).size, 3, "All 3 consecutive attempts must use distinct correlationIds");
     console.log("  -> PASS: 3 consecutive same-URL interception attempts used distinct correlationIds");
+
+    // Regression: HLS .m4s segments, init-v1-a1.mp4 fragments, and tabId -1 master manifests
+    const fnModule = require("../extension/js/function.js");
+    assert.strictEqual(
+      fnModule.isMediaSegmentRequest("https://cdn.example.com/hls/srv4/10953356-720p-av1.mp4/seg-4-v1-a1.m4s?hash=abc", "mp4", {}, 77),
+      true,
+      "isMediaSegmentRequest must reject .m4s segments even if ext is overridden to mp4"
+    );
+    assert.strictEqual(
+      fnModule.isMediaSegmentRequest("https://cdn.example.com/hls/srv4/10953356-1080p-av1.mp4/init-v1-a1.mp4?hash=abc", "mp4", {}, 77),
+      true,
+      "isMediaSegmentRequest must reject init-v1-a1.mp4 init fragments"
+    );
+    assert.strictEqual(
+      fnModule.isMediaSegmentRequest("https://cdn.example.com/videos/init_video.mp4", "mp4", {}, 77),
+      false,
+      "isMediaSegmentRequest must not false-positive on normal_init_video.mp4"
+    );
+
+    const addSegResp = await new Promise((resolve) => {
+      bgModule.handleRuntimeMessage(
+        {
+          action: "addMedia",
+          url: "https://cdn.example.com/hls/srv4/10953356-720p-av1.mp4/seg-4-v1-a1.m4s?hash=abc",
+          streamType: "DIRECT",
+          ext: "mp4",
+          tabUrl: "https://www.example.com/video-123/"
+        },
+        { tab: { id: 771, url: "https://www.example.com/video-123/", title: "Sample Video" } },
+        resolve
+      );
+    });
+    assert.strictEqual(addSegResp.added, false, "addMedia must reject .m4s segments");
+
+    // Simulate master.m3u8 arriving under tabId -1 before tabUrlMap has tab 772, then tab 772 registering
+    G.cacheData.set(-1, [{
+      candidateId: "cand-orphan-master",
+      url: "https://cdn.example.com/hls/v4/10953356/master.m3u8?hash=abc",
+      ext: "m3u8",
+      streamType: "HLS",
+      sourceType: "HLS_MANIFEST",
+      tabId: -1,
+      tabUrl: "https://www.example.com",
+      headers: { Referer: "https://www.example.com/" }
+    }]);
+    bgModule.updateTabDocument(772, "https://www.example.com/video-123/test/");
+    const adoptedList = G.cacheData.get(772) || [];
+    assert.ok(
+      adoptedList.some(c => c.candidateId === "cand-orphan-master"),
+      "updateTabDocument must adopt matching tabId -1 master manifest onto the active tab"
+    );
+
+    // Regression: HLS variant playlists on a different CDN path (/hls/srv4/...) must group under master.m3u8 (/hls/v4/...) via variantUrl
+    G.cacheData.set(773, []);
+    const masterCrossRes = fnModule.addOrDeduplicateMediaCandidate(773, {
+      url: "https://cdn.example.com/hls/v4/10953356-,240p-av1,720p-av1,1080p-av1,.mp4.urlset/master.m3u8?hash=abc",
+      ext: "m3u8",
+      streamType: "HLS",
+      sourceType: "HLS_MANIFEST",
+      cachedManifestBody: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1753688,RESOLUTION=1920x1080\nhttps://cdn.example.com/hls/srv4/10953356-1080p-av1.mp4/index-v1-a1.m3u8?hash=abc\n#EXT-X-STREAM-INF:BANDWIDTH=1098073,RESOLUTION=1280x720\nhttps://cdn.example.com/hls/srv4/10953356-720p-av1.mp4/index-v1-a1.m3u8?hash=abc\n#EXT-X-STREAM-INF:BANDWIDTH=217043,RESOLUTION=426x240\nhttps://cdn.example.com/hls/srv4/10953356-240p-av1.mp4/index-v1-a1.m3u8?hash=abc\n"
+    });
+    assert.strictEqual(masterCrossRes.added, true, "Cross-path master.m3u8 must be added");
+    const child720Res = fnModule.addOrDeduplicateMediaCandidate(773, {
+      url: "https://cdn.example.com/hls/srv4/10953356-720p-av1.mp4/index-v1-a1.m3u8?hash=abc",
+      ext: "m3u8",
+      streamType: "HLS",
+      sourceType: "HLS_MANIFEST"
+    });
+    assert.strictEqual(child720Res.added, false, "Cross-path 720p variant must group under master.m3u8");
+    assert.strictEqual(child720Res.groupedUnder, masterCrossRes.candidate.candidateId);
+    assert.strictEqual((G.cacheData.get(773) || []).length, 1, "Tab 773 must only keep the single master.m3u8 candidate");
+    console.log("  -> PASS: HLS .m4s/init segment suppression and tabId -1 manifest adoption assertions passed");
   })().catch((err) => {
     console.error(err);
     process.exit(1);

@@ -34,7 +34,12 @@ Result<void> SqliteStore::Open(const std::filesystem::path& db_path) {
     if (db_path.has_parent_path()) {
         std::filesystem::create_directories(db_path.parent_path(), ec);
     }
-    if (sqlite3_open(db_path.string().c_str(), &m_db) != SQLITE_OK) {
+#ifdef _WIN32
+    int open_rc = sqlite3_open16(db_path.wstring().c_str(), &m_db);
+#else
+    int open_rc = sqlite3_open(db_path.c_str(), &m_db);
+#endif
+    if (open_rc != SQLITE_OK) {
         std::string err = m_db ? sqlite3_errmsg(m_db) : "sqlite3_open failed";
         if (m_db) { sqlite3_close(m_db); m_db = nullptr; }
         return Result<void>::Err("ERR_SQLITE_OPEN", err);
@@ -505,7 +510,12 @@ Result<void> SqliteStore::UpdateTaskProgressAndSegments(
     sqlite3_bind_text(stmt, 19, state_s.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 20, task_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 21, state_s.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(stmt);
+    int step_rc = sqlite3_step(stmt);
+    if (step_rc != SQLITE_DONE) {
+        std::string err = sqlite3_errmsg(m_db);
+        sqlite3_finalize(stmt);
+        return Result<void>::Err("ERR_SQLITE_STEP", err);
+    }
     sqlite3_finalize(stmt);
 
     if (state == TaskState::kCompleted || state == TaskState::kCanceled) {
@@ -858,7 +868,12 @@ Result<void> SqliteStore::SetSetting(const std::string& key, const std::string& 
     sqlite3_bind_text(stmt, 1, key.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, value_json.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 3, NowEpochMs());
-    sqlite3_step(stmt);
+    int step_rc = sqlite3_step(stmt);
+    if (step_rc != SQLITE_DONE) {
+        std::string err = sqlite3_errmsg(m_db);
+        sqlite3_finalize(stmt);
+        return Result<void>::Err("ERR_SQLITE_STEP", err);
+    }
     sqlite3_finalize(stmt);
     return Result<void>::Ok();
 }
@@ -906,7 +921,12 @@ Result<void> SqliteStore::UpsertQueue(const QueueConfig& q) {
     sqlite3_bind_text(stmt, 6, q.start_time_local.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 7, q.stop_time_local.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 8, q.post_completion_action.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_step(stmt);
+    int step_rc = sqlite3_step(stmt);
+    if (step_rc != SQLITE_DONE) {
+        std::string err = sqlite3_errmsg(m_db);
+        sqlite3_finalize(stmt);
+        return Result<void>::Err("ERR_SQLITE_STEP", err);
+    }
     sqlite3_finalize(stmt);
     return Result<void>::Ok();
 }
