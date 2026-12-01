@@ -143,7 +143,7 @@ jobs:
           npx playwright install chromium
 
       - name: Download Staged Build Artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: radium-build-binaries-x64
           path: staged_artifacts
@@ -328,7 +328,7 @@ jobs:
           npx playwright install chromium
 
       - name: Download Staged Build Artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: radium-build-binaries-x64
           path: staged_artifacts

@@ -326,7 +326,7 @@ jobs:
           npx playwright install chromium
 
       - name: Download Staged Release Packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: radium-dist-windows-x64
           path: dist
@@ -617,7 +617,7 @@ jobs:
           npx playwright install chromium
 
       - name: Download Staged Release Packages (ARM64)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: radium-dist-windows-arm64
           path: dist
@@ -665,13 +665,13 @@ jobs:
           submodules: false
 
       - name: Download x64 MSIX Package
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: radium-msix-windows-x64
           path: release/msix
 
       - name: Download ARM64 MSIX Package
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: radium-msix-windows-arm64
           path: release/msix
@@ -718,19 +718,19 @@ jobs:
           submodules: false
 
       - name: Download Staged x64 Release Packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: radium-dist-windows-x64
           path: dist
 
       - name: Download Staged ARM64 Release Packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: radium-dist-windows-arm64
           path: dist
 
       - name: Download Staged MSIX Packages & Bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: radium-msix-store-submission
           path: dist
