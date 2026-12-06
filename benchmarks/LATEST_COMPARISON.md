@@ -3,10 +3,10 @@
 **Execution Environment:** `GitHub Actions Hosted Windows Runner`  
 **Execution Timestamp (UTC):** `2026-10-20`  
 **Host Platform:** `Windows 2022Server (AMD64)`  
-**Processor:** `AMD64 Family 25 Model 17 Stepping 1, AuthenticAMD` (4 logical cores)  
+**Processor:** `AMD64 Family 25 Model 1 Stepping 1, AuthenticAMD` (4 logical cores)  
 **System RAM:** `15.99 GB`  
-**Runner Label:** `GitHub Actions 1000000470` (GitHub Actions: `True`)  
-**Commit SHA:** [`b83006a`](https://github.com/alve33/Radium-Download-Manager/commit/b83006a20da51556d9a7f97b640c56ee58bc6ce3)  
+**Runner Label:** `GitHub Actions 1000000508` (GitHub Actions: `True`)  
+**Commit SHA:** [`63856f0`](https://github.com/alve33/Radium-Download-Manager/commit/63856f0524c8e8ddfbf705a01dd406340c740431)  
 
 ---
 
@@ -39,9 +39,9 @@ Evaluates maximum unthrottled loopback throughput, segment scheduling, and memor
 
 | Tool | Connections | Status | Median Time | Median Throughput (MiB/s) | Median Throughput (Mbps) | Peak RSS (MB) | CPU Time (ms) | Peak Conns | SHA256 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Radium Download Manager** | 8 | `COMPLETED` | **2.487 s** | **102.94 MiB/s** | 863.5 Mbps | 17.61 MB | 5625.0 ms | 7 | PASS |
-| **Radium Download Manager** | 32 | `COMPLETED` | **3.825 s** | **66.93 MiB/s** | 561.5 Mbps | 19.87 MB | 11531.2 ms | 9 | PASS |
-| **aria2** | 16 | `COMPLETED` | **2.455 s** | **104.28 MiB/s** | 874.8 Mbps | 20.76 MB | 390.6 ms | 12 | PASS |
+| **Radium Download Manager** | 8 | `COMPLETED` | **1.646 s** | **155.52 MiB/s** | 1304.6 Mbps | 17.54 MB | 4375.0 ms | 7 | PASS |
+| **Radium Download Manager** | 32 | `COMPLETED` | **3.663 s** | **69.89 MiB/s** | 586.2 Mbps | 19.77 MB | 13265.6 ms | 9 | PASS |
+| **aria2** | 16 | `COMPLETED` | **1.341 s** | **190.90 MiB/s** | 1601.4 Mbps | 21.51 MB | 453.1 ms | 13 | PASS |
 | **Internet Download Manager** | 16 | `SKIPPED` | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
 | **Free Download Manager** | 16 | `SKIPPED` | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
 
@@ -56,9 +56,9 @@ Evaluates parallel work-stealing speedup under server-enforced per-connection ra
 
 | Tool | Connections | Status | Median Time | Median Throughput (MiB/s) | Median Throughput (Mbps) | Peak RSS (MB) | CPU Time (ms) | Peak Conns | SHA256 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Radium Download Manager** | 8 | `COMPLETED` | **8.522 s** | **7.51 MiB/s** | 63.0 Mbps | 17.68 MB | 46.9 ms | 8 | PASS |
-| **Radium Download Manager** | 32 | `COMPLETED` | **3.366 s** | **19.01 MiB/s** | 159.5 Mbps | 32.91 MB | 109.4 ms | 42 | PASS |
-| **aria2** | 16 | `COMPLETED` | **4.716 s** | **13.57 MiB/s** | 113.8 Mbps | 21.09 MB | 62.5 ms | 16 | PASS |
+| **Radium Download Manager** | 8 | `COMPLETED` | **8.424 s** | **7.60 MiB/s** | 63.7 Mbps | 17.82 MB | 78.1 ms | 7 | PASS |
+| **Radium Download Manager** | 32 | `COMPLETED` | **3.218 s** | **19.89 MiB/s** | 166.8 Mbps | 32.41 MB | 140.6 ms | 40 | PASS |
+| **aria2** | 16 | `COMPLETED` | **4.372 s** | **14.64 MiB/s** | 122.8 Mbps | 22.18 MB | 140.6 ms | 15 | PASS |
 | **Internet Download Manager** | 16 | `SKIPPED` | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
 | **Free Download Manager** | 16 | `SKIPPED` | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
 
@@ -73,9 +73,9 @@ Verifies graceful single-stream fallback when server does not support RFC 7233 b
 
 | Tool | Connections | Status | Median Time | Median Throughput (MiB/s) | Median Throughput (Mbps) | Peak RSS (MB) | CPU Time (ms) | Peak Conns | SHA256 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Radium Download Manager** | 8 | `COMPLETED` | **0.123 s** | **129.72 MiB/s** | 1088.2 Mbps | 13.29 MB | 46.9 ms | 1 | PASS |
-| **Radium Download Manager** | 32 | `COMPLETED` | **0.174 s** | **92.02 MiB/s** | 771.9 Mbps | 13.32 MB | 15.6 ms | 1 | PASS |
-| **aria2** | 16 | `COMPLETED` | **0.156 s** | **102.50 MiB/s** | 859.8 Mbps | 11.25 MB | 62.5 ms | 8 | PASS |
+| **Radium Download Manager** | 8 | `COMPLETED` | **0.130 s** | **122.85 MiB/s** | 1030.5 Mbps | 13.28 MB | 62.5 ms | 1 | PASS |
+| **Radium Download Manager** | 32 | `COMPLETED` | **0.130 s** | **123.23 MiB/s** | 1033.8 Mbps | 13.36 MB | 46.9 ms | 1 | PASS |
+| **aria2** | 16 | `COMPLETED` | **0.101 s** | **158.39 MiB/s** | 1328.7 Mbps | 11.07 MB | 78.1 ms | 9 | PASS |
 | **Internet Download Manager** | 16 | `SKIPPED` | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
 | **Free Download Manager** | 16 | `SKIPPED` | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
 
