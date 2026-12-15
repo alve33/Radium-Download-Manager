@@ -2025,21 +2025,8 @@ TaskDetailsViewModel DesktopView::BuildSelectedTaskDetails() const {
     if (vm.progress_summary == "DOWNLOADING") vm.progress_summary = "Downloading";
     if (t.state == TaskState::kCompleted || t.state == TaskState::kPaused) {
         vm.speed_summary.clear();
-    } else if (t.speed_bps == 0) {
-        vm.speed_summary = "0 B/s";
     } else {
-        double b = static_cast<double>(t.speed_bps);
-        char sbuf[32];
-        if (t.speed_bps >= 1073741824ULL) {
-            std::snprintf(sbuf, sizeof(sbuf), "%.1f GB/s", b / 1073741824.0);
-        } else if (t.speed_bps >= 1048576ULL) {
-            std::snprintf(sbuf, sizeof(sbuf), "%.1f MB/s", b / 1048576.0);
-        } else if (t.speed_bps >= 1024ULL) {
-            std::snprintf(sbuf, sizeof(sbuf), "%.1f KB/s", b / 1024.0);
-        } else {
-            std::snprintf(sbuf, sizeof(sbuf), "%llu B/s", static_cast<unsigned long long>(t.speed_bps));
-        }
-        vm.speed_summary = sbuf;
+        vm.speed_summary = FormatSpeed(t.speed_bps);
     }
     vm.created_time_str = FormatTimestampUtc(t.created_at_ms);
     vm.updated_time_str = FormatTimestampUtc(t.updated_at_ms);
@@ -3431,6 +3418,130 @@ Result<int> DesktopView::ActionClearCompletedHistory() {
     return r;
 }
 
+DesktopView::FileOpenProbeResult DesktopView::ProbeCompletedTaskFile(const TaskModel& task) {
+    FileOpenProbeResult res;
+
+    const std::string& save_dir = task.save_dir;
+    std::string file_name = task.file_name;
+    if (task.task_type == TaskType::kTorrent && file_name.empty() && task.torrent_file_paths.size() == 1) {
+        file_name = task.torrent_file_paths.front();
+    }
+
+    if (save_dir.empty() || file_name.empty() ||
+        save_dir.find('\0') != std::string::npos ||
+        file_name.find('\0') != std::string::npos ||
+        file_name == "." || file_name == "..") {
+        res.status = FileOpenProbeStatus::kInvalidPath;
+        res.error_code = "ERR_INVALID_PATH";
+        res.dialog_title = "Invalid File Path";
+        res.dialog_message = "The recorded file path for this download is invalid and cannot be opened.";
+        return res;
+    }
+
+    const std::filesystem::path fp = PathSanitizer::Utf8ToPath(save_dir) / PathSanitizer::Utf8ToPath(file_name);
+    if (fp.empty()) {
+        res.status = FileOpenProbeStatus::kInvalidPath;
+        res.error_code = "ERR_INVALID_PATH";
+        res.dialog_title = "Invalid File Path";
+        res.dialog_message = "The recorded file path for this download is invalid and cannot be opened.";
+        return res;
+    }
+
+    res.resolved_path = fp;
+
+#ifdef _WIN32
+    const std::wstring wpath = fp.wstring();
+    const DWORD attrs = GetFileAttributesW(wpath.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        res.status = FileOpenProbeStatus::kExists;
+        return res;
+    }
+
+    const DWORD err = GetLastError();
+    if (err == ERROR_INVALID_NAME || err == ERROR_BAD_PATHNAME ||
+        err == ERROR_FILENAME_EXCED_RANGE || err == ERROR_DIRECTORY) {
+        res.status = FileOpenProbeStatus::kInvalidPath;
+        res.error_code = "ERR_INVALID_PATH";
+        res.dialog_title = "Invalid File Path";
+        res.dialog_message = "The recorded file path for this download is invalid and cannot be opened.";
+        return res;
+    }
+
+    if (err == ERROR_ACCESS_DENIED || err == ERROR_NETWORK_ACCESS_DENIED ||
+        err == ERROR_BAD_NETPATH || err == ERROR_BAD_NET_NAME ||
+        err == ERROR_NETNAME_DELETED || err == ERROR_BAD_NET_RESP ||
+        err == ERROR_NOT_READY || err == ERROR_DEV_NOT_EXIST ||
+        err == ERROR_INVALID_DRIVE || err == ERROR_UNRECOGNIZED_VOLUME ||
+        err == ERROR_LOGON_FAILURE || err == ERROR_SHARING_VIOLATION ||
+        err == ERROR_LOCK_VIOLATION) {
+        res.status = FileOpenProbeStatus::kInaccessible;
+        res.error_code = "ERR_FILE_INACCESSIBLE";
+        res.dialog_title = "Unable to Access File";
+        res.dialog_message = "The file location cannot be accessed. Check your permissions or make sure the drive or network location is available.";
+        return res;
+    }
+
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+        if (err == ERROR_PATH_NOT_FOUND && fp.has_root_name()) {
+            const std::wstring root = fp.root_name().wstring();
+            if (root.size() == 2 && root[1] == L':' &&
+                GetDriveTypeW((root + L"\\").c_str()) == DRIVE_NO_ROOT_DIR) {
+                res.status = FileOpenProbeStatus::kInaccessible;
+                res.error_code = "ERR_FILE_INACCESSIBLE";
+                res.dialog_title = "Unable to Access File";
+                res.dialog_message = "The file location cannot be accessed. Check your permissions or make sure the drive or network location is available.";
+                return res;
+            }
+        }
+        res.status = FileOpenProbeStatus::kNotFound;
+        res.error_code = "ERR_FILE_MISSING";
+        res.dialog_title = "File Not Found";
+        res.dialog_message = "This file no longer exists at its original location. It may have been deleted or moved.";
+        return res;
+    }
+
+    res.status = FileOpenProbeStatus::kFilesystemError;
+    res.error_code = "ERR_FILESYSTEM";
+    res.dialog_title = "Unable to Open File";
+    res.dialog_message = "A filesystem error occurred while checking this file. It could not be opened.";
+    return res;
+#else
+    std::error_code ec;
+    const auto st = std::filesystem::status(fp, ec);
+    if (!ec && std::filesystem::exists(st)) {
+        res.status = FileOpenProbeStatus::kExists;
+        return res;
+    }
+    if (!ec || ec == std::errc::no_such_file_or_directory) {
+        res.status = FileOpenProbeStatus::kNotFound;
+        res.error_code = "ERR_FILE_MISSING";
+        res.dialog_title = "File Not Found";
+        res.dialog_message = "This file no longer exists at its original location. It may have been deleted or moved.";
+        return res;
+    }
+    if (ec == std::errc::permission_denied || ec == std::errc::no_such_device) {
+        res.status = FileOpenProbeStatus::kInaccessible;
+        res.error_code = "ERR_FILE_INACCESSIBLE";
+        res.dialog_title = "Unable to Access File";
+        res.dialog_message = "The file location cannot be accessed. Check your permissions or make sure the drive or network location is available.";
+        return res;
+    }
+    if (ec == std::errc::invalid_argument || ec == std::errc::filename_too_long ||
+        ec == std::errc::not_a_directory) {
+        res.status = FileOpenProbeStatus::kInvalidPath;
+        res.error_code = "ERR_INVALID_PATH";
+        res.dialog_title = "Invalid File Path";
+        res.dialog_message = "The recorded file path for this download is invalid and cannot be opened.";
+        return res;
+    }
+    res.status = FileOpenProbeStatus::kFilesystemError;
+    res.error_code = "ERR_FILESYSTEM";
+    res.dialog_title = "Unable to Open File";
+    res.dialog_message = "A filesystem error occurred while checking this file. It could not be opened.";
+    return res;
+#endif
+}
+
 Result<std::filesystem::path> DesktopView::ActionOpenCompletedFile(bool dry_run) {
     if (m_selected_task_id.empty()) {
         return Result<std::filesystem::path>::Err("ERR_NO_SELECTION", "No task selected");
@@ -3446,19 +3557,89 @@ Result<std::filesystem::path> DesktopView::ActionOpenCompletedFile(bool dry_run)
     if (t->state != TaskState::kCompleted) {
         return Result<std::filesystem::path>::Err("ERR_NOT_COMPLETED", "File is not yet completed");
     }
-    std::filesystem::path fp = std::filesystem::path(t->save_dir) / t->file_name;
-    std::error_code ec;
-    if (!std::filesystem::exists(fp, ec)) {
-        m_last_feedback_message = "File no longer exists on disk: " + fp.string();
-        return Result<std::filesystem::path>::Err("ERR_FILE_MISSING", m_last_feedback_message);
-    }
-    if (!dry_run) {
+
+    auto notify_user = [this, dry_run](const std::string& title, const std::string& message, bool is_error) {
+        if (dry_run) return;
+        if (m_message_dialog_cb) {
+            m_message_dialog_cb(title, message, is_error);
+            return;
+        }
 #ifdef _WIN32
-        ShellExecuteW(nullptr, L"open", fp.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        MessageBoxW(m_hwnd,
+                    Utf8ToW(message).c_str(),
+                    Utf8ToW(title).c_str(),
+                    MB_OK | (is_error ? MB_ICONERROR : MB_ICONWARNING));
+#else
+        (void)title;
+        (void)message;
+        (void)is_error;
 #endif
+    };
+
+    const auto probe = ProbeCompletedTaskFile(*t);
+    if (probe.status != FileOpenProbeStatus::kExists) {
+        m_last_feedback_message = probe.dialog_message;
+        notify_user(probe.dialog_title,
+                    probe.dialog_message,
+                    probe.status == FileOpenProbeStatus::kFilesystemError);
+        return Result<std::filesystem::path>::Err(probe.error_code, probe.dialog_message);
     }
-    m_last_feedback_message = "Opened file: " + PathSanitizer::PathToUtf8(fp.filename());
-    return Result<std::filesystem::path>::Ok(fp);
+
+    if (!dry_run) {
+        if (m_file_launch_cb) {
+            std::string launch_err;
+            if (!m_file_launch_cb(probe.resolved_path, launch_err)) {
+                if (launch_err == "ERR_FILE_MISSING") {
+                    const std::string title = "File Not Found";
+                    const std::string msg = "This file no longer exists at its original location. It may have been deleted or moved.";
+                    m_last_feedback_message = msg;
+                    notify_user(title, msg, false);
+                    return Result<std::filesystem::path>::Err("ERR_FILE_MISSING", msg);
+                }
+                if (launch_err == "ERR_FILE_INACCESSIBLE") {
+                    const std::string title = "Unable to Access File";
+                    const std::string msg = "The file location cannot be accessed. Check your permissions or make sure the drive or network location is available.";
+                    m_last_feedback_message = msg;
+                    notify_user(title, msg, false);
+                    return Result<std::filesystem::path>::Err("ERR_FILE_INACCESSIBLE", msg);
+                }
+                const std::string title = "Unable to Open File";
+                const std::string msg = "Windows could not open this file. No default application may be associated with it, or the file could not be launched.";
+                m_last_feedback_message = msg;
+                notify_user(title, msg, true);
+                return Result<std::filesystem::path>::Err("ERR_OPEN_FAILED", msg);
+            }
+        } else {
+#ifdef _WIN32
+            HINSTANCE res = ShellExecuteW(m_hwnd, L"open", probe.resolved_path.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            const intptr_t code = reinterpret_cast<intptr_t>(res);
+            if (code <= 32) {
+                if (code == SE_ERR_FNF || code == SE_ERR_PNF) {
+                    const std::string title = "File Not Found";
+                    const std::string msg = "This file no longer exists at its original location. It may have been deleted or moved.";
+                    m_last_feedback_message = msg;
+                    notify_user(title, msg, false);
+                    return Result<std::filesystem::path>::Err("ERR_FILE_MISSING", msg);
+                }
+                if (code == SE_ERR_ACCESSDENIED) {
+                    const std::string title = "Unable to Access File";
+                    const std::string msg = "The file location cannot be accessed. Check your permissions or make sure the drive or network location is available.";
+                    m_last_feedback_message = msg;
+                    notify_user(title, msg, false);
+                    return Result<std::filesystem::path>::Err("ERR_FILE_INACCESSIBLE", msg);
+                }
+                const std::string title = "Unable to Open File";
+                const std::string msg = "Windows could not open this file. No default application may be associated with it, or the file could not be launched.";
+                m_last_feedback_message = msg;
+                notify_user(title, msg, true);
+                return Result<std::filesystem::path>::Err("ERR_OPEN_FAILED", msg);
+            }
+#endif
+        }
+    }
+
+    m_last_feedback_message = "Opened file: " + PathSanitizer::PathToUtf8(probe.resolved_path.filename());
+    return Result<std::filesystem::path>::Ok(probe.resolved_path);
 }
 
 Result<std::filesystem::path> DesktopView::ActionOpenDestinationFolder(bool dry_run) {

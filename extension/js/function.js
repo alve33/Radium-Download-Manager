@@ -199,6 +199,21 @@ function sanitizeFilename(filename, fallback = "download") {
   return clean || fallback;
 }
 
+function isServiceWorkerVirtualDownloadUrl(url) {
+  if (!url || typeof url !== "string") return false;
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase();
+    // Telegram Web K/A/Z Service Worker virtual download streams (e.g. https://web.telegram.org/k/d/1396588045)
+    // only exist inside the browser's Service Worker and cannot be fetched externally over HTTP.
+    if ((host === "web.telegram.org" || host.endsWith(".telegram.org")) &&
+        /^\/[akz]\/d\/[^/]+/i.test(u.pathname)) {
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
 function isDownloadEligible(params = {}) {
   const {
     url = "",
@@ -226,7 +241,8 @@ function isDownloadEligible(params = {}) {
     u.includes("gemini.google.com") ||
     u.includes("bard.google.com") ||
     u.includes("aistudio.google.com") ||
-    u.includes("googleusercontent.com")
+    u.includes("googleusercontent.com") ||
+    u.includes("muse.ai")
   ));
   const isAiWebBlob = isWebBlob && (isAiWebHost(targetUrl) || isAiWebHost(tabUrl));
   const isAiWebData = targetUrl.startsWith("data:") && isAiWebHost(tabUrl);
@@ -240,6 +256,11 @@ function isDownloadEligible(params = {}) {
   // 2. Exclude disabled/blocked hostnames
   if (isSiteDisabled(tabUrl || targetUrl)) {
     return { eligible: false, reason: "SITE_EXCLUDED" };
+  }
+
+  // 2b. Exclude browser Service Worker virtual download endpoints that only exist in-browser
+  if (isServiceWorkerVirtualDownloadUrl(targetUrl)) {
+    return { eligible: false, reason: "SERVICE_WORKER_VIRTUAL_URL" };
   }
 
   const queryFilename = extractFilenameFromUrlQuery(targetUrl);
@@ -596,6 +617,7 @@ function normalizeMediaUrl(url) {
 
 function isMediaSegmentRequest(url, ext, responseHeaderMap, tabId) {
   const urlExt = extractUrlExtension(url);
+  if (ext === "srt" || urlExt === "srt" || ext === "vtt" || urlExt === "vtt") return true;
   if (G.SegmentExts.has(ext) || G.SegmentExts.has(urlExt)) return true;
   try {
     const u = new URL(url);
@@ -611,6 +633,15 @@ function isMediaSegmentRequest(url, ext, responseHeaderMap, tabId) {
     if ((host.includes("bilivideo.com") || host.includes("bilivideo.cn") || host.includes("akamaized.net")) &&
         (u.pathname.endsWith(".m4s") || u.searchParams.has("mcdnid"))) {
       return true;
+    }
+    // Suppress Facebook DASH video-only / audio-only segment fragments (efg contains "dash_")
+    if (host.includes("fbcdn.net") && u.searchParams.has("efg")) {
+      try {
+        const efgDecoded = typeof atob === "function" ? atob(u.searchParams.get("efg") || "") : "";
+        if (efgDecoded.includes("dash_")) {
+          return true;
+        }
+      } catch (_) {}
     }
   } catch (_) {}
 
@@ -1592,6 +1623,7 @@ var exportedFns = {
   isBlobOrDataUrl,
   classifyDownloadMechanism,
   sanitizeFilename,
+  isServiceWorkerVirtualDownloadUrl,
   isDownloadEligible
 };
 

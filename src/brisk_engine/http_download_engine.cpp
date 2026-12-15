@@ -5,6 +5,7 @@
 #include "common/crypto_utils.hpp"
 #include "common/logger.hpp"
 #include "common/path_sanitizer.hpp"
+#include "common/speed_meter.hpp"
 #include "common/startup_diagnostic.hpp"
 
 #include <algorithm>
@@ -471,11 +472,10 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
     uint64_t single_stream_written = is_resume ? resume_start : 0;
     uint64_t single_stream_speed = 0;
     auto transfer_start_tp = std::chrono::steady_clock::now();
-    auto last_progress_tp = transfer_start_tp;
-    uint64_t last_progress_bytes = single_stream_written;
+    radium::TransferSpeedMeter speed_meter;
+    speed_meter.Reset(single_stream_written, transfer_start_tp);
     std::mutex progress_mu;
-    auto seg_last_progress_tp = transfer_start_tp;
-    uint64_t seg_last_progress_bytes = 0;
+    auto last_emit_tp = transfer_start_tp;
     bool seg_first_progress_emitted = false;
     uint32_t base_max_conns = std::clamp(task.max_connections > 0 ? task.max_connections : 8u, 1u, 32u);
     std::string target_host;
@@ -499,18 +499,15 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         std::unique_lock<std::mutex> plk(progress_mu, std::try_to_lock);
         if (!plk.owns_lock()) return;
         auto now = std::chrono::steady_clock::now();
-        auto diff_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - seg_last_progress_tp).count();
-        if (!force_first && seg_first_progress_emitted && diff_ms < 80) {
+        auto diff_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_emit_tp).count();
+        if (!force_first && seg_first_progress_emitted && diff_ms < 100) {
             return;
         }
         uint64_t dl = scheduler->TotalDownloadedBytes();
         if (dl == 0) return;
         seg_first_progress_emitted = true;
-        uint64_t delta_bytes = (dl >= seg_last_progress_bytes) ? (dl - seg_last_progress_bytes) : 0;
-        double dt_sec = std::max<double>(0.02, static_cast<double>(std::max<int64_t>(1, diff_ms)) / 1000.0);
-        uint64_t physical_bps = static_cast<uint64_t>(static_cast<double>(delta_bytes) / dt_sec);
-        seg_last_progress_bytes = dl;
-        seg_last_progress_tp = now;
+        uint64_t physical_bps = speed_meter.Update(dl, now);
+        last_emit_tp = now;
 
         EngineProgress ep;
         ep.task_id = task.task_id;
@@ -653,7 +650,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                         response_range_start = meta.range_start;
                         response_range_end = meta.range_end;
                         captured_retry_after_sec_w = meta.retry_after_sec;
-                        if (meta.status_code == 429 || meta.status_code >= 500) {
+                        if (meta.status_code == 428 || meta.status_code == 429 || meta.status_code >= 500) {
                             return HeaderAction::kAbort;
                         }
                         if (meta.status_code == 416) {
@@ -671,6 +668,9 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                             disable_splitting.store(true);
                             RADIUM_LOG_WARN("BriskEngine", "Server returned 200 OK to range request on worker (expected " +
                                 std::to_string(curr) + "-" + std::to_string(end) + "); aborting secondary stream");
+                            return HeaderAction::kAbort;
+                        }
+                        if (meta.status_code >= 400) {
                             return HeaderAction::kAbort;
                         }
                         if (meta.status_code != 206 || !meta.is_partial_content || meta.content_range_malformed) {
@@ -931,7 +931,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                             seg->active_worker.store(false);
                             std::lock_guard<std::mutex> lk(err_mu);
                             fatal_error = Error{
-                                (response_status == 429) ? "ERR_HTTP_429_RATE_LIMITED" : "ERR_HTTP_503",
+                                (response_status == 428 || response_status == 429) ? "ERR_HTTP_429_RATE_LIMITED" : "ERR_HTTP_503",
                                 "Server requested Retry-After delay of " + std::to_string(captured_retry_after_sec_w) + "s",
                                 true, true
                             };
@@ -1097,6 +1097,13 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                     auto orig_u = HttpClient::ParseUrl(task.url);
                     auto final_u = HttpClient::ParseUrl(meta.final_url);
                     if (orig_u.ok() && final_u.ok()) {
+                        if (!final_u.value->host.empty()) {
+                            target_host = final_u.value->host;
+                            if (auto learned_cap = HostLimits::Global().GetCap(target_host)) {
+                                base_max_conns = std::min(base_max_conns, *learned_cap);
+                                max_conns = std::min(max_conns, *learned_cap);
+                            }
+                        }
                         bool cross_origin = (orig_u.value->scheme != final_u.value->scheme ||
                                              orig_u.value->host != final_u.value->host ||
                                              orig_u.value->port != final_u.value->port);
@@ -1274,7 +1281,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                     if (meta.status_code != 206 || meta.range_start != single_stream_written) {
                         single_stream_written = 0;
                         single_stream_resuming = false;
-                        last_progress_bytes = 0;
+                        speed_meter.Reset(0);
                     }
                 }
 
@@ -1314,6 +1321,11 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                     } else {
                         scheduler->InitializeEquipartition(max_conns);
                     }
+                    speed_meter.Reset(scheduler->TotalDownloadedBytes());
+                    {
+                        std::lock_guard<std::mutex> plk(progress_mu);
+                        last_emit_tp = std::chrono::steady_clock::now();
+                    }
                     seg0 = scheduler->AcquireNextOrStealSegment(false);
                     if (seg0) {
                         seg0->active_worker.store(true);
@@ -1345,6 +1357,11 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                     }
                 } else {
                     is_segmented = false;
+                    speed_meter.Reset(single_stream_written);
+                    {
+                        std::lock_guard<std::mutex> plk(progress_mu);
+                        last_emit_tp = std::chrono::steady_clock::now();
+                    }
                     task.status_detail = "Downloading (1 connection)";
                     if (on_progress) {
                         EngineProgress ep;
@@ -1484,14 +1501,10 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                     task.downloaded_bytes = single_stream_written;
 
                     auto now = std::chrono::steady_clock::now();
-                    auto diff_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_progress_tp).count();
-                    if ((is_first_single || diff_ms >= 80) && on_progress) {
-                        uint64_t delta_bytes = (single_stream_written >= last_progress_bytes) ? (single_stream_written - last_progress_bytes) : 0;
-                        double dt_sec = std::max<double>(0.02, static_cast<double>(std::max<int64_t>(1, diff_ms)) / 1000.0);
-                        uint64_t physical_bps = static_cast<uint64_t>(static_cast<double>(delta_bytes) / dt_sec);
-                        single_stream_speed = physical_bps;
-                        last_progress_bytes = single_stream_written;
-                        last_progress_tp = now;
+                    auto diff_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_emit_tp).count();
+                    if ((is_first_single || diff_ms >= 100) && on_progress) {
+                        single_stream_speed = speed_meter.Update(single_stream_written, now);
+                        last_emit_tp = now;
 
                         EngineProgress ep;
                         ep.task_id = task.task_id;
@@ -1520,7 +1533,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
             is_resume = false;
             single_stream_resuming = false;
             single_stream_written = 0;
-            last_progress_bytes = 0;
+            speed_meter.Reset(0);
             if (!part_path.empty()) {
                 std::error_code ec_rm;
                 std::filesystem::remove(part_path, ec_rm);
@@ -1553,7 +1566,8 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         }
 
         // Single-stream automatic retry & resume on transient connection resets / timeouts / premature EOF
-        bool single_stream_incomplete = (!is_segmented && task.total_bytes > 0 && single_stream_written < task.total_bytes);
+        bool non_retryable_initial_err = (!initial_res.ok() && initial_res.error && !initial_res.error->retryable);
+        bool single_stream_incomplete = (!is_segmented && !non_retryable_initial_err && task.total_bytes > 0 && single_stream_written < task.total_bytes);
         bool retryable_net_err = (!initial_res.ok() && initial_res.error && initial_res.error->retryable);
         if (!is_segmented && !fatal_abort.load() && !pause_requested.load() && !cancel_requested.load() &&
             initial_attempt < kMaxInitialAttempts && (single_stream_incomplete || retryable_net_err)) {
@@ -1568,7 +1582,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
             } else {
                 single_stream_written = 0;
                 single_stream_resuming = false;
-                last_progress_bytes = 0;
+                speed_meter.Reset(0);
             }
             int backoff_ms = std::min(8000, 500 * (1 << (initial_attempt - 1)));
             RADIUM_LOG_WARN("HttpEngine", "Task " + task.task_id + ": Single-stream interrupted at " +
@@ -1597,10 +1611,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         if (!scheduler->AllCompleted() && !fatal_abort.load() && !pause_requested.load() && !cancel_requested.load()) {
             secondary_workers.emplace_back(worker_fn, 0);
         }
-        uint64_t initial_bytes = scheduler->TotalDownloadedBytes();
-        auto last_sp_tp = std::chrono::steady_clock::now();
-        uint64_t last_sp_bytes = initial_bytes;
-        uint64_t current_speed = 0;
+        uint64_t current_speed = speed_meter.Current();
         uint32_t spawned = max_conns;
 
         while (!scheduler->AllCompleted() && !fatal_abort.load() && !pause_requested.load() && !cancel_requested.load()) {
@@ -1619,18 +1630,16 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                 secondary_workers.emplace_back(worker_fn, spawned++);
             }
 
-            auto diff_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_sp_tp).count();
+            std::unique_lock<std::mutex> plk(progress_mu);
+            auto diff_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_emit_tp).count();
             if (diff_ms >= 100) {
                 uint64_t dl = scheduler->TotalDownloadedBytes();
                 task.downloaded_bytes = dl;
                 task.segments = scheduler->GetSnapshots();
                 task.status_detail = "Downloading (" + std::to_string(scheduler->ActiveWorkerCount()) + " active connections)";
-                uint64_t delta_bytes = (dl >= last_sp_bytes) ? (dl - last_sp_bytes) : 0;
-                double dt_sec = std::max<double>(0.05, static_cast<double>(diff_ms) / 1000.0);
-                uint64_t physical_bps = static_cast<uint64_t>(static_cast<double>(delta_bytes) / dt_sec);
-                current_speed = physical_bps;
-                last_sp_bytes = dl;
-                last_sp_tp = now;
+                current_speed = speed_meter.Update(dl, now);
+                last_emit_tp = now;
+                plk.unlock();
 
                 if (on_progress) {
                     EngineProgress ep;
@@ -1669,6 +1678,14 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
             }
             // If paused while connecting/probing on resume (single_stream_written == 0),
             // preserve existing task.total_bytes, task.downloaded_bytes, and task.segments.
+        } else if (!fatal_abort.load() && !initial_res.ok() && initial_res.error && (!initial_res.error->retryable || single_stream_written == 0) && !cancel_requested.load()) {
+            task.state = initial_res.error->user_action_resumable ? TaskState::kPaused : TaskState::kFailed;
+            task.error_code = initial_res.error->code;
+            task.error_message = initial_res.error->message;
+            task.status_detail = task.error_message;
+            return Result<std::filesystem::path>::Err(
+                initial_res.error->code, initial_res.error->message,
+                initial_res.error->retryable, initial_res.error->user_action_resumable);
         } else if (task.total_bytes > 0 && single_stream_written < task.total_bytes && !cancel_requested.load()) {
             task.state = TaskState::kFailed;
             task.error_code = "ERR_CONNECTION_CLOSED_PREMATURELY";

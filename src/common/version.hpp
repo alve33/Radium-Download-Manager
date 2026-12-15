@@ -12,7 +12,7 @@
 #endif
 
 #ifndef RADIUM_VERSION_PATCH
-#define RADIUM_VERSION_PATCH 0
+#define RADIUM_VERSION_PATCH 1
 #endif
 
 #ifndef RADIUM_VERSION_BUILD
@@ -20,7 +20,7 @@
 #endif
 
 #ifndef RADIUM_VERSION_STRING
-#define RADIUM_VERSION_STRING "2.2.0"
+#define RADIUM_VERSION_STRING "2.2.1"
 #endif
 
 #ifndef RADIUM_PRODUCT_NAME

@@ -7,6 +7,7 @@
 #include "common/json_mini.hpp"
 #include "common/logger.hpp"
 #include "common/path_sanitizer.hpp"
+#include "common/speed_meter.hpp"
 #include "common/startup_diagnostic.hpp"
 
 #include <algorithm>
@@ -1610,7 +1611,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
     task.state = TaskState::kDownloading;
     task.status_detail = "Starting media stream worker...";
 
-    static const std::regex kProgressRe(R"((\d+)/(\d+)\s+(\d+(?:\.\d+)?)%\s*\|\s*([0-9.]+)MB/([0-9.]+)MB\s*\|\s*([0-9.]+)MBps)");
+    static const std::regex kProgressRe(R"((\d+)/(\d+)\s+(\d+(?:\.\d+)?)%\s*\|\s*([0-9.]+)(B|KB|KiB|MB|MiB|GB|GiB)/([0-9.]+)(B|KB|KiB|MB|MiB|GB|GiB)\s*\|\s*([0-9.]+)(B|KB|KiB|MB|MiB|GB|GiB)(?:ps|/s))");
     std::string last_error_line;
 
     struct StreamTrackDlState {
@@ -1620,6 +1621,8 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
         uint32_t tot_segs{0};
     };
     std::map<std::string, StreamTrackDlState> stream_tracks;
+    radium::TransferSpeedMeter stream_speed_meter;
+    uint64_t last_agg_dl = 0;
 
     auto process_line = [&](const std::string& line) {
         if (line.empty()) return;
@@ -1680,12 +1683,18 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
         }
         std::smatch m;
         if (std::regex_search(line, m, kProgressRe)) {
+            auto unit_mult = [](const std::string& u) -> double {
+                if (u == "KB" || u == "KiB") return 1024.0;
+                if (u == "MB" || u == "MiB") return 1048576.0;
+                if (u == "GB" || u == "GiB") return 1073741824.0;
+                return 1.0;
+            };
             uint32_t done_seg = static_cast<uint32_t>(std::stoul(m[1].str()));
             uint32_t tot_seg = static_cast<uint32_t>(std::stoul(m[2].str()));
             double pct = std::stod(m[3].str());
-            uint64_t dl_b = static_cast<uint64_t>(std::stod(m[4].str()) * 1048576.0);
-            uint64_t tot_b = static_cast<uint64_t>(std::stod(m[5].str()) * 1048576.0);
-            uint64_t spd_b = static_cast<uint64_t>(std::stod(m[6].str()) * 1048576.0);
+            uint64_t dl_b = static_cast<uint64_t>(std::stod(m[4].str()) * unit_mult(m[5].str()));
+            uint64_t tot_b = static_cast<uint64_t>(std::stod(m[6].str()) * unit_mult(m[7].str()));
+            double spd_b = std::stod(m[8].str()) * unit_mult(m[9].str());
 
             std::string media_key = "video";
             std::string media_label = "video segments";
@@ -1713,10 +1722,15 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
                 ? std::min(99.0, (static_cast<double>(agg_dl) / static_cast<double>(agg_tot)) * 100.0)
                 : std::min(99.0, pct);
 
+            uint64_t smoothed_spd = (agg_dl > last_agg_dl)
+                ? stream_speed_meter.Update(agg_dl)
+                : stream_speed_meter.UpdateFromRate(spd_b);
+            last_agg_dl = agg_dl;
+
             task.state = TaskState::kDownloading;
             task.downloaded_bytes = agg_dl;
             task.total_bytes = agg_tot;
-            task.speed_bps = spd_b;
+            task.speed_bps = smoothed_spd;
             task.stream_percent = agg_pct;
             task.completed_segments = agg_done_seg;
             task.total_segments = agg_tot_seg;
@@ -1729,7 +1743,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
                 sp.percent = agg_pct;
                 sp.downloaded_bytes = agg_dl;
                 sp.total_bytes = agg_tot;
-                sp.speed_bps = spd_b;
+                sp.speed_bps = smoothed_spd;
                 sp.completed_segments = agg_done_seg;
                 sp.total_segments = agg_tot_seg;
                 sp.status_line = task.status_detail;
@@ -2874,6 +2888,10 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
         std::array<bool, 2> completed_by_track{};
         std::atomic<bool> track_failed{false};
         const auto direct_transfer_started = std::chrono::steady_clock::now();
+        radium::TransferSpeedMeter direct_speed_meter;
+        direct_speed_meter.Reset(0, direct_transfer_started);
+        auto last_direct_emit = direct_transfer_started;
+        bool direct_first_emitted = false;
 
         auto download_track = [&](const std::string& track_url, const std::filesystem::path& dest_path, uint32_t track_idx, const std::string& label, const std::map<std::string, std::string>& track_headers = {}) -> Result<void> {
             std::ofstream ofs(dest_path, std::ios::binary | std::ios::trunc);
@@ -2988,15 +3006,23 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                         track_dl += len;
                         std::unique_lock<std::mutex> callback_lock(progress_callback_mutex, std::defer_lock);
                         if (on_progress) callback_lock.lock();
+                        bool should_emit = false;
                         StreamProgress sp;
                         {
                             std::lock_guard<std::mutex> lock(progress_mutex);
                             received_by_track[track_slot] = track_dl;
                             const uint64_t received_total = received_by_track[0] + received_by_track[1];
                             const uint64_t known_total = total_by_track[0] + total_by_track[1];
-                            const auto elapsed_ms = std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::milliseconds>(
-                                std::chrono::steady_clock::now() - direct_transfer_started).count());
-                            task.speed_bps = (received_total * 1000ULL) / static_cast<uint64_t>(elapsed_ms);
+                            const auto now = std::chrono::steady_clock::now();
+                            const auto emit_diff_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                now - last_direct_emit).count();
+                            const bool track_complete = (track_total > 0 && track_dl >= track_total);
+                            if (!direct_first_emitted || emit_diff_ms >= 100 || track_complete) {
+                                direct_first_emitted = true;
+                                last_direct_emit = now;
+                                should_emit = true;
+                            }
+                            task.speed_bps = direct_speed_meter.Update(received_total, now);
                             task.state = TaskState::kDownloading;
                             task.downloaded_bytes = received_total;
                             if (known_total > 0) task.total_bytes = std::max(task.total_bytes, known_total);
@@ -3007,17 +3033,19 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                             task.completed_segments = static_cast<uint32_t>(std::count(completed_by_track.begin(), completed_by_track.end(), true));
                             task.total_segments = total_tracks;
                             task.status_detail = "Downloading YouTube " + label + " (" + std::to_string(track_idx) + "/" + std::to_string(total_tracks) + ")";
-                            sp.task_id = task.task_id;
-                            sp.phase = TaskState::kDownloading;
-                            sp.percent = task.stream_percent;
-                            sp.downloaded_bytes = task.downloaded_bytes;
-                            sp.total_bytes = task.total_bytes;
-                            sp.speed_bps = task.speed_bps;
-                            sp.completed_segments = task.completed_segments;
-                            sp.total_segments = task.total_segments;
-                            sp.status_line = task.status_detail;
+                            if (should_emit) {
+                                sp.task_id = task.task_id;
+                                sp.phase = TaskState::kDownloading;
+                                sp.percent = task.stream_percent;
+                                sp.downloaded_bytes = task.downloaded_bytes;
+                                sp.total_bytes = task.total_bytes;
+                                sp.speed_bps = task.speed_bps;
+                                sp.completed_segments = task.completed_segments;
+                                sp.total_segments = task.total_segments;
+                                sp.status_line = task.status_detail;
+                            }
                         }
-                        if (on_progress) {
+                        if (on_progress && should_emit) {
                             on_progress(sp);
                         }
                         return true;
@@ -3649,6 +3677,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
         std::string current_dest = "primary";
         std::string last_yt_err;
         bool recorded_first_byte_diag = false;
+        radium::TransferSpeedMeter yt_speed_meter;
 
         auto parse_yt_line = [&](const std::string& line) {
             if (line.empty()) return;
@@ -3802,7 +3831,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                     if (sp_unit == "KiB") sp_mult = 1024.0;
                     else if (sp_unit == "MiB") sp_mult = 1048576.0;
                     else if (sp_unit == "GiB") sp_mult = 1073741824.0;
-                    task.speed_bps = static_cast<uint64_t>(sp_val * sp_mult);
+                    task.speed_bps = yt_speed_meter.UpdateFromRate(sp_val * sp_mult);
                 }
 
                 uint64_t aggregate_tot = 0;

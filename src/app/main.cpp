@@ -92,6 +92,7 @@ int main(int argc, char* argv[]) {
 
     std::string mode;
     std::string target_url;
+    std::vector<std::string> launch_targets;
     std::vector<std::string> target_ids;
     std::vector<uint32_t> select_indexes;
     bool json_output = false;
@@ -159,10 +160,13 @@ int main(int argc, char* argv[]) {
         } else if (arg.rfind("radium://", 0) == 0) {
             auto parsed_uri = radium::platform::WindowsIntegrations::ParseLaunchUri(arg);
             if (parsed_uri.valid && !parsed_uri.wake_only && !parsed_uri.url.empty()) {
-                target_url = parsed_uri.url;
+                if (target_url.empty()) target_url = parsed_uri.url;
+                launch_targets.push_back(parsed_uri.url);
             }
-        } else if (arg.size() > 8 && arg.rfind(".torrent") == arg.size() - 8) {
-            target_url = arg;
+        } else if (radium::platform::WindowsIntegrations::IsTorrentFilePath(arg) ||
+                   radium::platform::WindowsIntegrations::IsMagnetUri(arg)) {
+            if (target_url.empty()) target_url = arg;
+            launch_targets.push_back(arg);
         } else if (!arg.empty() && arg[0] != '-') {
             if (mode == "add" && target_url.empty()) {
                 target_url = arg;
@@ -185,11 +189,24 @@ int main(int argc, char* argv[]) {
             DWORD existing_pid = 0;
             GetWindowThreadProcessId(existing_hwnd, &existing_pid);
             RADIUM_LOG_INFO("App", "Found existing Radium window hwnd=" + std::to_string(reinterpret_cast<uintptr_t>(existing_hwnd)) + " pid=" + std::to_string(existing_pid));
-            if (mode.empty()) {
+            if (mode.empty() || !launch_targets.empty()) {
                 ShowWindow(existing_hwnd, SW_SHOW);
                 ShowWindow(existing_hwnd, SW_RESTORE);
                 SetForegroundWindow(existing_hwnd);
                 PostMessageW(existing_hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+            }
+            for (const auto& target : launch_targets) {
+                COPYDATASTRUCT cds{};
+                cds.dwData = kCopyDataLaunchTarget;
+                cds.cbData = static_cast<DWORD>(target.size());
+                cds.lpData = const_cast<char*>(target.data());
+                DWORD_PTR copy_res = 0;
+                if (SendMessageTimeoutW(existing_hwnd, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                                        SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, &copy_res)) {
+                    RADIUM_LOG_INFO("App", "Forwarded launch target to existing instance: " + target);
+                } else {
+                    RADIUM_LOG_WARN("App", "Failed to forward launch target to existing instance: " + target);
+                }
             }
             return 0; // Seamless single instance: bring existing GUI window to front and exit
         }
@@ -247,22 +264,21 @@ int main(int argc, char* argv[]) {
             radium::platform::WindowsIntegrations::RegisterUrlScheme();
             radium::platform::WindowsIntegrations::RegisterTorrentAssociation();
         }).detach();
-        if (!target_url.empty()) {
-            radium::TaskModel t;
-            t.url = target_url;
-            controller.AddTask(std::move(t), true);
-        }
         RADIUM_LOG_INFO("App", "Starting IpcServer on pipe=" + ipc_socket_path);
         radium::ipc::IpcServer server(controller, ipc_socket_path);
         server.Start();
         RADIUM_LOG_INFO("App", "Creating DesktopView");
         radium::ui::DesktopView view(controller, &server);
-        if (mode == "minimized") {
+        for (const auto& target : launch_targets) {
+            RADIUM_LOG_INFO("App", "Queuing startup launch target for UI: " + target);
+            view.AddPendingLaunchTarget(target);
+        }
+        if (mode == "minimized" && launch_targets.empty()) {
             view.SetStartVisible(false);
             view.SetFirstLaunchOnboardingEligible(false);
         } else {
             view.SetStartVisible(true);
-            view.SetFirstLaunchOnboardingEligible(target_url.empty());
+            view.SetFirstLaunchOnboardingEligible(launch_targets.empty());
         }
         RADIUM_LOG_INFO("App", "Entering RunApplicationLoop");
         int rc = view.RunApplicationLoop(false);

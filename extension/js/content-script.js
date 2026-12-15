@@ -805,6 +805,338 @@ function recordTrustedUserGesture(ev) {
   }
 }
 
+function isServiceWorkerVirtualDownloadUrl(url) {
+  if (!url || typeof url !== "string") return false;
+  try {
+    const u = new URL(url, (typeof location !== "undefined" ? location.href : undefined));
+    const host = u.hostname.toLowerCase();
+    if ((host === "web.telegram.org" || host.endsWith(".telegram.org")) &&
+        /^\/[akz]\/d\/[^/]+/i.test(u.pathname)) {
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+function sendRuntimeMessagePromise(payload) {
+  return new Promise((resolve, reject) => {
+    try {
+      if (!isExtensionContextValid()) {
+        return reject(new Error("Extension context invalidated"));
+      }
+      chrome.runtime.sendMessage(payload, (resp) => {
+        const lastErr = (chrome.runtime && chrome.runtime.lastError) ? chrome.runtime.lastError.message : "";
+        if (lastErr) return reject(new Error(lastErr));
+        resolve(resp);
+      });
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function uint8ArrayToBase64(bytes) {
+  let binary = "";
+  const subChunk = 32768;
+  for (let i = 0; i < bytes.length; i += subChunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + subChunk, bytes.length)));
+  }
+  return btoa(binary);
+}
+
+async function streamServiceWorkerDownloadToRadium(href, filename, referrer, correlationId) {
+  try {
+    const resp = await fetch(href, { credentials: "include" });
+    if (!resp || !resp.ok || resp.redirected || !resp.body) {
+      triggerBrowserBlobFallback(href, filename);
+      return;
+    }
+    const totalBytes = Number(resp.headers.get("Content-Length")) || 0;
+    const mimeType = (resp.headers.get("Content-Type") || "application/octet-stream").split(";")[0].trim();
+    const transferId = "sw-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+    const startRes = await sendRuntimeMessagePromise({
+      action: "startChunkedDownload",
+      transferId,
+      filename: filename || "download.bin",
+      totalBytes,
+      mimeType,
+      pageUrl: referrer,
+      correlationId
+    });
+    if (!startRes || !startRes.accepted) {
+      try { await resp.body.cancel(); } catch (_) {}
+      triggerBrowserBlobFallback(href, filename);
+      return;
+    }
+
+    const effectiveId = startRes.taskId || transferId;
+    const reader = resp.body.getReader();
+    const rawSliceBytes = 196608; // 192 KiB raw -> ~256 KiB Base64 per RPC frame
+    let buf = new Uint8Array(rawSliceBytes);
+    let bufLen = 0;
+    let chunkIndex = 0;
+    let totalRead = 0;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value && value.byteLength > 0) {
+        totalRead += value.byteLength;
+        let offset = 0;
+        while (offset < value.byteLength) {
+          const space = rawSliceBytes - bufLen;
+          const copyLen = Math.min(space, value.byteLength - offset);
+          buf.set(value.subarray(offset, offset + copyLen), bufLen);
+          bufLen += copyLen;
+          offset += copyLen;
+          if (bufLen === rawSliceBytes) {
+            const chunkRes = await sendRuntimeMessagePromise({
+              action: "transferDownloadChunk",
+              transferId: effectiveId,
+              chunkIndex,
+              dataBase64: uint8ArrayToBase64(buf)
+            });
+            if (!chunkRes || !chunkRes.received) {
+              throw new Error((chunkRes && chunkRes.error) || "Chunk transfer failed");
+            }
+            chunkIndex++;
+            bufLen = 0;
+          }
+        }
+      }
+      if (done) break;
+    }
+
+    if (bufLen > 0 || chunkIndex === 0) {
+      const tail = buf.subarray(0, bufLen);
+      const chunkRes = await sendRuntimeMessagePromise({
+        action: "transferDownloadChunk",
+        transferId: effectiveId,
+        chunkIndex,
+        dataBase64: uint8ArrayToBase64(tail)
+      });
+      if (!chunkRes || !chunkRes.received) {
+        throw new Error((chunkRes && chunkRes.error) || "Final chunk transfer failed");
+      }
+    }
+
+    await sendRuntimeMessagePromise({
+      action: "completeChunkedDownload",
+      transferId: effectiveId,
+      totalBytes: totalRead || totalBytes,
+      correlationId
+    });
+  } catch (err) {
+    console.warn("[Radium] Service Worker stream transfer failed:", err);
+  }
+}
+
+function handleMegaSiteDownloadClick(ev, correlationId) {
+  if (ev.altKey || (ev.button !== undefined && ev.button !== 0)) return false;
+  let host = "";
+  let pageUrl = "";
+  try {
+    host = (location.hostname || "").toLowerCase();
+    pageUrl = location.href || "";
+  } catch (_) {
+    return false;
+  }
+  if (host !== "mega.nz" && host !== "www.mega.nz" && host !== "mega.co.nz" && host !== "www.mega.co.nz") {
+    return false;
+  }
+  const isMegaLink = /\/(file|folder)\//i.test(pageUrl) || /#(!|F!|P!)/.test(pageUrl);
+  if (!isMegaLink) return false;
+
+  const target = ev.target && ev.target.nodeType === 1 ? ev.target : (ev.target && ev.target.parentElement);
+  if (!target || typeof target.closest !== "function") return false;
+  const btn = target.closest("button, [role='button'], a, .download, .fm-download, .download-file, [class*='download']");
+  if (!btn) return false;
+
+  const label = ((btn.textContent || "") + " " + (btn.getAttribute("aria-label") || "") + " " + (btn.getAttribute("title") || "")).toLowerCase();
+  const cls = (typeof btn.className === "string" ? btn.className : "").toLowerCase();
+  const isDownloadAction =
+    label.includes("download") ||
+    cls.includes("download") ||
+    (btn.closest && btn.closest(".fm-download, .download-btn, .download-file, [data-action='download']"));
+  if (!isDownloadAction) return false;
+  // Ignore "Save to MEGA" or "Cancel" or "Pause" buttons
+  if (label.includes("save to mega") || label.includes("cancel") || label.includes("pause")) return false;
+
+  if (btn.__radiumMegaInFlight) return true;
+  btn.__radiumMegaInFlight = true;
+  setTimeout(() => { delete btn.__radiumMegaInFlight; }, 1000);
+
+  // Detect if a single file item is selected or targeted in MEGA's folder UI
+  let targetUrl = pageUrl;
+  let selectedFilename = "";
+  try {
+    const selectedItems = [];
+    const itemSelector = "[data-id], [data-handle], .grid-block, .file-block, tr, .megaList-item, [class*='grid-url'], [class*='file-block'], [class*='list-item']";
+    const isTrulySelected = (el) => {
+      if (!el || el.closest("header, nav, .top-menu, .fm-breadcrumbs, .fm-header")) return false;
+      if (el.matches && el.matches("input[type='checkbox']:checked, [aria-checked='true'], [aria-selected='true']")) return true;
+      const cls = (typeof el.className === "string" ? el.className : "");
+      if (!cls) return false;
+      const tokens = cls.split(/\s+/);
+      return tokens.some((t) => /^(selected|checked|is-selected|is-checked|active)$/i.test(t));
+    };
+
+    const candidates = document.querySelectorAll(
+      "input[type='checkbox']:checked, [aria-checked='true'], [aria-selected='true'], .selected, .checked, .is-selected, .is-checked"
+    );
+    for (const node of candidates) {
+      if (!isTrulySelected(node)) continue;
+      const card = (typeof node.matches === "function" && node.matches(itemSelector))
+        ? node
+        : node.closest(itemSelector);
+      if (card && !selectedItems.includes(card)) {
+        selectedItems.push(card);
+      }
+    }
+    if (selectedItems.length === 0) {
+      const row = btn.closest(itemSelector);
+      if (row) selectedItems.push(row);
+    }
+
+    if (selectedItems.length === 1) {
+      const item = selectedItems[0];
+      const idCandidates = [item, ...item.querySelectorAll("[data-id], [data-handle], [id]")];
+      for (const c of idCandidates) {
+        const rawId = c.getAttribute("data-id") || c.getAttribute("data-handle") || c.id || "";
+        const handleMatch = rawId.match(/^(?:f_)?([A-Za-z0-9_-]{8})$/);
+        if (handleMatch && /\/folder\//i.test(pageUrl)) {
+          const baseMatch = pageUrl.match(/^(https?:\/\/[^/]+\/folder\/[^#]+#[^/]+)/i);
+          if (baseMatch) {
+            targetUrl = baseMatch[1] + "/file/" + handleMatch[1];
+            break;
+          }
+        }
+      }
+      const nameEls = item.querySelectorAll(".file-block-title, .tranfer-filetype-txt, .block-view-title, [data-name], [title]");
+      for (const el of nameEls) {
+        if (el.closest(".badge, .size, .duration, .tag, [class*='badge'], [class*='duration'], [class*='size']")) continue;
+        const attrName = (el.getAttribute("data-name") || el.getAttribute("title") || "").trim();
+        const txt = (el.textContent || "").trim();
+        const cand = (attrName && !attrName.includes("...")) ? attrName : txt;
+        if (cand && cand.length > 2 && !cand.includes("...") && !/^\d+(\.\d+)?\s*(B|KB|MB|GB|TB)$/i.test(cand) && !/^\d{1,2}:\d{2}(:\d{2})?$/.test(cand)) {
+          selectedFilename = cand;
+          break;
+        }
+      }
+    }
+  } catch (_) {}
+
+  if (typeof ev.preventDefault === "function") ev.preventDefault();
+  if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+  if (typeof ev.stopImmediatePropagation === "function") ev.stopImmediatePropagation();
+
+  safeSendRuntimeMessage({
+    action: "interceptDownloadClick",
+    url: targetUrl,
+    referrer: pageUrl,
+    filename: selectedFilename,
+    mechanism: "ORDINARY_LINK",
+    correlationId
+  });
+  return true;
+}
+
+function isTeraBoxHost(host) {
+  const known = [
+    "terabox.com", "terabox.app", "teraboxapp.com", "1024tera.com", "1024terabox.com",
+    "nephobox.com", "mirrobox.com", "freeterabox.com", "4funbox.com", "momerybox.com",
+    "tibibox.com", "terasharelink.com", "terafileshare.com", "teraboxlink.com", "dubox.com"
+  ];
+  return known.some((d) => host === d || host.endsWith("." + d));
+}
+
+function handleTeraBoxSiteDownloadClick(ev, correlationId) {
+  if (ev.altKey || (ev.button !== undefined && ev.button !== 0)) return false;
+  let host = "";
+  let pageUrl = "";
+  try {
+    host = (location.hostname || "").toLowerCase();
+    pageUrl = location.href || "";
+  } catch (_) {
+    return false;
+  }
+  if (!isTeraBoxHost(host)) return false;
+  const isShareLink = /\/s\/[A-Za-z0-9_-]+/i.test(pageUrl) || /\/(?:wap\/)?share\/link|\/sharing\/link/i.test(pageUrl);
+  if (!isShareLink) return false;
+
+  const target = ev.target && ev.target.nodeType === 1 ? ev.target : (ev.target && ev.target.parentElement);
+  if (!target || typeof target.closest !== "function") return false;
+  const btn = target.closest("button, [role='button'], a, [class*='download'], [data-action='download']");
+  if (!btn) return false;
+
+  const label = ((btn.textContent || "") + " " + (btn.getAttribute("aria-label") || "") + " " + (btn.getAttribute("title") || "")).toLowerCase();
+  const cls = (typeof btn.className === "string" ? btn.className : "").toLowerCase();
+  const isDownloadAction =
+    label.includes("download") ||
+    cls.includes("download") ||
+    (btn.getAttribute("data-action") === "download");
+  if (!isDownloadAction) return false;
+  if (label.includes("save to") || label.includes("cancel") || label.includes("pause") || label.includes("app")) return false;
+
+  if (btn.__radiumTeraBoxInFlight) return true;
+  btn.__radiumTeraBoxInFlight = true;
+  setTimeout(() => { delete btn.__radiumTeraBoxInFlight; }, 1000);
+
+  let targetUrl = pageUrl;
+  let selectedFilename = "";
+  try {
+    const itemSelector = "[data-fs-id], [data-fid], [data-id], .file-list-row, .list-item, .grid-item, tr";
+    const selectedItems = [];
+    const candidates = document.querySelectorAll(
+      "input[type='checkbox']:checked, [aria-checked='true'], [aria-selected='true'], .is-checked, .is-selected"
+    );
+    for (const node of candidates) {
+      if (node.closest("header, nav")) continue;
+      const row = (typeof node.matches === "function" && node.matches(itemSelector))
+        ? node
+        : node.closest(itemSelector);
+      if (row && !selectedItems.includes(row)) {
+        selectedItems.push(row);
+      }
+    }
+    if (selectedItems.length === 0) {
+      const row = btn.closest(itemSelector);
+      if (row) selectedItems.push(row);
+    }
+    if (selectedItems.length === 1) {
+      const item = selectedItems[0];
+      const fsIdAttr = item.getAttribute("data-fs-id") || item.getAttribute("data-fid") || item.getAttribute("data-id") || "";
+      if (/^\d{4,}$/.test(fsIdAttr)) {
+        const u = new URL(pageUrl);
+        u.searchParams.set("fs_id", fsIdAttr);
+        targetUrl = u.toString();
+      }
+      const nameEls = item.querySelectorAll("[data-name], [title], .file-name, .filename, .name");
+      for (const el of nameEls) {
+        if (el.closest(".badge, .size, .duration, [class*='size'], [class*='time']")) continue;
+        const cand = (el.getAttribute("data-name") || el.getAttribute("title") || el.textContent || "").trim();
+        if (cand && cand.length > 1 && !cand.includes("...") && !/^\d+(\.\d+)?\s*(B|KB|MB|GB|TB)$/i.test(cand)) {
+          selectedFilename = cand;
+          break;
+        }
+      }
+    }
+  } catch (_) {}
+
+  if (typeof ev.preventDefault === "function") ev.preventDefault();
+  if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+  if (typeof ev.stopImmediatePropagation === "function") ev.stopImmediatePropagation();
+
+  safeSendRuntimeMessage({
+    action: "interceptDownloadClick",
+    url: targetUrl,
+    referrer: pageUrl,
+    filename: selectedFilename,
+    mechanism: "ORDINARY_LINK",
+    correlationId
+  });
+  return true;
+}
+
 function handleLinkClick(ev) {
   if (!isExtensionContextValid() || g_contentScriptCleanedUp) {
     cleanupContentScript();
@@ -812,6 +1144,12 @@ function handleLinkClick(ev) {
   }
   try {
     const correlationId = "click-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+    if (handleMegaSiteDownloadClick(ev, correlationId)) {
+      return;
+    }
+    if (handleTeraBoxSiteDownloadClick(ev, correlationId)) {
+      return;
+    }
 
     const anchor = findAnchorFromEvent(ev);
     if (!anchor) return;
@@ -850,6 +1188,19 @@ function handleLinkClick(ev) {
       // IDM Alt-key bypass behavior: user explicitly requested browser-native download
       console.log(`[Radium Trace] [CLICK_IGNORED] [${correlationId}]`, { url: isBlobOrData ? (href.slice(0, 48) + "...") : href, reason: "ALT_KEY_BYPASS", mechanism });
       safeSendRuntimeMessage({ action: "bypassNextDownload", url: href, correlationId });
+      return;
+    }
+
+    // 0. Service Worker virtual download endpoints (e.g. Telegram Web K /k/d/<id>):
+    // Intercept before browser navigation consumes the single-use SW stream, and stream chunks to Radium.
+    if (isServiceWorkerVirtualDownloadUrl(href)) {
+      if (anchor.__radiumClickInFlight) return;
+      anchor.__radiumClickInFlight = true;
+      setTimeout(() => { delete anchor.__radiumClickInFlight; }, 800);
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+      if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+      const swFilename = anchor.download || "";
+      streamServiceWorkerDownloadToRadium(href, swFilename, referrer, correlationId);
       return;
     }
 
@@ -1090,6 +1441,83 @@ function initContentScript() {
       if (!ev || !ev.data) return;
       if (ev.source !== window && ev.origin !== window.location.origin) return;
 
+      if (ev.data.action === "radiumSwStreamStart" && ev.data.transferId) {
+        const d = ev.data;
+        if (!window.__radiumSwRelayMap) window.__radiumSwRelayMap = new Map();
+        const p = sendRuntimeMessagePromise({
+          action: "startChunkedDownload",
+          transferId: d.transferId,
+          filename: d.filename || "download.bin",
+          totalBytes: d.totalBytes || 0,
+          mimeType: d.mimeType || "application/octet-stream",
+          pageUrl: d.pageUrl || (typeof location !== "undefined" ? location.href : ""),
+          correlationId: d.correlationId || d.transferId
+        }).then(res => {
+          if (res && res.accepted) return res.taskId || d.transferId;
+          if (d.url) triggerBrowserBlobFallback(d.url, d.filename || "");
+          return null;
+        }).catch(() => {
+          if (d.url) triggerBrowserBlobFallback(d.url, d.filename || "");
+          return null;
+        });
+        window.__radiumSwRelayMap.set(d.transferId, p);
+        return;
+      }
+
+      if (ev.data.action === "radiumSwStreamChunk" && ev.data.transferId) {
+        const d = ev.data;
+        const map = window.__radiumSwRelayMap;
+        if (!map || !map.has(d.transferId)) return;
+        const nextP = map.get(d.transferId).then(async (effectiveId) => {
+          if (!effectiveId) return null;
+          const r = await sendRuntimeMessagePromise({
+            action: "transferDownloadChunk",
+            transferId: effectiveId,
+            chunkIndex: d.chunkIndex,
+            dataBase64: d.dataBase64
+          });
+          return (r && r.received) ? effectiveId : null;
+        });
+        map.set(d.transferId, nextP);
+        return;
+      }
+
+      if (ev.data.action === "radiumSwStreamComplete" && ev.data.transferId) {
+        const d = ev.data;
+        const map = window.__radiumSwRelayMap;
+        if (!map || !map.has(d.transferId)) return;
+        const finalP = map.get(d.transferId).then(async (effectiveId) => {
+          map.delete(d.transferId);
+          if (!effectiveId) return;
+          await sendRuntimeMessagePromise({
+            action: "completeChunkedDownload",
+            transferId: effectiveId,
+            totalBytes: d.totalBytes || 0,
+            correlationId: d.correlationId || d.transferId
+          });
+        }).catch(err => {
+          map.delete(d.transferId);
+          console.warn("[Radium] SW relay complete failed:", err);
+        });
+        map.set(d.transferId, finalP);
+        return;
+      }
+
+      if (ev.data.action === "radiumSwStreamFallback" && ev.data.url) {
+        triggerBrowserBlobFallback(ev.data.url, ev.data.filename || "");
+        return;
+      }
+
+      if (ev.data.action === "radiumServiceWorkerDownload" && ev.data.url) {
+        streamServiceWorkerDownloadToRadium(
+          ev.data.url,
+          ev.data.filename || "",
+          ev.data.pageUrl || (typeof location !== "undefined" ? location.href : ""),
+          ev.data.correlationId || ("sw-" + Date.now().toString(36))
+        );
+        return;
+      }
+
       if (ev.data.action === "catCatchAddMedia") {
         if (typeof window !== "undefined") {
           const prevCand = window.__radiumLastCandidate;
@@ -1244,17 +1672,66 @@ function initContentScript() {
         // read the blob here in the ISOLATED content script (same origin as the page, exempt from page CSP),
         // because the chrome-extension:// Service Worker cannot fetch cross-origin blob:https:// URLs!
         if (!dataBase64 && typeof ev.data.url === "string" && ev.data.url.startsWith("blob:") &&
-            typeof fetch === "function" && typeof FileReader === "function") {
-          fetch(ev.data.url).then(r => r.blob()).then(blob => {
-            const reader = new FileReader();
-            reader.onload = () => {
-              const res = String(reader.result || "");
-              const commaIdx = res.indexOf(",");
-              const b64 = commaIdx >= 0 ? res.slice(commaIdx + 1) : res;
-              dispatchBlobToBackground(b64, blob.type || ev.data.mimeType, blob.size || ev.data.size);
-            };
-            reader.onerror = () => dispatchBlobToBackground("", ev.data.mimeType, ev.data.size);
-            reader.readAsDataURL(blob);
+            typeof fetch === "function") {
+          fetch(ev.data.url).then(r => r.blob()).then(async (blob) => {
+            if (blob.size > 8 * 1024 * 1024 && typeof blob.arrayBuffer === "function") {
+              const transferId = "blob-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+              const startRes = await sendRuntimeMessagePromise({
+                action: "startChunkedDownload",
+                transferId,
+                filename: ev.data.filename || "download.bin",
+                totalBytes: blob.size,
+                mimeType: blob.type || ev.data.mimeType || "application/octet-stream",
+                pageUrl: ev.data.pageUrl || (typeof location !== "undefined" ? location.href : ""),
+                correlationId: ev.data.correlationId || transferId
+              });
+              if (!startRes || !startRes.accepted) {
+                triggerBrowserBlobFallback(ev.data.url, ev.data.filename || "");
+                return;
+              }
+              const effectiveId = startRes.taskId || transferId;
+              const rawSliceBytes = 196608;
+              let chunkIndex = 0;
+              for (let offset = 0; offset < blob.size; offset += rawSliceBytes) {
+                const slice = blob.slice(offset, Math.min(offset + rawSliceBytes, blob.size));
+                const bytes = new Uint8Array(await slice.arrayBuffer());
+                let binary = "";
+                for (let i = 0; i < bytes.length; i += 32768) {
+                  binary += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + 32768, bytes.length)));
+                }
+                const chunkRes = await sendRuntimeMessagePromise({
+                  action: "transferDownloadChunk",
+                  transferId: effectiveId,
+                  chunkIndex,
+                  dataBase64: btoa(binary)
+                });
+                if (!chunkRes || !chunkRes.received) {
+                  triggerBrowserBlobFallback(ev.data.url, ev.data.filename || "");
+                  return;
+                }
+                chunkIndex++;
+              }
+              await sendRuntimeMessagePromise({
+                action: "completeChunkedDownload",
+                transferId: effectiveId,
+                totalBytes: blob.size,
+                correlationId: ev.data.correlationId || transferId
+              });
+              return;
+            }
+            if (typeof FileReader === "function") {
+              const reader = new FileReader();
+              reader.onload = () => {
+                const res = String(reader.result || "");
+                const commaIdx = res.indexOf(",");
+                const b64 = commaIdx >= 0 ? res.slice(commaIdx + 1) : res;
+                dispatchBlobToBackground(b64, blob.type || ev.data.mimeType, blob.size || ev.data.size);
+              };
+              reader.onerror = () => dispatchBlobToBackground("", ev.data.mimeType, ev.data.size);
+              reader.readAsDataURL(blob);
+            } else {
+              dispatchBlobToBackground("", blob.type || ev.data.mimeType, blob.size || ev.data.size);
+            }
           }).catch(() => dispatchBlobToBackground("", ev.data.mimeType, ev.data.size));
         } else {
           dispatchBlobToBackground(dataBase64, ev.data.mimeType, ev.data.size);

@@ -9,6 +9,8 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "common/types.hpp"
 
@@ -50,6 +52,11 @@ public:
         std::string url;
     };
     static LaunchUri ParseLaunchUri(const std::string& raw);
+
+    // Case-insensitive helpers for .torrent file paths, magnet URIs, and GUI CLI launch targets
+    static bool IsTorrentFilePath(std::string_view path);
+    static bool IsMagnetUri(std::string_view uri);
+    static std::vector<std::string> ExtractGuiLaunchTargets(int argc, const char* const* argv);
 
     // Post-completion per-task action (Open file, Open folder, Restart system)
     static void ExecutePostCompletionAction(

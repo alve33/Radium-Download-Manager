@@ -153,6 +153,12 @@ public:
             }
         }
 
+        // Ephemeral blob: URLs (including synthetic blob:<pageUrl>#<taskId> identifiers)
+        // must preserve their full unique identifier and never collapse onto the page URL.
+        if (trimmed.rfind("blob:", 0) == 0) {
+            return trimmed;
+        }
+
         auto parsed = brisk::HttpClient::ParseUrl(trimmed);
         if (!parsed.ok()) {
             auto hash_pos = trimmed.find('#');
@@ -209,6 +215,7 @@ public:
         const std::string& exclude_task_id = "") {
 
         std::string norm_target_url = NormalizeUrl(url);
+        const bool is_ephemeral_blob = (norm_target_url.rfind("blob:", 0) == 0);
         std::string target_etag_key = EtagHostKey(url, etag);
         std::string clean_name = Trim(file_name);
 
@@ -219,8 +226,8 @@ public:
         for (const auto& t : tasks) {
             if (!exclude_task_id.empty() && t.task_id == exclude_task_id) continue;
 
-            // Tier 1: Check Same URL
-            if (!norm_target_url.empty()) {
+            // Tier 1: Check Same URL (skip ephemeral blob: URLs so distinct transfers on the same page never collide)
+            if (!is_ephemeral_blob && !norm_target_url.empty()) {
                 std::string norm_task_url = NormalizeUrl(t.url);
                 if (norm_target_url == norm_task_url) {
                     if (!best_url_match || t.created_at_ms > best_url_match->created_at_ms) {

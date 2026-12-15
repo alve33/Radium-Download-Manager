@@ -111,7 +111,7 @@ std::string BytesToHex(const uint8_t* data, size_t len) {
 } // namespace
 
 Result<TorrentInfo> TorrentParser::ParseTorrentFile(const std::filesystem::path& file_path) {
-    std::string path_str = file_path.string();
+    std::string path_str = PathSanitizer::PathToUtf8(file_path);
     if (path_str.find("magnet:?") == 0) {
         return Result<TorrentInfo>::Err("ERR_TORRENT_MAGNET_METADATA",
             "Magnet link requires metadata exchange; cannot parse directly as static torrent file");
@@ -147,7 +147,7 @@ Result<TorrentInfo> TorrentParser::ParseTorrentFile(const std::filesystem::path&
 
     std::ifstream ifs(file_path, std::ios::binary);
     if (!ifs) {
-        return Result<TorrentInfo>::Err("ERR_TORRENT_FILE_OPEN", "Cannot open torrent file: " + file_path.string());
+        return Result<TorrentInfo>::Err("ERR_TORRENT_FILE_OPEN", "Cannot open torrent file: " + path_str);
     }
     std::stringstream ss;
     ss << ifs.rdbuf();
