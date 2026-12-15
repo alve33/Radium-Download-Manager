@@ -381,6 +381,68 @@ WindowsIntegrations::LaunchUri WindowsIntegrations::ParseLaunchUri(const std::st
     return out;
 }
 
+namespace {
+bool StartsWithAsciiCI(std::string_view str, std::string_view prefix) {
+    if (str.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        char a = str[i];
+        char b = prefix[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+bool EndsWithAsciiCI(std::string_view str, std::string_view suffix) {
+    if (str.size() < suffix.size()) return false;
+    const size_t offset = str.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        char a = str[offset + i];
+        char b = suffix[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+} // namespace
+
+bool WindowsIntegrations::IsTorrentFilePath(std::string_view path) {
+    if (path.size() <= 8) return false;
+    return EndsWithAsciiCI(path, ".torrent");
+}
+
+bool WindowsIntegrations::IsMagnetUri(std::string_view uri) {
+    return StartsWithAsciiCI(uri, "magnet:?");
+}
+
+std::vector<std::string> WindowsIntegrations::ExtractGuiLaunchTargets(int argc, const char* const* argv) {
+    std::vector<std::string> targets;
+    if (!argv || argc <= 1) return targets;
+    for (int i = 1; i < argc; ++i) {
+        if (!argv[i]) continue;
+        std::string_view arg(argv[i]);
+        if (arg.empty()) continue;
+        if (arg == "--db" || arg == "--out" || arg == "--connections" || arg == "--download" ||
+            arg == "--stream" || arg == "--probe-stream" || arg == "--timeout" || arg == "--select" ||
+            arg == "--ipc-socket" || arg == "--worker-binary" || arg == "--ffmpeg-binary") {
+            ++i; // skip flag value
+            continue;
+        }
+        if (arg[0] == '-') continue;
+        if (StartsWithAsciiCI(arg, "radium://")) {
+            auto parsed = ParseLaunchUri(std::string(arg));
+            if (parsed.valid && !parsed.wake_only && !parsed.url.empty()) {
+                targets.push_back(std::move(parsed.url));
+            }
+        } else if (IsTorrentFilePath(arg) || IsMagnetUri(arg)) {
+            targets.emplace_back(arg);
+        }
+    }
+    return targets;
+}
+
 void WindowsIntegrations::ExecutePostCompletionAction(
     PostCompletionAction action,
     const std::filesystem::path& target_path) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Radium Download Manager — High-Performance Native WinSock2 FTP & FTPS Download Engine
 #include "engine_ftp/ftp_client.hpp"
+#include "common/speed_meter.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -76,6 +77,7 @@ public:
         }
     }
     SocketType Get() const { return m_s; }
+    SocketType Release() { SocketType s = m_s; m_s = INVALID_SOCK_FD; return s; }
     void Reset(SocketType s) { Close(); m_s = s; }
     bool IsValid() const { return m_s != INVALID_SOCK_FD; }
 
@@ -141,9 +143,7 @@ Result<SocketType> ConnectHost(const std::string& host, uint16_t port, int timeo
     if (!sock.IsValid()) {
         return Result<SocketType>::Err("ERR_FTP_CONNECT", "Failed to connect to FTP host " + host + ":" + std::to_string(port));
     }
-    SocketType out = sock.Get();
-    sock.Reset(INVALID_SOCK_FD);
-    return Result<SocketType>::Ok(out);
+    return Result<SocketType>::Ok(sock.Release());
 }
 
 Result<SocketType> ConnectWithProxy(
@@ -211,9 +211,7 @@ Result<SocketType> ConnectWithProxy(
             std::vector<char> dummy(skip);
             recv(sock.Get(), dummy.data(), static_cast<int>(skip), 0);
         }
-        SocketType out = sock.Get();
-        sock.Reset(INVALID_SOCK_FD);
-        return Result<SocketType>::Ok(out);
+        return Result<SocketType>::Ok(sock.Release());
     }
 
     if (proxy.mode == "http") {
@@ -236,9 +234,7 @@ Result<SocketType> ConnectWithProxy(
         if (resp.find(" 200 ") == std::string::npos) {
             return Result<SocketType>::Err("ERR_FTP_PROXY", "HTTP CONNECT tunnel rejected");
         }
-        SocketType out = sock.Get();
-        sock.Reset(INVALID_SOCK_FD);
-        return Result<SocketType>::Ok(out);
+        return Result<SocketType>::Ok(sock.Release());
     }
 
     return Result<SocketType>::Err("ERR_FTP_PROXY", "Unsupported FTP proxy mode: " + proxy.mode);
@@ -848,7 +844,8 @@ Result<uint64_t> FtpClient::DownloadFile(
     uint64_t total_written = resume_offset;
     std::vector<char> buf(65536);
     auto start_time = std::chrono::steady_clock::now();
-    uint64_t last_bytes = resume_offset;
+    radium::TransferSpeedMeter ftp_speed_meter;
+    ftp_speed_meter.Reset(total_written, start_time);
     auto last_calc = start_time;
     auto task_limiter = std::make_shared<brisk::TokenBucketLimiter>();
 
@@ -886,8 +883,7 @@ Result<uint64_t> FtpClient::DownloadFile(
         auto now = std::chrono::steady_clock::now();
         auto diff_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_calc).count();
         if (diff_ms >= 250 && on_progress) {
-            uint64_t speed = ((total_written - last_bytes) * 1000ULL) / std::max<int64_t>(1, diff_ms);
-            last_bytes = total_written;
+            uint64_t speed = ftp_speed_meter.Update(total_written, now);
             last_calc = now;
 
             FtpProgress prog;

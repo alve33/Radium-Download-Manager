@@ -25,6 +25,7 @@ constexpr unsigned int WM_RADIUM_TASK_NOTIFICATION       = WM_APP + 107;
 constexpr unsigned int WM_RADIUM_UPDATE_CHECK_COMPLETE   = WM_APP + 108;
 constexpr unsigned int WM_RADIUM_CHECK_FIRST_LAUNCH_ONBOARDING = WM_APP + 109;
 constexpr unsigned int WM_RADIUM_CONFLICT_COMMIT_COMPLETE = WM_APP + 110;
+constexpr uintptr_t    kCopyDataLaunchTarget             = 0x52414431; // 'RAD1'
 #endif
 
 namespace radium {
@@ -37,7 +38,9 @@ enum class TaskType {
     kFtp,
     kTorrent,
     kRtsp,
-    kSiteGrabber
+    kSiteGrabber,
+    kMega,
+    kTeraBox
 };
 
 enum class TaskState {

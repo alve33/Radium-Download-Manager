@@ -33,6 +33,7 @@
 
 #include "common/logger.hpp"
 #include "common/path_sanitizer.hpp"
+#include "common/speed_meter.hpp"
 #include "engine_torrent/dht_client.hpp"
 #include "engine_torrent/multi_file_storage.hpp"
 #include "engine_torrent/peer_wire_protocol.hpp"
@@ -661,8 +662,8 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
 
     auto start_time = std::chrono::steady_clock::now();
     auto last_fastresume_flush = start_time;
-    TorrentRateMeter download_rate_meter;
-    TorrentRateMeter upload_rate_meter;
+    radium::TransferSpeedMeter download_rate_meter;
+    radium::TransferSpeedMeter upload_rate_meter;
     download_rate_meter.Reset(piece_mgr->ReceivedBytes(), start_time);
     upload_rate_meter.Reset(task.uploaded_bytes, start_time);
     std::atomic<uint64_t> uploaded_payload_bytes{task.uploaded_bytes};
@@ -1293,7 +1294,7 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
         auto stats_now = std::chrono::steady_clock::now();
-        if (stats_now - last_rate_update >= TorrentRateMeter::kMinimumSampleInterval) {
+        if (stats_now - last_rate_update >= std::chrono::milliseconds(250)) {
             last_rate_update = stats_now;
             const uint64_t received_now = piece_mgr->ReceivedBytes();
             live_download_bps.store(download_rate_meter.Update(received_now, stats_now), std::memory_order_relaxed);
@@ -1625,7 +1626,7 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
             auto last_seed_stats = seed_start;
             while (!cancel_requested.load() && !pause_requested.load()) {
                 const auto seed_now = std::chrono::steady_clock::now();
-                if (seed_now - last_seed_stats >= TorrentRateMeter::kMinimumSampleInterval) {
+                if (seed_now - last_seed_stats >= std::chrono::milliseconds(250)) {
                     last_seed_stats = seed_now;
                     uint64_t uploaded_now = 0;
                     uint64_t upload_rate_now = 0;

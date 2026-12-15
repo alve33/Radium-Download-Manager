@@ -497,6 +497,10 @@ public:
     bool IsFirstLaunchOnboardingEligible() const { return m_first_launch_onboarding_eligible; }
     void SetUpdateCheckInProgress(bool in_progress) { m_update_check_in_progress = in_progress; }
     bool IsUpdateCheckInProgress() const { return m_update_check_in_progress; }
+    void AddPendingLaunchTarget(std::string target) {
+        if (!target.empty()) m_pending_launch_targets.push_back(std::move(target));
+    }
+    const std::vector<std::string>& GetPendingLaunchTargets() const { return m_pending_launch_targets; }
 
 #ifdef _WIN32
     void SetWindowHwnd(HWND hwnd) { m_hwnd = hwnd; }
@@ -562,6 +566,29 @@ public:
     Result<int> ActionClearCompletedHistory();
     Result<std::filesystem::path> ActionOpenCompletedFile(bool dry_run = false);
     Result<std::filesystem::path> ActionOpenDestinationFolder(bool dry_run = false);
+
+    enum class FileOpenProbeStatus {
+        kExists = 0,
+        kNotFound,
+        kInvalidPath,
+        kInaccessible,
+        kFilesystemError
+    };
+
+    struct FileOpenProbeResult {
+        FileOpenProbeStatus status{FileOpenProbeStatus::kNotFound};
+        std::filesystem::path resolved_path;
+        std::string error_code;
+        std::string dialog_title;
+        std::string dialog_message;
+    };
+
+    using NativeMessageDialogCallback = std::function<void(const std::string& title, const std::string& message, bool is_error)>;
+    using FileLaunchCallback = std::function<bool(const std::filesystem::path& path, std::string& out_error_code)>;
+
+    static FileOpenProbeResult ProbeCompletedTaskFile(const TaskModel& task);
+    void SetNativeMessageDialogCallbackForTesting(NativeMessageDialogCallback cb) { m_message_dialog_cb = std::move(cb); }
+    void SetFileLaunchCallbackForTesting(FileLaunchCallback cb) { m_file_launch_cb = std::move(cb); }
 
     void ActionSetConcurrentLimit(uint32_t max_tasks);
     void ActionSetSpeedLimit(uint64_t bps);
@@ -645,6 +672,9 @@ private:
     bool m_start_visible{true};
     bool m_first_launch_onboarding_eligible{true};
     bool m_update_check_in_progress{false};
+    std::vector<std::string> m_pending_launch_targets;
+    NativeMessageDialogCallback m_message_dialog_cb;
+    FileLaunchCallback m_file_launch_cb;
 #ifdef _WIN32
     HWND m_hwnd{nullptr};
 #endif

@@ -2617,9 +2617,406 @@ bool TestQueueSchedulerSlotPromotionAndPriority() {
     return true;
 }
 
+bool TestTorrentFileAssociationAndLaunchRegression() {
+    using radium::platform::WindowsIntegrations;
+    using radium::torrent::TorrentParser;
+
+    // 1. Case-insensitive .torrent and magnet:? detection
+    TEST_ASSERT(WindowsIntegrations::IsTorrentFilePath(
+        "C:\\Users\\sayed\\Downloads\\The Walking Dead Season 1 Complete 1080p.torrent"),
+        "Detect .torrent path with multiple spaces");
+    TEST_ASSERT(WindowsIntegrations::IsTorrentFilePath("D:\\Media Packs\\Movie.TORRENT"),
+        "Detect uppercase .TORRENT extension");
+    TEST_ASSERT(WindowsIntegrations::IsTorrentFilePath("a.Torrent"),
+        "Detect mixed-case .Torrent filename");
+    TEST_ASSERT(!WindowsIntegrations::IsTorrentFilePath(".torrent"),
+        "Reject bare .torrent without filename");
+    TEST_ASSERT(!WindowsIntegrations::IsTorrentFilePath("C:\\Downloads\\file.torrent.bak"),
+        "Reject non-torrent backup extension");
+
+    TEST_ASSERT(WindowsIntegrations::IsMagnetUri("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"),
+        "Detect magnet:? URI");
+    TEST_ASSERT(WindowsIntegrations::IsMagnetUri("MAGNET:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"),
+        "Detect uppercase MAGNET:? URI");
+    TEST_ASSERT(!WindowsIntegrations::IsMagnetUri("https://example.com/file.zip"),
+        "Reject HTTP URL as magnet URI");
+
+    // 2. CLI launch target extraction (single, spaces, multiple, magnet, radium://, flag skipping)
+    {
+        const char* argv1[] = {
+            "radium.exe",
+            "C:\\My Downloads\\The Walking Dead Season 1 Complete 1080p.torrent"
+        };
+        auto targets1 = WindowsIntegrations::ExtractGuiLaunchTargets(2, argv1);
+        TEST_ASSERT(targets1.size() == 1 &&
+                    targets1[0] == "C:\\My Downloads\\The Walking Dead Season 1 Complete 1080p.torrent",
+                    "Extract single .torrent launch target with spaces");
+
+        const char* argv2[] = {
+            "radium.exe",
+            "--db", "ignored.torrent",
+            "C:\\Dir With Spaces\\First File.torrent",
+            "D:\\Another Dir\\Second   File.TORRENT",
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "radium://add?url=https%3A%2F%2Fexample.com%2Frelease.torrent"
+        };
+        auto targets2 = WindowsIntegrations::ExtractGuiLaunchTargets(7, argv2);
+        TEST_ASSERT(targets2.size() == 4, "Extract multiple torrents, magnet, and radium:// while skipping --db arg");
+        TEST_ASSERT(targets2[0] == "C:\\Dir With Spaces\\First File.torrent", "First multi-target matches");
+        TEST_ASSERT(targets2[1] == "D:\\Another Dir\\Second   File.TORRENT", "Second multi-target matches");
+        TEST_ASSERT(targets2[2] == "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", "Magnet target matches");
+        TEST_ASSERT(targets2[3] == "https://example.com/release.torrent", "radium:// decoded URL matches");
+    }
+
+    // 3. ParseTorrentFile with directory + filename containing multiple spaces, plus UTF-8 path, missing, and corrupt
+    std::filesystem::path root = std::filesystem::temp_directory_path() / "radium_torrent_launch_regression";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::path spaced_dir = root / "My   Torrent Folder";
+    std::filesystem::create_directories(spaced_dir, ec);
+    TEST_ASSERT(!ec, "Create spaced test directory");
+
+    std::filesystem::path valid_tor = spaced_dir / "The Walking Dead Season 1 Complete 1080p.torrent";
+    const std::string valid_bencode =
+        "d8:announce28:http://tracker.test/announce4:infod6:lengthi1024e4:name16:Season1_1080p.mk12:piece lengthi16384e6:pieces20:12345678901234567890ee";
+    {
+        std::ofstream ofs(valid_tor, std::ios::binary);
+        ofs.write(valid_bencode.data(), static_cast<std::streamsize>(valid_bencode.size()));
+    }
+
+    auto parsed_valid = TorrentParser::ParseTorrentFile(radium::PathSanitizer::Utf8ToPath(radium::PathSanitizer::PathToUtf8(valid_tor)));
+    TEST_ASSERT(parsed_valid.ok(), "Parse valid .torrent in directory/filename with multiple spaces");
+    TEST_ASSERT(parsed_valid.value->name == "Season1_1080p.mk", "Parsed torrent name matches");
+
+    std::filesystem::path corrupt_tor = spaced_dir / "Corrupt Metadata.torrent";
+    {
+        std::ofstream ofs(corrupt_tor, std::ios::binary);
+        ofs << "not a valid bencode torrent";
+    }
+    auto parsed_corrupt = TorrentParser::ParseTorrentFile(corrupt_tor);
+    TEST_ASSERT(!parsed_corrupt.ok(), "Reject corrupt .torrent file cleanly");
+
+    auto parsed_missing = TorrentParser::ParseTorrentFile(spaced_dir / "Does Not Exist.torrent");
+    TEST_ASSERT(!parsed_missing.ok(), "Reject missing .torrent file cleanly");
+
+    // 4. DownloadController::AddTask classification for .torrent, magnet:?, and normal HTTP URL
+    {
+        radium::ControllerConfig cfg;
+        cfg.state_db_path = root / "state.db";
+        cfg.default_download_dir = root / "downloads";
+        cfg.temp_root_dir = root / "tmp";
+        radium::DownloadController ctrl(cfg);
+        TEST_ASSERT(ctrl.Initialize().ok(), "Initialize controller for torrent regression");
+
+        radium::TaskModel tor_task;
+        tor_task.url = radium::PathSanitizer::PathToUtf8(valid_tor);
+        auto added_tor = ctrl.AddTask(std::move(tor_task), false, true);
+        TEST_ASSERT(added_tor.ok(), "AddTask accepts .torrent path with spaces");
+        TEST_ASSERT(added_tor.value->task_type == radium::TaskType::kTorrent, "Classifies .torrent as kTorrent");
+        TEST_ASSERT(added_tor.value->file_name == "Season1_1080p.mk", "Populates torrent name");
+        TEST_ASSERT(added_tor.value->torrent_file_paths.size() == 1, "Populates torrent file list");
+
+        radium::TaskModel mag_task;
+        mag_task.url = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Sample+Magnet";
+        auto added_mag = ctrl.AddTask(std::move(mag_task), false, true);
+        TEST_ASSERT(added_mag.ok(), "AddTask accepts magnet link");
+        TEST_ASSERT(added_mag.value->task_type == radium::TaskType::kTorrent, "Classifies magnet as kTorrent");
+
+        radium::TaskModel http_task;
+        http_task.url = "https://example.com/archive.zip";
+        auto added_http = ctrl.AddTask(std::move(http_task), false, true);
+        TEST_ASSERT(added_http.ok(), "AddTask preserves normal HTTPS download");
+        TEST_ASSERT(added_http.value->task_type == radium::TaskType::kHttpFile, "Classifies HTTPS URL as kHttpFile");
+
+        ctrl.Shutdown();
+    }
+
+    std::filesystem::remove_all(root, ec);
+    return true;
+}
+
+bool TestMissingCompletedFileHandlingRegression() {
+    using namespace radium;
+
+    const auto root = std::filesystem::temp_directory_path() / ("radium_missing_file_test_" + GenerateUuidV4());
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const auto downloads_dir = root / "downloads";
+    const auto moved_dir = root / "moved";
+    std::filesystem::create_directories(downloads_dir, ec);
+    std::filesystem::create_directories(moved_dir, ec);
+    std::filesystem::create_directories(root / "tmp", ec);
+
+    ControllerConfig cfg;
+    cfg.state_db_path = root / "state.db";
+    cfg.default_download_dir = downloads_dir;
+    cfg.temp_root_dir = root / "tmp";
+
+    DownloadController ctrl(cfg);
+    TEST_ASSERT(ctrl.Initialize().ok(), "Controller initializes for missing-file regression test");
+
+    auto make_completed_task = [&](const std::string& id,
+                                   TaskType type,
+                                   const std::string& file_name,
+                                   const std::string& url,
+                                   uint64_t bytes) {
+        TaskModel t;
+        t.task_id = id;
+        t.task_type = type;
+        t.state = TaskState::kCompleted;
+        t.url = url;
+        t.file_name = file_name;
+        t.save_dir = PathSanitizer::PathToUtf8(downloads_dir);
+        t.total_bytes = bytes;
+        t.downloaded_bytes = bytes;
+        return t;
+    };
+
+    const std::filesystem::path regular_path = downloads_dir / "report.pdf";
+    const std::filesystem::path video_path = downloads_dir / "clip.mp4";
+    const std::filesystem::path torrent_file_path = downloads_dir / "distro.iso";
+    const std::filesystem::path torrent_dir_path = downloads_dir / "album_pack";
+    const std::filesystem::path torrent_fallback_path = downloads_dir / "single_fallback.mkv";
+
+    {
+        std::ofstream ofs(regular_path, std::ios::binary);
+        ofs << "PDF_BYTES";
+    }
+    {
+        std::ofstream ofs(video_path, std::ios::binary);
+        ofs << "MP4_BYTES";
+    }
+    {
+        std::ofstream ofs(torrent_file_path, std::ios::binary);
+        ofs << "ISO_BYTES";
+    }
+    std::filesystem::create_directories(torrent_dir_path, ec);
+    {
+        std::ofstream ofs(torrent_dir_path / "track01.flac", std::ios::binary);
+        ofs << "FLAC_BYTES";
+    }
+    {
+        std::ofstream ofs(torrent_fallback_path, std::ios::binary);
+        ofs << "MKV_BYTES";
+    }
+
+    auto t_regular = make_completed_task("task-reg-1", TaskType::kHttpFile, "report.pdf", "https://example.com/report.pdf", 9);
+    auto t_video = make_completed_task("task-vid-1", TaskType::kStreamHls, "clip.mp4", "https://example.com/clip.m3u8", 9);
+    auto t_tor_file = make_completed_task("task-tor-file", TaskType::kTorrent, "distro.iso", "magnet:?xt=urn:btih:1111111111111111111111111111111111111111", 9);
+    auto t_tor_dir = make_completed_task("task-tor-dir", TaskType::kTorrent, "album_pack", "magnet:?xt=urn:btih:2222222222222222222222222222222222222222", 10);
+    t_tor_dir.torrent_file_paths = {"album_pack/track01.flac", "album_pack/track02.flac"};
+    auto t_tor_fallback = make_completed_task("task-tor-fallback", TaskType::kTorrent, "", "magnet:?xt=urn:btih:3333333333333333333333333333333333333333", 9);
+    t_tor_fallback.torrent_file_paths = {"single_fallback.mkv"};
+
+    TEST_ASSERT(ctrl.AddTask(t_regular, false, true).ok(), "Add regular completed task");
+    TEST_ASSERT(ctrl.AddTask(t_video, false, true).ok(), "Add video completed task");
+    TEST_ASSERT(ctrl.AddTask(t_tor_file, false, true).ok(), "Add single-file torrent task");
+    TEST_ASSERT(ctrl.AddTask(t_tor_dir, false, true).ok(), "Add multi-file torrent task");
+
+    {
+        auto fallback_probe = ui::DesktopView::ProbeCompletedTaskFile(t_tor_fallback);
+        TEST_ASSERT(fallback_probe.status == ui::DesktopView::FileOpenProbeStatus::kExists,
+                    "Single-file torrent with empty file_name falls back to torrent_file_paths");
+        TEST_ASSERT(PathSanitizer::PathsEquivalent(fallback_probe.resolved_path, torrent_fallback_path),
+                    "Single-file torrent fallback resolves expected path");
+    }
+
+    ui::DesktopView view(ctrl);
+    view.SetWindowDimensions(1200, 760, 96);
+
+    int dialog_calls = 0;
+    std::string last_dialog_title;
+    std::string last_dialog_msg;
+    bool last_dialog_is_error = false;
+    view.SetNativeMessageDialogCallbackForTesting([&](const std::string& title, const std::string& msg, bool is_error) {
+        ++dialog_calls;
+        last_dialog_title = title;
+        last_dialog_msg = msg;
+        last_dialog_is_error = is_error;
+    });
+
+    int launch_calls = 0;
+    std::filesystem::path last_launched_path;
+    view.SetFileLaunchCallbackForTesting([&](const std::filesystem::path& p, std::string&) {
+        ++launch_calls;
+        last_launched_path = p;
+        return true;
+    });
+
+    auto reset_spies = [&]() {
+        dialog_calls = 0;
+        last_dialog_title.clear();
+        last_dialog_msg.clear();
+        last_dialog_is_error = false;
+        launch_calls = 0;
+        last_launched_path.clear();
+    };
+
+    // 1. Existing files (regular, video, torrent file, torrent folder)
+    for (const auto& [id, expected_path] : std::vector<std::pair<std::string, std::filesystem::path>>{
+             {"task-reg-1", regular_path},
+             {"task-vid-1", video_path},
+             {"task-tor-file", torrent_file_path},
+             {"task-tor-dir", torrent_dir_path},
+         }) {
+        reset_spies();
+        view.SelectTask(id);
+        auto open_res = view.ActionOpenCompletedFile(false);
+        TEST_ASSERT(open_res.ok(), "Existing completed file opens cleanly");
+        TEST_ASSERT(launch_calls == 1, "Launcher invoked once for existing file");
+        TEST_ASSERT(PathSanitizer::PathsEquivalent(last_launched_path, expected_path), "Launcher receives expected path");
+        TEST_ASSERT(dialog_calls == 0, "No error dialog for existing file");
+
+        reset_spies();
+        auto row_res = view.TriggerRowPrimaryAction(id);
+        TEST_ASSERT(row_res.ok(), "TriggerRowPrimaryAction opens existing completed file");
+        TEST_ASSERT(launch_calls == 1 && dialog_calls == 0, "Row primary action launches existing file without dialog");
+    }
+
+    // Double-click hit-test on an existing completed row
+    {
+        reset_spies();
+        view.SelectCategory(ui::SidebarCategory::kAllDownloads);
+        auto geom = view.ComputeLayoutGeometry(0);
+        bool double_clicked_regular = false;
+        for (const auto& row : geom.task_rows) {
+            if (row.task_id == "task-reg-1") {
+                const int cx = (row.filename_rect.left + row.filename_rect.right) / 2;
+                const int cy = (row.filename_rect.top + row.filename_rect.bottom) / 2;
+                double_clicked_regular = view.HandleMouseClick(cx, cy, true, 0);
+                break;
+            }
+        }
+        TEST_ASSERT(double_clicked_regular, "Double-click hit on completed row handled");
+        TEST_ASSERT(launch_calls == 1 && dialog_calls == 0, "Double-click launches existing completed file");
+    }
+
+    // 2. Deleted files (regular, video, torrent)
+    std::filesystem::remove(regular_path, ec);
+    std::filesystem::remove(video_path, ec);
+    std::filesystem::remove_all(torrent_dir_path, ec);
+
+    for (const std::string& id : {"task-reg-1", "task-vid-1", "task-tor-dir"}) {
+        const auto before_task = ctrl.GetTask(id);
+        TEST_ASSERT(before_task.has_value(), "Task exists before open attempt");
+
+        reset_spies();
+        view.SelectTask(id);
+        auto open_res = view.ActionOpenCompletedFile(false);
+        TEST_ASSERT(!open_res.ok(), "Opening deleted file returns error");
+        TEST_ASSERT(open_res.error->code == "ERR_FILE_MISSING", "Deleted file returns ERR_FILE_MISSING");
+        TEST_ASSERT(launch_calls == 0, "Launcher NOT called for deleted file");
+        TEST_ASSERT(dialog_calls == 1, "Dialog shown once for deleted file");
+        TEST_ASSERT(last_dialog_title == "File Not Found", "Exact dialog title 'File Not Found'");
+        TEST_ASSERT(last_dialog_msg == "This file no longer exists at its original location. It may have been deleted or moved.",
+                    "Exact dialog message for missing file");
+
+        const auto after_task = ctrl.GetTask(id);
+        TEST_ASSERT(after_task.has_value(), "Deleted file task remains in history");
+        TEST_ASSERT(after_task->state == TaskState::kCompleted, "Task remains kCompleted");
+        TEST_ASSERT(after_task->error_code.empty(), "Task error_code remains empty");
+        TEST_ASSERT(after_task->file_name == before_task->file_name, "Task file_name preserved");
+        TEST_ASSERT(after_task->save_dir == before_task->save_dir, "Task save_dir preserved");
+        TEST_ASSERT(after_task->url == before_task->url, "Task url preserved");
+        TEST_ASSERT(after_task->total_bytes == before_task->total_bytes, "Task total_bytes preserved");
+        TEST_ASSERT(after_task->downloaded_bytes == before_task->downloaded_bytes, "Task downloaded_bytes preserved");
+    }
+
+    // Double-click on deleted row shows dialog and preserves task
+    {
+        reset_spies();
+        auto geom = view.ComputeLayoutGeometry(0);
+        bool double_clicked_deleted = false;
+        for (const auto& row : geom.task_rows) {
+            if (row.task_id == "task-vid-1") {
+                const int cx = (row.filename_rect.left + row.filename_rect.right) / 2;
+                const int cy = (row.filename_rect.top + row.filename_rect.bottom) / 2;
+                double_clicked_deleted = view.HandleMouseClick(cx, cy, true, 0);
+                break;
+            }
+        }
+        TEST_ASSERT(double_clicked_deleted, "Double-click hit on deleted row handled");
+        TEST_ASSERT(launch_calls == 0 && dialog_calls == 1, "Double-click on deleted file shows dialog and skips launch");
+        TEST_ASSERT(last_dialog_title == "File Not Found", "Double-click on deleted file shows File Not Found");
+    }
+
+    // 3. Moved file
+    std::filesystem::rename(torrent_file_path, moved_dir / "distro.iso", ec);
+    TEST_ASSERT(!ec, "Moved torrent file to another directory");
+    {
+        reset_spies();
+        view.SelectTask("task-tor-file");
+        auto open_res = view.ActionOpenCompletedFile(false);
+        TEST_ASSERT(!open_res.ok() && open_res.error->code == "ERR_FILE_MISSING", "Moved file reports ERR_FILE_MISSING");
+        TEST_ASSERT(launch_calls == 0 && dialog_calls == 1, "Moved file shows dialog and does not launch");
+        TEST_ASSERT(last_dialog_title == "File Not Found", "Moved file dialog title is File Not Found");
+        TEST_ASSERT(last_dialog_msg == "This file no longer exists at its original location. It may have been deleted or moved.",
+                    "Moved file dialog message matches");
+        const auto after_moved = ctrl.GetTask("task-tor-file");
+        TEST_ASSERT(after_moved.has_value() && after_moved->state == TaskState::kCompleted, "Moved file history preserved");
+    }
+
+    // 4. Invalid paths (empty save_dir, empty file_name, '..', illegal characters)
+    {
+        auto t_empty_dir = make_completed_task("task-inv-dir", TaskType::kHttpFile, "orphan.bin", "https://example.com/orphan.bin", 4);
+        t_empty_dir.save_dir.clear();
+        auto t_empty_name = make_completed_task("task-inv-name", TaskType::kHttpFile, "", "https://example.com/orphan.bin", 4);
+        auto t_dotdot = make_completed_task("task-inv-dotdot", TaskType::kHttpFile, "..", "https://example.com/dotdot", 4);
+        auto t_illegal = make_completed_task("task-inv-chars", TaskType::kHttpFile, "bad<>|?.bin", "https://example.com/illegal", 4);
+
+        for (const auto& bad_task : {t_empty_dir, t_empty_name, t_dotdot, t_illegal}) {
+#ifndef _WIN32
+            if (bad_task.task_id == "task-inv-chars") continue;
+#endif
+            auto probe = ui::DesktopView::ProbeCompletedTaskFile(bad_task);
+            TEST_ASSERT(probe.status == ui::DesktopView::FileOpenProbeStatus::kInvalidPath,
+                        "Invalid path probes as kInvalidPath");
+            TEST_ASSERT(probe.error_code == "ERR_INVALID_PATH", "Invalid path returns ERR_INVALID_PATH");
+            TEST_ASSERT(probe.dialog_title == "Invalid File Path", "Invalid path dialog title is Invalid File Path");
+        }
+    }
+
+    // 5. Inaccessible paths (unmounted drive letter on Windows)
+#ifdef _WIN32
+    {
+        std::string missing_drive;
+        for (wchar_t d = L'Z'; d >= L'D'; --d) {
+            std::wstring root_drive;
+            root_drive.push_back(d);
+            root_drive += L":\\";
+            if (GetDriveTypeW(root_drive.c_str()) == DRIVE_NO_ROOT_DIR) {
+                missing_drive.push_back(static_cast<char>(d));
+                missing_drive += ":\\RadiumMissingDrive";
+                break;
+            }
+        }
+        if (!missing_drive.empty()) {
+            auto t_unmounted = make_completed_task("task-inacc-drive", TaskType::kHttpFile, "archive.zip", "https://example.com/archive.zip", 4);
+            t_unmounted.save_dir = missing_drive;
+            TEST_ASSERT(ctrl.AddTask(t_unmounted, false, true).ok(), "Add unmounted drive task");
+
+            reset_spies();
+            view.SelectTask("task-inacc-drive");
+            auto open_res = view.ActionOpenCompletedFile(false);
+            TEST_ASSERT(!open_res.ok() && open_res.error->code == "ERR_FILE_INACCESSIBLE",
+                        "Unmounted drive reports ERR_FILE_INACCESSIBLE");
+            TEST_ASSERT(launch_calls == 0 && dialog_calls == 1, "Unmounted drive shows dialog and does not launch");
+            TEST_ASSERT(last_dialog_title == "Unable to Access File", "Inaccessible path dialog title");
+            TEST_ASSERT(ctrl.GetTask("task-inacc-drive").has_value() &&
+                            ctrl.GetTask("task-inacc-drive")->state == TaskState::kCompleted,
+                        "Inaccessible path task history preserved");
+        }
+    }
+#endif
+
+    ctrl.Shutdown();
+    std::filesystem::remove_all(root, ec);
+    return true;
+}
+
 int main() {
     int passed = 0;
-    const int total = 21;
+    const int total = 23;
 
     std::cout << "====================================================\n";
     std::cout << " Radium Core Dedicated Unit Test Suite (Fast CTest)\n";
@@ -2664,6 +3061,8 @@ int main() {
     run_test("Startup Paused Task Restoration Does Not Trigger Conflict Dialogs", TestStartupPausedRestorationDoesNotTriggerConflicts);
     run_test("Conflict Check Latency Over 600+ Tasks", TestConflictCheckLatencyWithManyTasks);
     run_test("Queue Scheduler Slot Promotion, Pause, Resume, Cancel & Priority", TestQueueSchedulerSlotPromotionAndPriority);
+    run_test("Torrent File Association, CLI Launch & Single-Instance Regression", TestTorrentFileAssociationAndLaunchRegression);
+    run_test("Missing Completed File Handling & Native Dialog Regression", TestMissingCompletedFileHandlingRegression);
 
     std::cout << "\nResult: " << passed << " / " << total << " dedicated test suites PASSED.\n";
     return (passed == total) ? 0 : 1;

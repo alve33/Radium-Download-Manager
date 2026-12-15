@@ -2,6 +2,10 @@
 #include "core/download_controller.hpp"
 #include "brisk_engine/http_client.hpp"
 #include "engine_stream/video_extractor.hpp"
+#include "mega/mega_engine.h"
+#include "mega/mega_url_parser.h"
+#include "terabox/terabox_engine.h"
+#include "terabox/terabox_url_parser.h"
 
 #include "common/central_config.hpp"
 #include "common/crypto_utils.hpp"
@@ -590,13 +594,30 @@ Result<TaskModel> DownloadController::AddTask(TaskModel task, bool start_immedia
         } else {
             return Result<TaskModel>::Err("ERR_FEATURE_DISABLED", "Torrent downloads are disabled in build feature registry");
         }
-    } else if (task.task_type == TaskType::kTorrent || task.url.ends_with(".torrent") ||
-               (std::filesystem::exists(task.url) && std::filesystem::path(task.url).extension() == ".torrent")) {
+    } else if (task.task_type == TaskType::kTorrent || [&]() {
+                   auto has_torrent_ext = [](std::string_view s) {
+                       if (s.size() <= 8) return false;
+                       std::string_view suf = s.substr(s.size() - 8);
+                       constexpr std::string_view kTor = ".torrent";
+                       for (size_t i = 0; i < 8; ++i) {
+                           char c = suf[i];
+                           if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                           if (c != kTor[i]) return false;
+                       }
+                       return true;
+                   };
+                   if (has_torrent_ext(task.url)) return true;
+                   std::error_code check_ec;
+                   auto p = PathSanitizer::Utf8ToPath(task.url);
+                   return std::filesystem::exists(p, check_ec) &&
+                          has_torrent_ext(PathSanitizer::PathToUtf8(p.extension()));
+               }()) {
         if constexpr (!radium::config::FeatureRegistry::kTorrentEngine.empty()) {
             task.task_type = TaskType::kTorrent;
             std::error_code ec;
-            if (std::filesystem::exists(task.url, ec)) {
-                auto tor_res = torrent::TorrentParser::ParseTorrentFile(task.url);
+            auto tor_path = PathSanitizer::Utf8ToPath(task.url);
+            if (std::filesystem::exists(tor_path, ec)) {
+                auto tor_res = torrent::TorrentParser::ParseTorrentFile(tor_path);
                 if (!tor_res.ok()) return Result<TaskModel>::Err(tor_res.error->code, tor_res.error->message);
                 if (task.file_name.empty()) task.file_name = tor_res.value->name;
                 task.total_bytes = task.torrent_file_paths.empty() ? tor_res.value->total_length : 0;
@@ -620,6 +641,28 @@ Result<TaskModel> DownloadController::AddTask(TaskModel task, bool start_immedia
     } else if (stream::RtspMmsAdapter::IsStreamUrl(task.url)) {
         task.task_type = TaskType::kRtsp;
         if (task.file_name.empty()) task.file_name = "stream_" + GenerateUuidV4().substr(0, 8) + ".mp4";
+    } else if (mega::MegaDownloadEngine::IsMegaUrl(task.url)) {
+        task.task_type = TaskType::kMega;
+        auto parsed_mega = mega::MegaUrlParser::ParseUrl(task.url);
+        if (!parsed_mega.ok()) {
+            return Result<TaskModel>::Err(parsed_mega.error->code, parsed_mega.error->message);
+        }
+        if (task.file_name.empty() || task.file_name == "download" || task.file_name == "download.bin") {
+            task.file_name = parsed_mega.value->handle.empty()
+                ? ("mega_" + GenerateUuidV4().substr(0, 8))
+                : ("mega_" + parsed_mega.value->handle);
+        }
+    } else if (terabox::TeraBoxDownloadEngine::IsTeraBoxUrl(task.url)) {
+        task.task_type = TaskType::kTeraBox;
+        auto parsed_tb = terabox::TeraBoxUrlParser::ParseUrl(task.url);
+        if (!parsed_tb.ok()) {
+            return Result<TaskModel>::Err(parsed_tb.error->code, parsed_tb.error->message);
+        }
+        if (task.file_name.empty() || task.file_name == "download" || task.file_name == "download.bin") {
+            task.file_name = parsed_tb.value->surl.empty()
+                ? ("terabox_" + GenerateUuidV4().substr(0, 8))
+                : ("terabox_" + parsed_tb.value->surl);
+        }
     } else if (task.url.rfind("blob:", 0) == 0 && !task.part_path.empty()) {
         // Staged browser blob transfer from IPC download.completeChunkedTransfer
         task.task_type = TaskType::kHttpFile;
@@ -1785,6 +1828,273 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
 
     if (preflight_conflict) {
         // Keep the existing file untouched and let the normal terminal-state persistence run.
+    } else if (local_task.task_type == TaskType::kMega) {
+        std::filesystem::path save_dir_p = PathSanitizer::Utf8ToPath(local_task.save_dir);
+        std::filesystem::path part_p = local_task.part_path.empty()
+            ? (save_dir_p / (local_task.file_name + "." + local_task.task_id + ".part"))
+            : PathSanitizer::Utf8ToPath(local_task.part_path);
+        local_task.part_path = PathSanitizer::PathToUtf8(part_p);
+        local_task.state = TaskState::kDownloading;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto it = m_tasks.find(task_id);
+            if (it != m_tasks.end()) {
+                it->second.part_path = local_task.part_path;
+                it->second.state = TaskState::kDownloading;
+                it->second.status_detail = "Connecting to MEGA...";
+            }
+        }
+
+        mega::MegaDownloadEngine mega_engine;
+        mega::MegaTransferOptions mega_opts;
+        mega_opts.max_connections = std::clamp<uint32_t>(local_task.max_connections, 1u, 8u);
+        auto pw_it = local_task.auth_headers.find("X-Mega-Password");
+        if (pw_it != local_task.auth_headers.end()) {
+            mega_opts.password = pw_it->second;
+        }
+        auto parsed_mega = mega::MegaUrlParser::ParseUrl(local_task.url);
+        std::string url_handle = parsed_mega.ok() ? parsed_mega.value->handle : "";
+        std::string url_child = parsed_mega.ok() ? parsed_mega.value->child_handle : "";
+        auto is_placeholder_mega_name = [&](const std::string& n) {
+            return n.empty() ||
+                   n == "download" ||
+                   n.rfind("download.", 0) == 0 ||
+                   n.rfind("download (", 0) == 0 ||
+                   n.rfind("mega_", 0) == 0 ||
+                   (!url_handle.empty() && n == url_handle) ||
+                   (!url_child.empty() && n == url_child);
+        };
+        const bool allow_name_update = !local_task.user_edited_filename || is_placeholder_mega_name(local_task.file_name);
+        if (!is_placeholder_mega_name(local_task.file_name)) {
+            mega_opts.target_file_name = local_task.file_name;
+        }
+
+        std::string override_name = allow_name_update ? "" : local_task.file_name;
+        auto dl_res = mega_engine.Download(
+            local_task.url,
+            save_dir_p,
+            override_name,
+            part_p,
+            mega_opts,
+            ctrl->pause_requested,
+            ctrl->cancel_requested,
+            &ctrl->task_speed_limit_bps,
+            [&](const mega::MegaProgress& mp) {
+                if (ctrl->cancel_requested.load() || ctrl->pause_requested.load()) return;
+                local_task.downloaded_bytes = mp.downloaded_bytes;
+                local_task.total_bytes = mp.total_bytes;
+                local_task.speed_bps = mp.speed_bps;
+                std::string display_name = !mp.root_name.empty()
+                    ? mp.root_name
+                    : (mp.total_files <= 1 ? mp.current_file : "");
+                if (allow_name_update && !display_name.empty()) {
+                    local_task.file_name = display_name;
+                }
+                local_task.status_detail = mp.status_detail;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    auto it = m_tasks.find(task_id);
+                    if (it != m_tasks.end() && !m_deleted_tasks.count(task_id)) {
+                        if (it->second.state == TaskState::kCanceled || it->second.state == TaskState::kPaused) return;
+                        it->second.state = TaskState::kDownloading;
+                        it->second.downloaded_bytes = mp.downloaded_bytes;
+                        it->second.total_bytes = mp.total_bytes;
+                        it->second.speed_bps = mp.speed_bps;
+                        if (allow_name_update && !display_name.empty()) {
+                            it->second.file_name = display_name;
+                        }
+                        it->second.status_detail = mp.status_detail;
+                    }
+                }
+            });
+
+        if (dl_res.ok()) {
+            const auto& outcome = *dl_res.value;
+            if (allow_name_update && !outcome.final_name.empty()) {
+                local_task.file_name = outcome.final_name;
+            }
+            if (outcome.saved_files.size() == 1 && outcome.saved_files[0] == part_p) {
+                auto commit_res = PathSanitizer::CommitPartFile(
+                    part_p,
+                    local_task.save_dir,
+                    local_task.file_name,
+                    local_task.conflict_policy);
+                if (commit_res.ok()) {
+                    local_task.file_name = PathSanitizer::PathToUtf8(commit_res.value->filename());
+                    local_task.part_path.clear();
+                    local_task.state = TaskState::kCompleted;
+                    local_task.downloaded_bytes = outcome.total_downloaded_bytes;
+                    local_task.total_bytes = outcome.total_downloaded_bytes;
+                    local_task.completed_at_ms = NowEpochMs();
+                    local_task.status_detail = "Completed (MEGA)";
+                } else {
+                    local_task.state = TaskState::kFailed;
+                    local_task.error_code = commit_res.error->code;
+                    local_task.error_message = commit_res.error->message;
+                    local_task.status_detail = "Failed to commit: " + commit_res.error->message;
+                }
+            } else {
+                // Multi-file MEGA folder download already committed files into save_dir/<folder_name>
+                local_task.part_path.clear();
+                local_task.state = TaskState::kCompleted;
+                local_task.downloaded_bytes = outcome.total_downloaded_bytes;
+                local_task.total_bytes = outcome.total_downloaded_bytes;
+                local_task.completed_at_ms = NowEpochMs();
+                local_task.status_detail = "Completed (MEGA Folder)";
+            }
+        } else {
+            if (ctrl->cancel_requested.load() || dl_res.error->code == "ERR_MEGA_CANCELED") {
+                local_task.state = TaskState::kCanceled;
+                local_task.status_detail = "Canceled";
+            } else if (ctrl->pause_requested.load() || dl_res.error->code == "ERR_MEGA_PAUSED") {
+                local_task.state = TaskState::kPaused;
+                local_task.status_detail = "Paused";
+            } else {
+                local_task.state = TaskState::kFailed;
+                local_task.error_code = dl_res.error->code;
+                local_task.error_message = dl_res.error->message;
+                local_task.status_detail = "Failed: " + dl_res.error->message;
+            }
+        }
+    } else if (local_task.task_type == TaskType::kTeraBox) {
+        std::filesystem::path save_dir_p = PathSanitizer::Utf8ToPath(local_task.save_dir);
+        std::filesystem::path part_p = local_task.part_path.empty()
+            ? (save_dir_p / (local_task.file_name + "." + local_task.task_id + ".part"))
+            : PathSanitizer::Utf8ToPath(local_task.part_path);
+        local_task.part_path = PathSanitizer::PathToUtf8(part_p);
+        local_task.state = TaskState::kDownloading;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto it = m_tasks.find(task_id);
+            if (it != m_tasks.end()) {
+                it->second.part_path = local_task.part_path;
+                it->second.state = TaskState::kDownloading;
+                it->second.status_detail = "Connecting to TeraBox...";
+            }
+        }
+
+        terabox::TeraBoxDownloadEngine tb_engine;
+        terabox::TeraBoxTransferOptions tb_opts;
+        tb_opts.max_connections = std::clamp<uint32_t>(local_task.max_connections, 1u, 8u);
+        auto pw_it = local_task.auth_headers.find("X-TeraBox-Password");
+        if (pw_it != local_task.auth_headers.end()) {
+            tb_opts.password = pw_it->second;
+        }
+        auto ck_it = local_task.auth_headers.find("X-TeraBox-Cookie");
+        if (ck_it != local_task.auth_headers.end()) {
+            tb_opts.ndus_cookie = ck_it->second;
+        } else {
+            auto ck2_it = local_task.auth_headers.find("Cookie");
+            if (ck2_it != local_task.auth_headers.end()) {
+                tb_opts.ndus_cookie = ck2_it->second;
+            }
+        }
+        auto fid_it = local_task.auth_headers.find("X-TeraBox-FsId");
+        if (fid_it != local_task.auth_headers.end() && !fid_it->second.empty()) {
+            try { tb_opts.target_fs_id = std::stoull(fid_it->second); } catch (...) {}
+        }
+
+        auto parsed_tb = terabox::TeraBoxUrlParser::ParseUrl(local_task.url);
+        std::string url_surl = parsed_tb.ok() ? parsed_tb.value->surl : "";
+        auto is_placeholder_tb_name = [&](const std::string& n) {
+            return n.empty() ||
+                   n == "download" ||
+                   n.rfind("download.", 0) == 0 ||
+                   n.rfind("download (", 0) == 0 ||
+                   n.rfind("terabox_", 0) == 0 ||
+                   (!url_surl.empty() && n == url_surl);
+        };
+        const bool allow_name_update = !local_task.user_edited_filename || is_placeholder_tb_name(local_task.file_name);
+        if (!is_placeholder_tb_name(local_task.file_name)) {
+            tb_opts.target_file_name = local_task.file_name;
+        }
+
+        std::string override_name = allow_name_update ? "" : local_task.file_name;
+        auto dl_res = tb_engine.Download(
+            local_task.url,
+            save_dir_p,
+            override_name,
+            part_p,
+            tb_opts,
+            ctrl->pause_requested,
+            ctrl->cancel_requested,
+            &ctrl->task_speed_limit_bps,
+            [&](const terabox::TeraBoxProgress& tp) {
+                if (ctrl->cancel_requested.load() || ctrl->pause_requested.load()) return;
+                local_task.downloaded_bytes = tp.downloaded_bytes;
+                local_task.total_bytes = tp.total_bytes;
+                local_task.speed_bps = tp.speed_bps;
+                std::string display_name = !tp.root_name.empty()
+                    ? tp.root_name
+                    : (tp.total_files <= 1 ? tp.current_file : "");
+                if (allow_name_update && !display_name.empty()) {
+                    local_task.file_name = display_name;
+                }
+                local_task.status_detail = tp.status_detail;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    auto it = m_tasks.find(task_id);
+                    if (it != m_tasks.end() && !m_deleted_tasks.count(task_id)) {
+                        if (it->second.state == TaskState::kCanceled || it->second.state == TaskState::kPaused) return;
+                        it->second.state = TaskState::kDownloading;
+                        it->second.downloaded_bytes = tp.downloaded_bytes;
+                        it->second.total_bytes = tp.total_bytes;
+                        it->second.speed_bps = tp.speed_bps;
+                        if (allow_name_update && !display_name.empty()) {
+                            it->second.file_name = display_name;
+                        }
+                        it->second.status_detail = tp.status_detail;
+                    }
+                }
+            });
+
+        if (dl_res.ok()) {
+            const auto& outcome = *dl_res.value;
+            if (allow_name_update && !outcome.final_name.empty()) {
+                local_task.file_name = outcome.final_name;
+            }
+            if (outcome.saved_files.size() == 1 && outcome.saved_files[0] == part_p) {
+                auto commit_res = PathSanitizer::CommitPartFile(
+                    part_p,
+                    local_task.save_dir,
+                    local_task.file_name,
+                    local_task.conflict_policy);
+                if (commit_res.ok()) {
+                    local_task.file_name = PathSanitizer::PathToUtf8(commit_res.value->filename());
+                    local_task.part_path.clear();
+                    local_task.state = TaskState::kCompleted;
+                    local_task.downloaded_bytes = outcome.total_downloaded_bytes;
+                    local_task.total_bytes = outcome.total_downloaded_bytes;
+                    local_task.completed_at_ms = NowEpochMs();
+                    local_task.status_detail = "Completed (TeraBox)";
+                } else {
+                    local_task.state = TaskState::kFailed;
+                    local_task.error_code = commit_res.error->code;
+                    local_task.error_message = commit_res.error->message;
+                    local_task.status_detail = "Failed to commit: " + commit_res.error->message;
+                }
+            } else {
+                local_task.part_path.clear();
+                local_task.state = TaskState::kCompleted;
+                local_task.downloaded_bytes = outcome.total_downloaded_bytes;
+                local_task.total_bytes = outcome.total_downloaded_bytes;
+                local_task.completed_at_ms = NowEpochMs();
+                local_task.status_detail = "Completed (TeraBox Folder)";
+            }
+        } else {
+            if (ctrl->cancel_requested.load() || dl_res.error->code == "ERR_TERABOX_CANCELED") {
+                local_task.state = TaskState::kCanceled;
+                local_task.status_detail = "Canceled";
+            } else if (ctrl->pause_requested.load() || dl_res.error->code == "ERR_TERABOX_PAUSED") {
+                local_task.state = TaskState::kPaused;
+                local_task.status_detail = "Paused";
+            } else {
+                local_task.state = TaskState::kFailed;
+                local_task.error_code = dl_res.error->code;
+                local_task.error_message = dl_res.error->message;
+                local_task.status_detail = "Failed: " + dl_res.error->message;
+            }
+        }
     } else if (local_task.task_type == TaskType::kFtp) {
         auto ftp_url_res = ftp::FtpUrl::Parse(local_task.url);
         if (ftp_url_res.ok()) {
@@ -2562,6 +2872,7 @@ Result<void> DownloadController::PauseTask(const std::string& task_id) {
                 it->second.state = TaskState::kPaused;
                 it->second.status_detail = "Pausing...";
                 it->second.speed_bps = 0;
+                it->second.upload_speed_bps = 0;
                 m_store.UpsertTask(it->second);
                 ProcessQueueLocked();
                 notify_scheduler = true;
@@ -2616,6 +2927,7 @@ Result<void> DownloadController::CancelTask(const std::string& task_id) {
             it->second.segments.clear();
             it->second.downloaded_bytes = 0;
             it->second.speed_bps = 0;
+            it->second.upload_speed_bps = 0;
             it->second.state = TaskState::kCanceled;
             it->second.status_detail = "Canceled";
             it->second.error_code.clear();
@@ -2642,6 +2954,7 @@ Result<void> DownloadController::CancelTask(const std::string& task_id) {
             it->second.segments.clear();
             it->second.downloaded_bytes = 0;
             it->second.speed_bps = 0;
+            it->second.upload_speed_bps = 0;
             it->second.state = TaskState::kCanceled;
             it->second.status_detail = "Canceled";
             it->second.error_code.clear();
@@ -3815,6 +4128,24 @@ Result<std::string> DownloadController::BeginSpeculativeOffer(
     }
     if (draft_task.max_connections == 0) {
         draft_task.max_connections = settings_copy.default_connections_per_task;
+    }
+
+    if (mega::MegaDownloadEngine::IsMegaUrl(draft_task.url)) {
+        draft_task.task_type = TaskType::kMega;
+        auto parsed_mega = mega::MegaUrlParser::ParseUrl(draft_task.url);
+        if (parsed_mega.ok() && (draft_task.file_name.empty() || draft_task.file_name == "download" || draft_task.file_name == "download.bin")) {
+            draft_task.file_name = parsed_mega.value->handle.empty()
+                ? "mega_download"
+                : ("mega_" + parsed_mega.value->handle);
+        }
+    } else if (terabox::TeraBoxDownloadEngine::IsTeraBoxUrl(draft_task.url)) {
+        draft_task.task_type = TaskType::kTeraBox;
+        auto parsed_tb = terabox::TeraBoxUrlParser::ParseUrl(draft_task.url);
+        if (parsed_tb.ok() && (draft_task.file_name.empty() || draft_task.file_name == "download" || draft_task.file_name == "download.bin")) {
+            draft_task.file_name = parsed_tb.value->surl.empty()
+                ? "terabox_download"
+                : ("terabox_" + parsed_tb.value->surl);
+        }
     }
 
     const bool is_http_get =

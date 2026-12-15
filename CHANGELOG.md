@@ -4,6 +4,16 @@ All notable changes to **Radium Download Manager** will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.1] - 2026-12-15
+
+### New Features
+- **MEGA & TeraBox Download Engines (`src/mega/`, `src/terabox/`):** Added native MEGA and TeraBox download modules with URL parsing, resume support, and dedicated unit test suites.
+- **Missing Completed File Diagnostics (`src/ui/win32_main_window.cpp`):** Added `DesktopView::ProbeCompletedTaskFile` and native Windows `MessageBoxW` reporting (`File Not Found` / `Invalid File Path` / `Unable to Access File`) when opening completed regular, video, or torrent downloads whose files were deleted, moved, or are inaccessible, without altering download history or metadata.
+
+### Improvements
+- **Unified Transfer Speed Meter (`src/common/speed_meter.hpp`, `src/ui/win32_main_window.cpp`):** Unified `BuildSelectedTaskDetails` speed formatting with `DesktopView::FormatSpeed` for consistent binary-unit speed reporting.
+- **Browser Extension & Engine Reliability:** Improved content-script media detection, background interception, and HTTP/FTP/stream/torrent download handling.
+
 ## [2.2.0] - 2026-11-30
 
 ### New Features

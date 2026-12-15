@@ -362,6 +362,30 @@ function updateTabDocument(tabId, url) {
     }
   }
   G.tabUrlMap.set(tabId, url);
+  // Proactively register SITE_EXTRACTION candidate on Facebook Watch/Reel pages
+  let isFbWatchPage = false;
+  try {
+    const u = new URL(url);
+    const h = u.hostname.toLowerCase();
+    isFbWatchPage = (h === "facebook.com" || h.endsWith(".facebook.com") || h === "fb.watch");
+  } catch (_) {}
+  if (isFbWatchPage && typeof isSupportedVideoSiteWatchUrl === "function" && isSupportedVideoSiteWatchUrl(url)) {
+    const existingList = G.cacheData.get(tabId) || [];
+    const hasSiteCand = existingList.some(c => c.sourceType === SourceType.YOUTUBE_EXTRACTION || c.streamType === "SITE_EXTRACTION");
+    if (!hasSiteCand) {
+      addOrDeduplicateMediaCandidate(tabId, {
+        url,
+        ext: "mp4",
+        streamType: "SITE_EXTRACTION",
+        sourceType: SourceType.YOUTUBE_EXTRACTION,
+        requiresCipherExtraction: true,
+        pageTitle: "video",
+        tabUrl: url,
+        headers: { Referer: url }
+      });
+      updateTabBadge(tabId);
+    }
+  }
   // Adopt any orphan candidates captured under tabId -1 (e.g. from worker/pre-registration requests) matching this tab's URL/origin
   const orphanList = G.cacheData.get(-1);
   if (Array.isArray(orphanList) && orphanList.length > 0) {

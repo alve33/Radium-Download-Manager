@@ -22,6 +22,7 @@
 
 #include "common/logger.hpp"
 #include "common/path_sanitizer.hpp"
+#include "common/speed_meter.hpp"
 
 namespace radium::stream {
 
@@ -151,6 +152,8 @@ Result<std::filesystem::path> RtspMmsAdapter::ExecuteStreamCapture(
     std::string line_accum;
 
     DWORD exit_code = 0;
+    radium::TransferSpeedMeter rtsp_speed_meter;
+    rtsp_speed_meter.Reset(task.downloaded_bytes);
     while (true) {
         if (pause_requested.load() || cancel_requested.load()) {
             TerminateProcess(pi.hProcess, 1);
@@ -177,6 +180,7 @@ Result<std::filesystem::path> RtspMmsAdapter::ExecuteStreamCapture(
                         if (sscanf(time_str.c_str(), "%d:%d:%lf", &h, &m, &s) == 3) {
                             double dur = h * 3600.0 + m * 60.0 + s;
                             task.downloaded_bytes = std::filesystem::exists(temp_part, ec) ? std::filesystem::file_size(temp_part, ec) : 0;
+                            task.speed_bps = rtsp_speed_meter.Update(task.downloaded_bytes);
                             task.status_detail = "Capturing stream (" + time_str + ")";
 
                             if (on_progress) {
@@ -184,7 +188,7 @@ Result<std::filesystem::path> RtspMmsAdapter::ExecuteStreamCapture(
                                 prog.task_id = task.task_id;
                                 prog.downloaded_bytes = task.downloaded_bytes;
                                 prog.duration_sec = dur;
-                                prog.speed_bps = 0;
+                                prog.speed_bps = task.speed_bps;
                                 prog.status_detail = task.status_detail;
                                 on_progress(prog);
                             }

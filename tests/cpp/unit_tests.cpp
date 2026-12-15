@@ -20,6 +20,7 @@
 #include "common/logger.hpp"
 #include "common/path_sanitizer.hpp"
 #include "common/semver.hpp"
+#include "common/speed_meter.hpp"
 #include "common/version.hpp"
 #include "core/download_controller.hpp"
 #include "core/extension_installer.hpp"
@@ -4277,6 +4278,11 @@ bool TestRemediationPhaseRegressionSuites() {
         HttpResponseMeta m416; m416.status_code = 416;
         auto r416 = HttpClient::MapHttpStatusToError(m416);
         ASSERT_TRUE(!r416.ok() && r416.error->code == "ERR_HTTP_RANGE_NOT_SATISFIABLE", "416 maps to ERR_HTTP_RANGE_NOT_SATISFIABLE");
+
+        HttpResponseMeta m428; m428.status_code = 428;
+        m428.raw_headers["cdn-limit"] = "true";
+        auto r428 = HttpClient::MapHttpStatusToError(m428);
+        ASSERT_TRUE(!r428.ok() && r428.error->code == "ERR_HTTP_429_RATE_LIMITED" && r428.error->retryable, "428 maps to retryable ERR_HTTP_429_RATE_LIMITED");
 
         HttpResponseMeta m429; m429.status_code = 429;
         auto r429 = HttpClient::MapHttpStatusToError(m429);
@@ -9309,11 +9315,196 @@ bool TestDownloadResumePersistenceAcrossRestart() {
     return true;
 }
 
+bool TestTransferSpeedMeterComprehensive() {
+    using Meter = radium::TransferSpeedMeter;
+    using Clock = Meter::Clock;
+    using radium::TaskModel;
+    using radium::TaskState;
+    using radium::TaskType;
+    using radium::ui::DesktopView;
+    const auto t0 = Clock::time_point{};
+
+    // 1. Stable high-speed download (50 MiB/s over 5s -> converges within +-5%, zero spikes)
+    {
+        Meter m;
+        constexpr uint64_t kRate = 50ULL * 1024ULL * 1024ULL;
+        m.Reset(0, t0);
+        uint64_t total = 0;
+        uint64_t last_spd = 0;
+        for (int step = 1; step <= 50; ++step) {
+            total += kRate / 10; // 100 ms steps
+            last_spd = m.Update(total, t0 + std::chrono::milliseconds(step * 100));
+            ASSERT_TRUE(last_spd <= kRate + (kRate / 10), "High-speed steady stream must not spike");
+        }
+        ASSERT_TRUE(last_spd >= (kRate * 95) / 100 && last_spd <= (kRate * 105) / 100,
+                    "High-speed steady stream converges within +-5%");
+    }
+
+    // 2. Very slow downloads (50 B/s and 512 B/s -> non-zero B/s, never 0 KiB/s)
+    {
+        Meter m;
+        m.Reset(0, t0);
+        uint64_t spd50 = m.Update(50, t0 + std::chrono::seconds(1));
+        ASSERT_TRUE(spd50 >= 1 && spd50 <= 100, "50 B/s slow transfer reports positive B/s");
+        ASSERT_TRUE(DesktopView::FormatSpeed(spd50) != "0 B/s", "Slow transfer never displays 0 B/s");
+        ASSERT_TRUE(DesktopView::FormatSpeed(spd50).find("B/s") != std::string::npos, "Slow transfer uses B/s");
+
+        Meter m512;
+        m512.Reset(0, t0);
+        uint64_t spd512 = m512.Update(512, t0 + std::chrono::seconds(1));
+        ASSERT_TRUE(spd512 >= 400 && spd512 <= 600, "512 B/s slow transfer measured accurately");
+        ASSERT_TRUE(DesktopView::FormatSpeed(spd512) == std::to_string(spd512) + " B/s",
+                    "Sub-KiB speed formats as exact B/s");
+    }
+
+    // 3. Bursty network transfers (active gaps stay smooth & non-zero; >=5s STILL decays to 0)
+    {
+        Meter m;
+        m.Reset(0, t0);
+        uint64_t spd1 = m.Update(2ULL * 1024ULL * 1024ULL, t0 + std::chrono::milliseconds(500));
+        ASSERT_TRUE(spd1 > 1000000ULL, "Burst produces positive smoothed speed");
+        uint64_t spd_gap = m.Update(2ULL * 1024ULL * 1024ULL, t0 + std::chrono::milliseconds(1500));
+        ASSERT_TRUE(spd_gap > 0, "1s idle gap between bursts stays non-zero");
+        uint64_t spd_still = m.Update(2ULL * 1024ULL * 1024ULL, t0 + std::chrono::milliseconds(7000));
+        ASSERT_TRUE(spd_still == 0, "Idle >= 5.0s STILL timeout clears speed to 0");
+    }
+
+    // 4. Multiple simultaneous downloads + StatusBar aggregation
+    {
+        Meter m1, m2;
+        m1.Reset(0, t0);
+        m2.Reset(0, t0);
+        uint64_t s1 = m1.Update(1048576ULL, t0 + std::chrono::milliseconds(500));
+        uint64_t s2 = m2.Update(2097152ULL, t0 + std::chrono::milliseconds(500));
+        ASSERT_TRUE(s1 > 0 && s2 > s1, "Simultaneous meters track independent rates");
+
+        auto test_dir = std::filesystem::temp_directory_path() / ("radium_speed_ui_" + radium::GenerateUuidV4());
+        std::filesystem::create_directories(test_dir);
+        radium::ControllerConfig cfg;
+        cfg.state_db_path = test_dir / "test.db";
+        cfg.default_download_dir = test_dir;
+        radium::DownloadController ctrl(cfg);
+        ASSERT_TRUE(ctrl.Initialize().ok(), "Controller init for speed aggregation");
+
+        TaskModel t1;
+        t1.task_id = "spd-task-1";
+        t1.url = "https://example.com/a.bin";
+        t1.file_name = "a.bin";
+        t1.save_dir = test_dir.string();
+        t1.state = TaskState::kDownloading;
+        t1.speed_bps = s1;
+
+        TaskModel t2;
+        t2.task_id = "spd-task-2";
+        t2.url = "https://example.com/b.bin";
+        t2.file_name = "b.bin";
+        t2.save_dir = test_dir.string();
+        t2.state = TaskState::kDownloading;
+        t2.speed_bps = s2;
+
+        TaskModel t_seed;
+        t_seed.task_id = "spd-task-seed";
+        t_seed.task_type = TaskType::kTorrent;
+        t_seed.url = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+        t_seed.file_name = "iso.iso";
+        t_seed.save_dir = test_dir.string();
+        t_seed.state = TaskState::kCompleted;
+        t_seed.status_detail = "Seeding to BitTorrent swarm...";
+        t_seed.upload_speed_bps = 1024ULL * 512ULL;
+
+        ASSERT_TRUE(ctrl.AddTask(t1, false, true).ok(), "Add task 1");
+        ASSERT_TRUE(ctrl.AddTask(t2, false, true).ok(), "Add task 2");
+        ASSERT_TRUE(ctrl.AddTask(t_seed, false, true).ok(), "Add seeding task");
+
+        DesktopView view(ctrl);
+        auto sb = view.BuildStatusBar();
+        ASSERT_TRUE(sb.total_speed_bps == s1 + s2, "StatusBar total download speed equals exact sum of active tasks");
+        ASSERT_TRUE(sb.total_upload_speed_bps == t_seed.upload_speed_bps,
+                    "StatusBar total upload speed reflects seeding upload");
+
+        // 10. UI formatting consistency across rows and details panel
+        view.SelectTask("spd-task-1");
+        auto details = view.BuildSelectedTaskDetails();
+        ASSERT_TRUE(details.speed_summary == DesktopView::FormatSpeed(s1),
+                    "TaskDetails speed_summary uses shared binary FormatSpeed");
+
+        ctrl.Shutdown();
+        std::error_code ec;
+        std::filesystem::remove_all(test_dir, ec);
+    }
+
+    // 5. Segmented resume regression test (56 GiB/s spike prevention)
+    {
+        Meter m;
+        constexpr uint64_t kPriorBytes = 1200ULL * 1024ULL * 1024ULL; // ~1.12 GiB already on disk
+        m.Reset(kPriorBytes, t0);
+        uint64_t s_short = m.Update(kPriorBytes + 16384ULL, t0 + std::chrono::milliseconds(20));
+        ASSERT_TRUE(s_short == 0, "Sub-50ms initial resume delta coalesced without spike");
+        uint64_t s_resumed = m.Update(kPriorBytes + 65536ULL, t0 + std::chrono::milliseconds(100));
+        ASSERT_TRUE(s_resumed > 0 && s_resumed < 2ULL * 1024ULL * 1024ULL,
+                    "Resumed segmented download measures only new bytes (~640 KiB/s), never GiB/s");
+    }
+
+    // 6. Pause / reset / resume lifecycle
+    {
+        Meter m;
+        m.Reset(0, t0);
+        uint64_t active = m.Update(1048576ULL, t0 + std::chrono::milliseconds(500));
+        ASSERT_TRUE(active > 0, "Active transfer has positive speed");
+        m.Reset(1048576ULL, t0 + std::chrono::milliseconds(600));
+        ASSERT_TRUE(m.Current() == 0, "Pause/reset immediately clears speed to 0");
+        uint64_t after_resume = m.Update(1048576ULL + 524288ULL, t0 + std::chrono::milliseconds(1100));
+        ASSERT_TRUE(after_resume > 500000ULL && after_resume < 2000000ULL,
+                    "Resumed transfer ramps cleanly without spike");
+    }
+
+    // 7. Independent upload activity meter
+    {
+        Meter ul;
+        ul.Reset(0, t0);
+        uint64_t u1 = ul.Update(256ULL * 1024ULL, t0 + std::chrono::milliseconds(500));
+        ASSERT_TRUE(u1 > 400000ULL && u1 < 650000ULL, "Upload meter measures ~512 KiB/s accurately");
+    }
+
+    // 8. Short measurement intervals (<50ms) and counter rollback/reset
+    {
+        Meter m;
+        m.Reset(0, t0);
+        for (int i = 1; i <= 5; ++i) {
+            uint64_t s = m.Update(static_cast<uint64_t>(i) * 10000ULL, t0 + std::chrono::milliseconds(i * 5));
+            ASSERT_TRUE(s == 0, "Sub-50ms callbacks coalesce without dividing by tiny dt");
+        }
+        uint64_t s50 = m.Update(100000ULL, t0 + std::chrono::milliseconds(50));
+        ASSERT_TRUE(s50 > 0 && s50 <= 3000000ULL, "Coalesced burst reports accurate rate (~2 MB/s)");
+        uint64_t s_rollback = m.Update(1000ULL, t0 + std::chrono::milliseconds(100));
+        ASSERT_TRUE(s_rollback <= 3000000ULL, "Counter rollback never underflows or spikes");
+    }
+
+    // 9. Extremely small transfer amounts (1 B, 10 B, 100 B over 1s)
+    {
+        Meter m1;
+        m1.Reset(0, t0);
+        ASSERT_TRUE(m1.Update(1, t0 + std::chrono::seconds(1)) == 1, "1 byte/sec reports 1 B/s");
+        Meter m10;
+        m10.Reset(0, t0);
+        ASSERT_TRUE(m10.Update(10, t0 + std::chrono::seconds(1)) == 10, "10 bytes/sec reports 10 B/s");
+        Meter m100;
+        m100.Reset(0, t0);
+        ASSERT_TRUE(m100.Update(100, t0 + std::chrono::seconds(1)) == 100, "100 bytes/sec reports 100 B/s");
+        Meter m_sub1;
+        m_sub1.Reset(0, t0);
+        ASSERT_TRUE(m_sub1.Update(1, t0 + std::chrono::seconds(2)) >= 1,
+                    "Sub-1 B/s active transfer reports at least 1 B/s instead of 0");
+    }
+
+    return true;
+}
+
 int main() {
     int passed = 0;
     
 
-    const int total = 89;
+    const int total = 90;
 
     auto run = [&](int idx, const char* name, bool (*fn)()) {
         std::cout << "[" << idx << "/" << total << "] Running " << name << "..." << std::endl;
@@ -9412,6 +9603,7 @@ int main() {
     run(87, "TestTaskPriorityPersistenceAndScheduling", TestTaskPriorityPersistenceAndScheduling);
     run(88, "TestDownloadResumePersistenceAcrossRestart", TestDownloadResumePersistenceAcrossRestart);
     run(89, "TestVideoSpeculativeBackgroundDownloadAndConfirmation", TestVideoSpeculativeBackgroundDownloadAndConfirmation);
+    run(90, "TestTransferSpeedMeterComprehensive", TestTransferSpeedMeterComprehensive);
 
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;

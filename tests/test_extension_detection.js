@@ -1839,6 +1839,24 @@ runTests().catch((err) => {
     assert.strictEqual(child720Res.groupedUnder, masterCrossRes.candidate.candidateId);
     assert.strictEqual((G.cacheData.get(773) || []).length, 1, "Tab 773 must only keep the single master.m3u8 candidate");
     console.log("  -> PASS: HLS .m4s/init segment suppression and tabId -1 manifest adoption assertions passed");
+
+    // Regression: Telegram Web K/A/Z Service Worker virtual download URLs must delegate to browser
+    const tgSwUrl = "https://web.telegram.org/k/d/1396588045";
+    assert.strictEqual(fnModule.isServiceWorkerVirtualDownloadUrl(tgSwUrl), true, "Must detect Telegram Web K /k/d/ URL");
+    assert.strictEqual(fnModule.isServiceWorkerVirtualDownloadUrl("https://cdn.example.com/k/d/1396588045"), false, "Must not match non-Telegram hosts");
+    const tgElig = fnModule.isDownloadEligible({
+      url: tgSwUrl,
+      finalUrl: tgSwUrl,
+      filename: "TBS 02-12-2026 Daily_ePapers_BD.pdf",
+      mime: "application/pdf",
+      fileSize: 58617445,
+      isAttachment: true,
+      tabUrl: "https://web.telegram.org/k/#@epapersbd",
+      phase: "determine"
+    });
+    assert.strictEqual(tgElig.eligible, false, "Service Worker virtual URL must not be intercepted for external WinHTTP download");
+    assert.strictEqual(tgElig.reason, "SERVICE_WORKER_VIRTUAL_URL");
+    console.log("  -> PASS: Telegram Service Worker virtual download URL delegation assertion passed");
   })().catch((err) => {
     console.error(err);
     process.exit(1);
