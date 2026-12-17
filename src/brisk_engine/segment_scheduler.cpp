@@ -300,14 +300,29 @@ std::shared_ptr<LiveSegment> SegmentScheduler::AcquireNextOrStealSegment(bool al
         return nullptr;
     }
 
-    uint64_t raw_mid = curr + (rem / 2);
-    // Align split point to 4096-byte page boundary if possible
-    uint64_t split_start = (raw_mid + 4095ULL) & ~4095ULL;
-    if (split_start <= curr + min_separation || split_start + min_separation > old_end + 1) {
-        split_start = raw_mid;
+    uint64_t split_start = 0;
+    bool aligned_to_request_hint = false;
+    const uint64_t hint_end = best_victim->request_end_hint.load(std::memory_order_acquire);
+    constexpr uint64_t kNoHint = (std::numeric_limits<uint64_t>::max)();
+    if (hint_end != kNoHint && hint_end >= curr && hint_end < old_end) {
+        const uint64_t candidate = hint_end + 1ULL;
+        const uint64_t right_rem = (old_end >= candidate) ? (old_end - candidate + 1ULL) : 0ULL;
+        if (candidate > curr && right_rem >= min_separation) {
+            split_start = candidate;
+            aligned_to_request_hint = true;
+        }
     }
-    if (split_start <= curr + min_separation || split_start >= old_end) {
-        return nullptr;
+
+    if (!aligned_to_request_hint) {
+        uint64_t raw_mid = curr + (rem / 2);
+        // Align split point to 4096-byte page boundary if possible
+        split_start = (raw_mid + 4095ULL) & ~4095ULL;
+        if (split_start <= curr + min_separation || split_start + min_separation > old_end + 1) {
+            split_start = raw_mid;
+        }
+        if (split_start <= curr + min_separation || split_start >= old_end) {
+            return nullptr;
+        }
     }
 
     // Atomically shrink victim's end_offset to split_start - 1 while holding write_mu
@@ -319,8 +334,8 @@ std::shared_ptr<LiveSegment> SegmentScheduler::AcquireNextOrStealSegment(bool al
         return nullptr;
     }
 
-    // Mark split_pending on the victim so it does not suffer repeated split collisions
-    best_victim->split_pending.store(true);
+    // Mark split_pending only when an active unwindowed request still needs to observe the shrink
+    best_victim->split_pending.store(!aligned_to_request_hint);
 
     auto stolen = std::make_shared<LiveSegment>(
         m_next_segment_id++, split_start, split_start, old_end, false);
@@ -386,6 +401,91 @@ std::vector<Segment> SegmentScheduler::GetSnapshots() const {
     return out;
 }
 
+std::vector<Segment> SegmentScheduler::GetDurableSnapshots() const {
+    SchedulerTimedLock lock(m_mutex, "scheduler_state", "GetDurableSnapshots");
+    std::vector<Segment> out;
+    out.reserve(m_segments.size());
+    for (const auto& s : m_segments) {
+        out.push_back(s->DurableSnapshot());
+    }
+    std::sort(out.begin(), out.end(), [](const Segment& a, const Segment& b) {
+        return a.start_offset < b.start_offset;
+    });
+    return out;
+}
+
+void SegmentScheduler::MarkWritten(uint32_t segment_id, uint64_t offset, uint64_t length) {
+    if (length == 0) {
+        return;
+    }
+    std::shared_ptr<LiveSegment> target;
+    {
+        SchedulerTimedLock lock(m_mutex, "scheduler_state", "MarkWritten");
+        for (const auto& s : m_segments) {
+            if (s->segment_id == segment_id) {
+                target = s;
+                break;
+            }
+        }
+        if (!target) {
+            for (const auto& s : m_segments) {
+                if (offset >= s->start_offset && offset <= s->end_offset.load(std::memory_order_relaxed)) {
+                    target = s;
+                    break;
+                }
+            }
+        }
+    }
+    if (!target) {
+        return;
+    }
+    std::lock_guard<std::mutex> write_lock(target->write_mu);
+    uint64_t w = target->written_offset.load(std::memory_order_relaxed);
+    const uint64_t write_end_excl = offset + length;
+    if (write_end_excl <= w) {
+        return;
+    }
+    if (offset <= w) {
+        w = write_end_excl;
+    } else {
+        target->extra_written_ranges.emplace_back(offset, write_end_excl);
+        std::sort(target->extra_written_ranges.begin(), target->extra_written_ranges.end());
+    }
+    if (!target->extra_written_ranges.empty()) {
+        std::vector<std::pair<uint64_t, uint64_t>> remaining;
+        remaining.reserve(target->extra_written_ranges.size());
+        for (const auto& [rs, re] : target->extra_written_ranges) {
+            if (re <= w) {
+                continue;
+            }
+            if (rs <= w) {
+                w = re;
+            } else if (!remaining.empty() && rs <= remaining.back().second) {
+                remaining.back().second = (std::max)(remaining.back().second, re);
+            } else {
+                remaining.emplace_back(rs, re);
+            }
+        }
+        target->extra_written_ranges = std::move(remaining);
+    }
+    target->written_offset.store(w, std::memory_order_release);
+}
+
+void SegmentScheduler::RewindToWrittenOffsets() {
+    SchedulerTimedLock lock(m_mutex, "scheduler_state", "RewindToWrittenOffsets");
+    for (const auto& s : m_segments) {
+        std::lock_guard<std::mutex> write_lock(s->write_mu);
+        const uint64_t w = s->written_offset.load(std::memory_order_acquire);
+        const uint64_t end = s->end_offset.load(std::memory_order_acquire);
+        s->current_offset.store(w, std::memory_order_release);
+        s->completed.store((end < s->start_offset) || (w > end), std::memory_order_release);
+        s->active_worker.store(false, std::memory_order_release);
+        s->receiving.store(false, std::memory_order_release);
+        s->split_pending.store(false, std::memory_order_release);
+        s->ClearRequestEndHint();
+    }
+}
+
 uint64_t SegmentScheduler::TotalDownloadedBytes() const {
     SchedulerTimedLock lock(m_mutex, "scheduler_state", "TotalDownloadedBytes");
     uint64_t sum = 0;
@@ -402,11 +502,40 @@ uint64_t SegmentScheduler::TotalDownloadedBytes() const {
     return sum;
 }
 
+uint64_t SegmentScheduler::TotalWrittenBytes() const {
+    SchedulerTimedLock lock(m_mutex, "scheduler_state", "TotalWrittenBytes");
+    uint64_t sum = 0;
+    for (const auto& s : m_segments) {
+        const uint64_t start = s->start_offset;
+        const uint64_t written = s->written_offset.load(std::memory_order_acquire);
+        const uint64_t end = s->end_offset.load(std::memory_order_acquire);
+        if (written > end) {
+            if (end >= start) sum += (end - start + 1);
+        } else if (written > start) {
+            sum += (written - start);
+        }
+    }
+    return sum;
+}
+
 bool SegmentScheduler::AllCompleted() const {
     SchedulerTimedLock lock(m_mutex, "scheduler_state", "AllCompleted");
     if (m_segments.empty()) return false;
     for (const auto& s : m_segments) {
         if (!s->completed.load(std::memory_order_relaxed)) return false;
+    }
+    return true;
+}
+
+bool SegmentScheduler::AllWrittenAndCompleted() const {
+    SchedulerTimedLock lock(m_mutex, "scheduler_state", "AllWrittenAndCompleted");
+    if (m_segments.empty()) return false;
+    for (const auto& s : m_segments) {
+        const uint64_t w = s->written_offset.load(std::memory_order_acquire);
+        const uint64_t e = s->end_offset.load(std::memory_order_acquire);
+        if (!s->completed.load(std::memory_order_acquire) || (e >= s->start_offset && w <= e)) {
+            return false;
+        }
     }
     return true;
 }
@@ -470,6 +599,24 @@ bool SegmentScheduler::CanSplitAnySegment() const {
 
 void SegmentScheduler::NotifyAll() {
     m_cv.notify_all();
+}
+
+void SegmentScheduler::WaitForCompletionOrTick(int timeout_ms, const std::function<bool()>& stop_pred) const {
+    std::unique_lock<std::mutex> lock(m_mutex);
+    m_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&]() {
+        if (stop_pred && stop_pred()) {
+            return true;
+        }
+        if (m_segments.empty()) {
+            return false;
+        }
+        for (const auto& s : m_segments) {
+            if (!s->completed.load(std::memory_order_relaxed)) {
+                return false;
+            }
+        }
+        return true;
+    });
 }
 
 void SegmentScheduler::WaitForWork(int timeout_ms, const std::function<bool()>& stop_pred) const {

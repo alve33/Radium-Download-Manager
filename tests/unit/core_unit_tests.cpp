@@ -20,9 +20,12 @@
 #include "engine_torrent/bencode.hpp"
 #include "engine_torrent/torrent_parser.hpp"
 #include "brisk_engine/segment_scheduler.hpp"
+#include "brisk_engine/async_part_writer.hpp"
+#include "common/speed_meter.hpp"
 #include "core/download_controller.hpp"
 #include "core/extension_installer.hpp"
 #include "ipc/ipc_server.hpp"
+#include "ui/render_cache.hpp"
 #include "ui/win32_main_window.hpp"
 #include "common/startup_diagnostic.hpp"
 #include "engine_stream/video_extractor.hpp"
@@ -923,6 +926,19 @@ bool TestPhase1EngineAndNetworking() {
         auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
         TEST_ASSERT(elapsed_ms < 500, "WaitForWork must wake up promptly on NotifyAll");
+
+        // Regression test: WaitForCompletionOrTick holds m_mutex across predicate evaluation and must wake on segment completion without re-locking m_mutex.
+        auto ct0 = std::chrono::steady_clock::now();
+        std::thread completer([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            seg1->completed.store(true, std::memory_order_release);
+            sched.NotifyAll();
+        });
+        sched.WaitForCompletionOrTick(2000, [&]() { return false; });
+        completer.join();
+        auto c_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - ct0).count();
+        TEST_ASSERT(c_elapsed_ms < 500, "WaitForCompletionOrTick must wake promptly when all segments complete");
     }
 
 #ifdef _WIN32
@@ -1094,6 +1110,122 @@ bool TestPhase1EngineAndNetworking() {
         std::filesystem::remove_all(tmp_dir);
 
         TEST_ASSERT(actual == new_payload, "Final file must match new payload byte-for-byte with zero offset-0 corruption");
+    }
+
+    // 6. Segmented 4-connection resume overlap mismatch cleanly restarts from byte 0 without racing AsyncPartWriter
+    {
+        SOCKET listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        TEST_ASSERT(listen_sock != INVALID_SOCKET, "Failed to create segmented overlap listen socket");
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        TEST_ASSERT(bind(listen_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "bind failed");
+        TEST_ASSERT(listen(listen_sock, 16) == 0, "listen failed");
+
+        int addrlen = sizeof(addr);
+        getsockname(listen_sock, reinterpret_cast<sockaddr*>(&addr), &addrlen);
+        int port = ntohs(addr.sin_port);
+
+        const size_t total_len = 524288; // 512 KiB (> min_split_bytes -> segmented)
+        std::string new_payload(total_len, '\0');
+        for (size_t i = 0; i < total_len; ++i) {
+            new_payload[i] = static_cast<char>('a' + (i % 26));
+        }
+
+        std::atomic<bool> stop_srv{false};
+        std::thread srv([&]() {
+            fd_set fds;
+            while (!stop_srv.load()) {
+                FD_ZERO(&fds);
+                FD_SET(listen_sock, &fds);
+                timeval tv{0, 50000};
+                if (select(0, &fds, nullptr, nullptr, &tv) > 0) {
+                    SOCKET c = accept(listen_sock, nullptr, nullptr);
+                    if (c == INVALID_SOCKET) continue;
+                    char buf[4096];
+                    int n = recv(c, buf, sizeof(buf) - 1, 0);
+                    if (n > 0) {
+                        buf[n] = '\0';
+                        std::string req(buf);
+                        auto rpos = req.find("Range: bytes=");
+                        if (rpos != std::string::npos) {
+                            auto dash = req.find('-', rpos + 13);
+                            auto crlf = req.find("\r\n", rpos + 13);
+                            uint64_t rstart = std::stoull(req.substr(rpos + 13, dash - (rpos + 13)));
+                            uint64_t rend = total_len - 1;
+                            if (dash + 1 < crlf && std::isdigit(static_cast<unsigned char>(req[dash + 1]))) {
+                                rend = std::min<uint64_t>(total_len - 1, std::stoull(req.substr(dash + 1, crlf - (dash + 1))));
+                            }
+                            std::string slice = new_payload.substr(rstart, rend - rstart + 1);
+                            std::string resp =
+                                "HTTP/1.1 206 Partial Content\r\n"
+                                "Accept-Ranges: bytes\r\n"
+                                "Content-Range: bytes " + std::to_string(rstart) + "-" + std::to_string(rend) + "/" + std::to_string(total_len) + "\r\n"
+                                "Content-Length: " + std::to_string(slice.size()) + "\r\n"
+                                "Connection: close\r\n\r\n" + slice;
+                            send(c, resp.data(), static_cast<int>(resp.size()), 0);
+                        } else {
+                            std::string resp =
+                                "HTTP/1.1 200 OK\r\n"
+                                "Accept-Ranges: bytes\r\n"
+                                "Content-Length: " + std::to_string(new_payload.size()) + "\r\n"
+                                "Connection: close\r\n\r\n" + new_payload;
+                            send(c, resp.data(), static_cast<int>(resp.size()), 0);
+                        }
+                    }
+                    closesocket(c);
+                }
+            }
+        });
+
+        auto tmp_dir = std::filesystem::temp_directory_path() / "radium_phase1_overlap_restart";
+        std::filesystem::remove_all(tmp_dir);
+        std::filesystem::create_directories(tmp_dir);
+
+        auto part_path = tmp_dir / "overlap.bin.phase1-overlap.part";
+        {
+            std::ofstream ofs(part_path, std::ios::binary | std::ios::trunc);
+            std::string stale(131072, 'Z');
+            ofs.write(stale.data(), static_cast<std::streamsize>(stale.size()));
+        }
+
+        radium::TaskModel t;
+        t.task_id = "phase1-overlap";
+        t.url = "http://127.0.0.1:" + std::to_string(port) + "/overlap.bin";
+        t.file_name = "overlap.bin";
+        t.save_dir = tmp_dir.string();
+        t.part_path = part_path.string();
+        t.total_bytes = total_len;
+        t.downloaded_bytes = 131072;
+        t.range_supported = true;
+        t.max_connections = 4;
+        t.conflict_policy = radium::ConflictPolicy::kOverwrite;
+        t.segments.push_back(radium::Segment{0, 0, 131072, total_len - 1, false});
+
+        radium::brisk::EngineConfig cfg;
+        cfg.allow_loopback_redirect = true;
+        cfg.stall_timeout_ms = 3000;
+        cfg.min_split_bytes = 65536;
+        radium::brisk::HttpDownloadEngine engine(cfg);
+        std::atomic<bool> pause{false}, cancel{false};
+        std::atomic<uint64_t> limit{0};
+        auto res = engine.ExecuteDownload(t, pause, cancel, limit, nullptr);
+
+        stop_srv.store(true);
+        srv.join();
+        closesocket(listen_sock);
+
+        TEST_ASSERT(res.ok(), "Segmented overlap-mismatch restart must succeed cleanly");
+        auto final_path = tmp_dir / "overlap.bin";
+        TEST_ASSERT(std::filesystem::exists(final_path), "Restarted final file must exist");
+        std::ifstream ifs(final_path, std::ios::binary);
+        std::string actual((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        ifs.close();
+        std::filesystem::remove_all(tmp_dir);
+
+        TEST_ASSERT(actual == new_payload, "Restarted segmented file must match new payload byte-for-byte");
     }
 #endif
     return true;
@@ -3014,9 +3146,594 @@ bool TestMissingCompletedFileHandlingRegression() {
     return true;
 }
 
+bool TestAsyncPartWriterCoalescingBackpressureAndDiscard() {
+    auto dir = std::filesystem::temp_directory_path() / ("radium_writer_test_" + radium::GenerateUuidV4());
+    std::filesystem::create_directories(dir);
+    auto budget = std::make_shared<radium::brisk::GlobalWriteBudget>(4ULL * 1048576ULL); // 4 MiB test budget
+
+    // 1. Coalescing 32 x 64 KiB sequential chunks (2 MiB) into <= 3 OS writes with exact watermark
+    {
+        std::filesystem::path part_p = dir / "coalesce.part";
+        std::atomic<uint64_t> acked_bytes{0};
+        radium::brisk::AsyncPartWriterConfig cfg;
+        cfg.coalesce_bytes = 1048576; // 1 MiB
+        cfg.idle_flush_interval = std::chrono::milliseconds(100);
+        cfg.budget = budget;
+        cfg.on_written = [&](int, uint64_t, uint64_t len) {
+            acked_bytes.fetch_add(len, std::memory_order_relaxed);
+        };
+        radium::brisk::AsyncPartWriter writer(cfg);
+        TEST_ASSERT(writer.Open(part_p, 2ULL * 1048576ULL).ok(), "AsyncPartWriter Open succeeds");
+
+        std::vector<uint8_t> block(65536, 0xA5);
+        for (int i = 0; i < 32; ++i) {
+            block[0] = static_cast<uint8_t>(i);
+            TEST_ASSERT(writer.EnqueueWrite(0, static_cast<uint64_t>(i) * 65536ULL, block.data(), block.size()),
+                        "Enqueue 64 KiB sequential chunk succeeds");
+        }
+        auto close_res = writer.Close(true, 2ULL * 1048576ULL);
+        TEST_ASSERT(close_res.ok(), "AsyncPartWriter Close(complete=true) succeeds");
+        auto st = writer.Stats();
+        TEST_ASSERT(st.bytes_written == 2ULL * 1048576ULL, "All 2 MiB physically written");
+        TEST_ASSERT(acked_bytes.load() == 2ULL * 1048576ULL, "on_written acknowledged all 2 MiB");
+        TEST_ASSERT(st.write_calls <= 4, "32 chunks coalesced into <= 4 physical WriteFile calls");
+        TEST_ASSERT(budget->UsedBytes() == 0, "GlobalWriteBudget returned to 0 after flush");
+
+        std::ifstream ifs(part_p, std::ios::binary);
+        std::vector<uint8_t> verify_buf(65536);
+        for (int i = 0; i < 32; ++i) {
+            ifs.read(reinterpret_cast<char*>(verify_buf.data()), 65536);
+            TEST_ASSERT(verify_buf[0] == static_cast<uint8_t>(i) && verify_buf[65535] == 0xA5,
+                        "Coalesced data integrity verified at chunk boundary");
+        }
+    }
+
+    // 2. Fast Discard() releases budget cleanly without flushing buffered writes
+    {
+        std::filesystem::path part_d = dir / "discard.part";
+        radium::brisk::AsyncPartWriterConfig cfg;
+        cfg.coalesce_bytes = 2ULL * 1048576ULL;
+        cfg.idle_flush_interval = std::chrono::milliseconds(5000);
+        cfg.budget = budget;
+        radium::brisk::AsyncPartWriter writer(cfg);
+        TEST_ASSERT(writer.Open(part_d, 0).ok(), "Open for Discard test");
+        std::vector<uint8_t> small(4096, 0x5A);
+        TEST_ASSERT(writer.EnqueueWrite(0, 0, small.data(), small.size()), "Queue 4 KiB");
+        writer.Discard();
+        TEST_ASSERT(budget->UsedBytes() == 0, "Discard releases queued budget immediately");
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    return true;
+}
+
+bool TestSegmentSchedulerRequestEndHintAndDurableSnapshots() {
+    const uint64_t kTotalSize = 64ULL * 1048576ULL; // 64 MiB
+    radium::brisk::SegmentScheduler sched(kTotalSize, 4, 262144ULL);
+    sched.Initialize();
+
+    auto seg0 = sched.AcquireNextOrStealSegment(false);
+    TEST_ASSERT(seg0 != nullptr, "Acquire seg0");
+    // Simulate Worker 0 issuing a bounded 4 MiB keep-alive Range request
+    const uint64_t kHintEnd = 4ULL * 1048576ULL - 1ULL;
+    seg0->SetRequestEndHint(kHintEnd);
+    seg0->current_offset.store(1048576ULL);
+
+    auto seg1 = sched.AcquireNextOrStealSegment(true);
+    TEST_ASSERT(seg1 != nullptr, "Steal seg1");
+    TEST_ASSERT(seg0->end_offset.load() == kHintEnd, "Split aligned cleanly to keep-alive request_end_hint");
+    TEST_ASSERT(!seg0->split_pending.load(), "No mid-stream split cancellation needed when hint-aligned");
+    TEST_ASSERT(seg1->start_offset == kHintEnd + 1ULL, "Child starts right after request_end_hint");
+
+    // Out-of-order disk flush watermark advance
+    sched.MarkWritten(seg0->segment_id, 524288ULL, 262144ULL);
+    TEST_ASSERT(seg0->written_offset.load() == 0, "Gap before offset 0 keeps written_offset at 0");
+    sched.MarkWritten(seg0->segment_id, 0ULL, 524288ULL);
+    TEST_ASSERT(seg0->written_offset.load() == 786432ULL, "Contiguous merge advances written_offset to 768 KiB");
+
+    sched.RewindToWrittenOffsets();
+    TEST_ASSERT(seg0->current_offset.load() == 786432ULL, "RewindToWrittenOffsets rolls back unflushed memory offset");
+    auto durable = sched.GetDurableSnapshots();
+    TEST_ASSERT(durable.size() == 2 && durable[0].current_offset == 786432ULL, "Durable snapshots persist exact flushed offsets");
+    return true;
+}
+
+bool TestGcraLimiterAndSpeedMeterPostStallRecovery() {
+    // 1. GCRA TokenBucketLimiter pacing (~1 MiB/s limit, 512 KiB burst after 250ms burst window)
+    {
+        radium::brisk::TokenBucketLimiter limiter;
+        std::atomic<uint64_t> limit_bps{1048576ULL}; // 1 MiB/s
+        std::atomic<bool> stop{false};
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 6; ++i) {
+            limiter.Consume(65536ULL, limit_bps, stop); // 384 KiB total
+        }
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        TEST_ASSERT(elapsed_ms >= 50 && elapsed_ms < 2000, "GCRA burst+pace completes cleanly in bounded time");
+    }
+
+    // 2. TransferSpeedMeter post-stall recovery resets stale m_weight (no 6x under-report)
+    {
+        using Meter = radium::TransferSpeedMeter;
+        const auto t0 = Meter::Clock::time_point{};
+        Meter m;
+        m.Reset(0, t0);
+        uint64_t bytes = 0;
+        for (int i = 1; i <= 20; ++i) {
+            bytes += 100000ULL; // 1 MB/s in 100ms steps
+            m.Update(bytes, t0 + std::chrono::milliseconds(i * 100));
+        }
+        uint64_t pre_stall = m.Current();
+        TEST_ASSERT(pre_stall >= 900000ULL && pre_stall <= 1100000ULL, "Pre-stall speed accurate ~1 MB/s");
+
+        // 6s stall clears speed & resets weight
+        uint64_t during_stall = m.Update(bytes, t0 + std::chrono::seconds(8));
+        TEST_ASSERT(during_stall == 0, "Stall clears speed to 0");
+
+        // Resume at 2 MB/s for 200ms -> should measure ~2 MB/s without stale-weight attenuation
+        bytes += 400000ULL;
+        uint64_t recovered = m.Update(bytes, t0 + std::chrono::milliseconds(8200));
+        TEST_ASSERT(recovered >= 1600000ULL && recovered <= 2400000ULL,
+                    "Post-stall recovery measures full new rate without stale m_weight lag");
+    }
+    return true;
+}
+
+bool TestSqliteBatchAndLockFreeControllerScaling() {
+    auto dir = std::filesystem::temp_directory_path() / ("radium_batch_ctrl_" + radium::GenerateUuidV4());
+    std::filesystem::create_directories(dir);
+    auto db_path = dir / "batch.db";
+
+    // 1. Batched SQLite Upsert / UpdateProgressBatch / DeleteTasksBatch / Checkpoint
+    {
+        radium::SqliteStore store;
+        TEST_ASSERT(store.Open(db_path).ok(), "Open SQLite batch test store");
+
+        std::vector<radium::TaskModel> batch;
+        batch.reserve(200);
+        for (int i = 0; i < 200; ++i) {
+            radium::TaskModel t;
+            t.task_id = "batch-task-" + std::to_string(i);
+            t.task_type = radium::TaskType::kHttpFile;
+            t.state = (i % 2 == 0) ? radium::TaskState::kDownloading : radium::TaskState::kPaused;
+            t.url = "https://example.com/file_" + std::to_string(i) + ".bin";
+            t.file_name = "file_" + std::to_string(i) + ".bin";
+            t.save_dir = dir.string();
+            t.total_bytes = 10485760ULL;
+            t.downloaded_bytes = 1024ULL * static_cast<uint64_t>(i + 1);
+            t.segments = {radium::Segment{0, 0, t.downloaded_bytes, 10485759ULL, false}};
+            batch.push_back(std::move(t));
+        }
+        TEST_ASSERT(store.UpsertTasksBatch(batch).ok(), "UpsertTasksBatch(200) succeeds");
+
+        std::vector<radium::TaskProgressRecord> updates;
+        for (int i = 0; i < 100; ++i) {
+            updates.push_back(radium::TaskProgressRecord{
+                "batch-task-" + std::to_string(i * 2),
+                radium::TaskState::kDownloading,
+                5242880ULL,
+                10485760ULL,
+                true,
+                {radium::Segment{0, 0, 5242880ULL, 10485759ULL, false}}
+            });
+        }
+        TEST_ASSERT(store.UpdateProgressBatch(updates).ok(), "UpdateProgressBatch(100) succeeds");
+        auto listed = store.ListTasks();
+        TEST_ASSERT(listed.ok() && listed.value->size() == 200, "ListTasks returns all 200 batched tasks");
+
+        std::vector<std::string> del_ids;
+        for (int i = 0; i < 50; ++i) {
+            del_ids.push_back("batch-task-" + std::to_string(i));
+        }
+        TEST_ASSERT(store.DeleteTasksBatch(del_ids).ok(), "DeleteTasksBatch(50) succeeds");
+        listed = store.ListTasks();
+        TEST_ASSERT(listed.ok() && listed.value->size() == 150, "150 tasks remain after DeleteTasksBatch");
+        TEST_ASSERT(store.CheckpointWalTruncate().ok(), "CheckpointWalTruncate succeeds");
+        store.Close();
+    }
+
+    // 2. Controller summary projections & generation counters
+    {
+        radium::ControllerConfig cfg;
+        cfg.state_db_path = dir / "ctrl.db";
+        cfg.default_download_dir = dir / "dl";
+        radium::DownloadController ctrl(cfg);
+        TEST_ASSERT(ctrl.Initialize().ok(), "Controller init");
+        const uint64_t g0 = ctrl.MetadataGeneration();
+
+        radium::TaskModel t;
+        t.url = "https://example.com/item.iso";
+        t.file_name = "item.iso";
+        t.save_dir = cfg.default_download_dir.string();
+        TEST_ASSERT(ctrl.AddTask(t, false, true).ok(), "Add paused task");
+        TEST_ASSERT(ctrl.MetadataGeneration() > g0, "MetadataGeneration incremented on AddTask");
+
+        auto summaries = ctrl.ListTaskSummaries();
+        TEST_ASSERT(summaries.size() == 1 && summaries[0].file_name == "item.iso", "ListTaskSummaries accurate");
+        ctrl.Shutdown();
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    return true;
+}
+
+bool TestDesktopView2000RowCacheAndUiPrimitives() {
+    auto dir = std::filesystem::temp_directory_path() / ("radium_ui_2k_" + radium::GenerateUuidV4());
+    std::filesystem::create_directories(dir);
+
+    radium::ControllerConfig cfg;
+    cfg.state_db_path = dir / "ui2k.db";
+    cfg.default_download_dir = dir / "dl";
+    radium::SqliteStore seed_store;
+    TEST_ASSERT(seed_store.Open(cfg.state_db_path).ok(), "Open seed store");
+
+    std::vector<radium::TaskModel> seed;
+    seed.reserve(2000);
+    const int64_t base_ms = 1700000000000LL;
+    for (int i = 0; i < 2000; ++i) {
+        radium::TaskModel t;
+        t.task_id = "ui-2k-" + std::to_string(i);
+        t.task_type = radium::TaskType::kHttpFile;
+        t.state = (i % 3 == 0) ? radium::TaskState::kCompleted : radium::TaskState::kPaused;
+        t.pause_reason = radium::PauseReason::kUser;
+        t.url = "https://cdn.example.com/archive_" + std::to_string(i) + ".zip";
+        t.file_name = "very_long_download_archive_package_release_build_v2_" + std::to_string(i) + ".tar.gz";
+        t.save_dir = cfg.default_download_dir.string();
+        t.total_bytes = 104857600ULL;
+        t.downloaded_bytes = (t.state == radium::TaskState::kCompleted) ? t.total_bytes : 4194304ULL;
+        t.created_at_ms = base_ms + i;
+        seed.push_back(std::move(t));
+    }
+    TEST_ASSERT(seed_store.UpsertTasksBatch(seed).ok(), "Seed 2000 tasks cleanly");
+    seed_store.Close();
+
+    radium::DownloadController ctrl(cfg);
+    TEST_ASSERT(ctrl.Initialize().ok(), "Controller init with 2000 tasks");
+    radium::ui::DesktopView view(ctrl);
+    view.SetWindowDimensions(1280, 800, 96);
+
+    // Warm cache once, then measure 200 layout + hover + visible row passes across 2,000 items
+    auto warm_geom = view.ComputeLayoutGeometry(0);
+    TEST_ASSERT(!warm_geom.task_rows.empty(), "Warm layout built rows");
+
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 200; ++i) {
+        view.HandleMouseMove(420, 200 + (i % 10) * 18, 0);
+        auto g = view.ComputeLayoutGeometry(0);
+        auto rows = view.BuildVisibleTaskRows(0, g.task_rows.size());
+        TEST_ASSERT(!rows.empty(), "Visible rows built cleanly");
+    }
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    std::cout << "  [Perf] 200x (MouseMove + ComputeLayoutGeometry + BuildVisibleTaskRows) over 2,000 tasks: "
+              << elapsed_ms << " ms\n";
+    TEST_ASSERT(elapsed_ms < 250, "2000-row cached UI layout & hit testing completes in <250 ms for 200 frames");
+
+    ctrl.Shutdown();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    return true;
+}
+
+bool TestDesktopViewSpeculativeCompletionAndSync() {
+    auto dir = std::filesystem::temp_directory_path() / "radium_test_speculative_ui_sync";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir / "dl", ec);
+
+    // 256 KB payload served over loopback with slight latency so DesktopView caches kDownloading first
+    std::string payload(256 * 1024, 'V');
+    radium::test::LabFaults faults;
+    faults.range_latency_ms = 80;
+    radium::test::LabServer server(payload, faults);
+    TEST_ASSERT(server.Start(), "LabServer started");
+
+    radium::ControllerConfig cfg;
+    cfg.state_db_path = dir / "radium.db";
+    cfg.default_download_dir = dir / "dl";
+    cfg.temp_root_dir = dir / "tmp";
+    cfg.allow_loopback = true;
+    cfg.av_available_override = []() { return false; };
+
+    std::string tx_id;
+    {
+        radium::DownloadController ctrl(cfg);
+        TEST_ASSERT(ctrl.Initialize().ok(), "Controller initialized");
+        {
+            auto s = ctrl.GetSettings();
+            s.max_auto_retries = 0;
+            ctrl.UpdateSettings(s);
+        }
+        radium::ui::DesktopView view(ctrl);
+        view.SetWindowDimensions(1280, 800, 96);
+
+        radium::TaskModel offer;
+        offer.url = server.BaseUrl() + "/video_sync.mp4";
+        offer.file_name = "video_sync.mp4";
+        offer.save_dir = cfg.default_download_dir.string();
+        offer.task_type = radium::TaskType::kHttpFile;
+
+        auto offer_res = ctrl.BeginSpeculativeOffer(offer, nullptr);
+        TEST_ASSERT(offer_res.ok(), "BeginSpeculativeOffer succeeded");
+        tx_id = *offer_res.value;
+
+        auto acc_res = ctrl.AcceptSpeculativeTransaction(
+            tx_id, "video_sync.mp4", cfg.default_download_dir.string(),
+            true, false, "", radium::ConflictPolicy::kAutoRename);
+        TEST_ASSERT(acc_res.ok(), "AcceptSpeculativeTransaction succeeded");
+
+        view.SelectTask(tx_id);
+        // Warm DesktopView caches while the task is still kDownloading
+        auto pre_rows = view.BuildVisibleTaskRows(0, 20);
+        TEST_ASSERT(pre_rows.size() == 1, "Pre-completion row count is 1");
+        TEST_ASSERT(pre_rows[0].task_id == tx_id, "Pre-completion row task_id matches");
+
+        auto wait_res = ctrl.WaitForTaskCompletion(tx_id, 10000);
+        TEST_ASSERT(wait_res.ok() && wait_res.value->state == radium::TaskState::kCompleted,
+                    "Speculative task completed");
+
+        // Without any manual cache invalidation, main list, details panel, counts, and status bar must all agree
+        auto post_rows = view.BuildVisibleTaskRows(0, 20);
+        TEST_ASSERT(post_rows.size() == 1, "Post-completion row count is 1");
+        TEST_ASSERT(post_rows[0].task_id == tx_id, "Post-completion row task_id matches");
+        TEST_ASSERT(post_rows[0].state == radium::TaskState::kCompleted, "Main list state is Completed");
+        TEST_ASSERT(post_rows[0].status_text == "Completed", "Main list status_text is Completed");
+        TEST_ASSERT(post_rows[0].progress_fraction == 1.0, "Main list progress is 100%");
+        TEST_ASSERT(post_rows[0].speed_text.empty(), "Main list speed_text is empty when Completed");
+        TEST_ASSERT(post_rows[0].size_text != "—" && !post_rows[0].size_text.empty(),
+                    "Main list displays actual file size");
+
+        auto details = view.BuildSelectedTaskDetails();
+        TEST_ASSERT(details.has_selection && details.task_id == tx_id, "Details panel selected task_id matches");
+        TEST_ASSERT(details.progress_summary.rfind("Completed", 0) == 0, "Details panel shows Completed");
+        TEST_ASSERT(details.speed_summary.empty(), "Details panel speed is empty when Completed");
+        TEST_ASSERT(details.error_explanation == "No errors.", "Details panel shows No errors.");
+        TEST_ASSERT(!details.completed_time_str.empty(), "Details panel shows finished timestamp");
+        TEST_ASSERT(details.size_summary == post_rows[0].size_text,
+                    "Main list and details panel display identical file size");
+
+        auto counts = view.ComputeCategoryCounts();
+        TEST_ASSERT(counts.all_downloads == 1, "All Downloads count is 1");
+        TEST_ASSERT(counts.in_progress == 0, "In Progress count is 0");
+        TEST_ASSERT(counts.completed == 1, "Completed count is 1");
+
+        auto sb = view.BuildStatusBar();
+        TEST_ASSERT(sb.active_downloads == 0, "Status bar active downloads is 0");
+        TEST_ASSERT(sb.total_speed_bps == 0, "Status bar total speed is 0");
+
+        // Category switching keeps consistent state
+        view.SelectCategory(radium::ui::SidebarCategory::kCompleted);
+        TEST_ASSERT(view.BuildVisibleTaskRows(0, 20).size() == 1, "Completed category shows 1 task");
+        view.SelectCategory(radium::ui::SidebarCategory::kInProgress);
+        TEST_ASSERT(view.BuildVisibleTaskRows(0, 20).empty(), "In Progress category shows 0 tasks");
+        view.SelectCategory(radium::ui::SidebarCategory::kAllDownloads);
+
+        // Duplicate filename: add an incomplete/paused task with the same filename in a second folder
+        std::filesystem::create_directories(dir / "dl2", ec);
+        radium::TaskModel dup_req;
+        dup_req.url = server.BaseUrl() + "/video_sync.mp4?dup=1";
+        dup_req.file_name = "video_sync.mp4";
+        dup_req.save_dir = (dir / "dl2").string();
+        dup_req.state = radium::TaskState::kPaused;
+        dup_req.downloaded_bytes = 1024;
+        dup_req.total_bytes = payload.size();
+        dup_req.status_detail = "Paused";
+        auto dup_add = ctrl.AddTask(dup_req, false);
+        TEST_ASSERT(dup_add.ok(), "Duplicate-filename paused task added");
+        const std::string dup_id = dup_add.value->task_id;
+        TEST_ASSERT(dup_id != tx_id, "Duplicate-filename task has distinct task_id");
+
+        view.SelectTask(tx_id);
+        TEST_ASSERT(view.BuildSelectedTaskDetails().task_id == tx_id, "Selected completed task by ID");
+        TEST_ASSERT(view.BuildSelectedTaskDetails().progress_summary.rfind("Completed", 0) == 0,
+                    "Completed task details unaffected by duplicate filename");
+
+        view.SelectTask(dup_id);
+        TEST_ASSERT(view.BuildSelectedTaskDetails().task_id == dup_id, "Selected paused task by ID");
+        TEST_ASSERT(view.BuildSelectedTaskDetails().progress_summary == "Paused",
+                    "Incomplete duplicate-filename task is NOT marked Completed");
+
+        ctrl.Shutdown();
+    }
+
+    // Restart Radium controller & view: completion must persist and paused task must stay paused
+    {
+        radium::DownloadController ctrl2(cfg);
+        TEST_ASSERT(ctrl2.Initialize().ok(), "Controller re-initialized after restart");
+        radium::ui::DesktopView view2(ctrl2);
+        view2.SetWindowDimensions(1280, 800, 96);
+
+        auto rows2 = view2.BuildVisibleTaskRows(0, 20);
+        TEST_ASSERT(rows2.size() == 2, "Both tasks restored after restart");
+
+        bool found_completed = false;
+        bool found_paused = false;
+        for (const auto& r : rows2) {
+            if (r.task_id == tx_id) {
+                TEST_ASSERT(r.state == radium::TaskState::kCompleted, "Restored task remains Completed");
+                TEST_ASSERT(r.status_text == "Completed", "Restored status_text is Completed");
+                TEST_ASSERT(r.size_text != "—", "Restored size_text preserved");
+                found_completed = true;
+            } else {
+                TEST_ASSERT(r.state == radium::TaskState::kPaused,
+                            "Interrupted/paused duplicate-filename task remains Paused");
+                found_paused = true;
+            }
+        }
+        TEST_ASSERT(found_completed && found_paused, "Both restored tasks verified");
+
+        view2.SelectTask(tx_id);
+        auto det2 = view2.BuildSelectedTaskDetails();
+        TEST_ASSERT(det2.task_id == tx_id && det2.progress_summary.rfind("Completed", 0) == 0,
+                    "Details panel after restart shows Completed");
+
+        ctrl2.Shutdown();
+    }
+
+    server.Stop();
+    std::filesystem::remove_all(dir, ec);
+    return true;
+}
+
+bool TestSpeculativeAdoptionScenariosAndCancel() {
+    auto dir = std::filesystem::temp_directory_path() / "radium_test_speculative_scenarios";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir / "dl", ec);
+
+    std::string payload(128 * 1024, 'A');
+    radium::test::LabServer fast_server(payload, {});
+    TEST_ASSERT(fast_server.Start(), "Fast LabServer started");
+
+    radium::test::LabFaults slow_faults;
+    slow_faults.range_latency_ms = 200;
+    radium::test::LabServer slow_server(payload, slow_faults);
+    TEST_ASSERT(slow_server.Start(), "Slow LabServer started");
+
+    radium::ControllerConfig cfg;
+    cfg.state_db_path = dir / "radium.db";
+    cfg.default_download_dir = dir / "dl";
+    cfg.temp_root_dir = dir / "tmp";
+    cfg.allow_loopback = true;
+    cfg.av_available_override = []() { return false; };
+
+    std::string scenario_a_id;
+    {
+        radium::DownloadController ctrl(cfg);
+        TEST_ASSERT(ctrl.Initialize().ok(), "Controller initialized");
+        {
+            auto s = ctrl.GetSettings();
+            s.max_auto_retries = 0;
+            ctrl.UpdateSettings(s);
+        }
+        radium::ui::DesktopView view(ctrl);
+        view.SetWindowDimensions(1280, 800, 96);
+
+        // Scenario A: Background download finishes downloading BEFORE user confirmation
+        radium::TaskModel offer_a;
+        offer_a.url = fast_server.BaseUrl() + "/pre_done.mp4";
+        offer_a.file_name = "pre_done.mp4";
+        offer_a.save_dir = cfg.default_download_dir.string();
+        offer_a.task_type = radium::TaskType::kHttpFile;
+
+        auto res_a = ctrl.BeginSpeculativeOffer(offer_a, nullptr);
+        TEST_ASSERT(res_a.ok(), "Scenario A BeginSpeculativeOffer succeeded");
+        scenario_a_id = *res_a.value;
+
+        bool pre_downloaded = false;
+        for (int i = 0; i < 150; ++i) {
+            if (auto snap = ctrl.GetSpeculativeSnapshot(scenario_a_id)) {
+                if (snap->downloaded_bytes == payload.size() ||
+                    (!snap->part_path.empty() && std::filesystem::exists(snap->part_path, ec) &&
+                     std::filesystem::file_size(snap->part_path, ec) == payload.size())) {
+                    pre_downloaded = true;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        TEST_ASSERT(pre_downloaded, "Scenario A background bytes arrived before confirmation");
+
+        auto acc_a = ctrl.AcceptSpeculativeTransaction(
+            scenario_a_id, "pre_done.mp4", cfg.default_download_dir.string(),
+            true, false, "", radium::ConflictPolicy::kAutoRename);
+        TEST_ASSERT(acc_a.ok(), "Scenario A AcceptSpeculativeTransaction succeeded");
+
+        view.SelectTask(scenario_a_id);
+        auto wait_a = ctrl.WaitForTaskCompletion(scenario_a_id, 10000);
+        TEST_ASSERT(wait_a.ok() && wait_a.value->state == radium::TaskState::kCompleted,
+                    "Scenario A completed without restarting");
+        TEST_ASSERT(fast_server.RequestCount() <= 2,
+                    "Scenario A did not restart duplicate full download");
+
+        auto rows_a = view.BuildVisibleTaskRows(0, 20);
+        TEST_ASSERT(rows_a.size() == 1 && rows_a[0].task_id == scenario_a_id,
+                    "Scenario A single row in main list");
+        TEST_ASSERT(rows_a[0].state == radium::TaskState::kCompleted &&
+                    rows_a[0].status_text == "Completed" &&
+                    rows_a[0].progress_fraction == 1.0 &&
+                    rows_a[0].speed_text.empty() &&
+                    rows_a[0].size_text != "—",
+                    "Scenario A main list shows Completed, size, 100%, empty speed");
+
+        auto det_a = view.BuildSelectedTaskDetails();
+        TEST_ASSERT(det_a.has_selection && det_a.task_id == scenario_a_id &&
+                    det_a.progress_summary.rfind("Completed", 0) == 0 &&
+                    det_a.size_summary == rows_a[0].size_text &&
+                    !det_a.completed_time_str.empty(),
+                    "Scenario A details panel matches main list");
+
+        // Cancellation: CancelSpeculativeTransaction stops background work and prevents adoption
+        radium::TaskModel offer_cancel;
+        offer_cancel.url = slow_server.BaseUrl() + "/cancel_me.mp4";
+        offer_cancel.file_name = "cancel_me.mp4";
+        offer_cancel.save_dir = cfg.default_download_dir.string();
+        offer_cancel.task_type = radium::TaskType::kHttpFile;
+
+        auto res_c = ctrl.BeginSpeculativeOffer(offer_cancel, nullptr);
+        TEST_ASSERT(res_c.ok(), "Cancel BeginSpeculativeOffer succeeded");
+        const std::string cancel_id = *res_c.value;
+        TEST_ASSERT(ctrl.CancelSpeculativeTransaction(cancel_id).ok(), "CancelSpeculativeTransaction succeeded");
+        auto acc_c = ctrl.AcceptSpeculativeTransaction(
+            cancel_id, "cancel_me.mp4", cfg.default_download_dir.string(),
+            true, false, "", radium::ConflictPolicy::kAutoRename);
+        TEST_ASSERT(!acc_c.ok(), "Cancelled speculative transaction cannot be accepted");
+        TEST_ASSERT(!ctrl.GetTask(cancel_id).has_value(), "Cancelled speculative transaction not added to m_tasks");
+
+        // Scenario C: Background failure before confirmation never marks Completed
+        radium::TaskModel offer_fail;
+        offer_fail.url = "http://127.0.0.1:1/unreachable.mp4";
+        offer_fail.file_name = "unreachable.mp4";
+        offer_fail.save_dir = cfg.default_download_dir.string();
+        offer_fail.task_type = radium::TaskType::kHttpFile;
+
+        auto res_f = ctrl.BeginSpeculativeOffer(offer_fail, nullptr);
+        TEST_ASSERT(res_f.ok(), "Scenario C BeginSpeculativeOffer succeeded");
+        const std::string fail_id = *res_f.value;
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        auto acc_f = ctrl.AcceptSpeculativeTransaction(
+            fail_id, "unreachable.mp4", cfg.default_download_dir.string(),
+            true, false, "", radium::ConflictPolicy::kAutoRename);
+        TEST_ASSERT(acc_f.ok(), "Scenario C AcceptSpeculativeTransaction fell back");
+        auto wait_f = ctrl.WaitForTaskCompletion(fail_id, 25000);
+        if (!wait_f.ok()) {
+            auto cur = ctrl.GetTask(fail_id);
+            std::cerr << "  [Diag] Scenario C wait_f err=" << wait_f.error->code
+                      << " cur_state=" << (cur ? radium::TaskStateToString(cur->state) : "NONE") << "\n";
+        }
+        TEST_ASSERT(wait_f.ok() &&
+                    (wait_f.value->state == radium::TaskState::kFailed ||
+                     wait_f.value->state == radium::TaskState::kPaused) &&
+                    wait_f.value->state != radium::TaskState::kCompleted &&
+                    !std::filesystem::exists(cfg.default_download_dir / "unreachable.mp4", ec),
+                    "Scenario C failed task never becomes Completed");
+
+        ctrl.Shutdown();
+    }
+
+    // Verify Scenario A stays Completed in SQLite after restart (no UpsertTask clobbering)
+    {
+        radium::DownloadController ctrl2(cfg);
+        TEST_ASSERT(ctrl2.Initialize().ok(), "Controller re-initialized");
+        auto t = ctrl2.GetTask(scenario_a_id);
+        TEST_ASSERT(t.has_value() && t->state == radium::TaskState::kCompleted &&
+                    t->total_bytes == payload.size() && t->completed_at_ms > 0,
+                    "Scenario A remains Completed with exact size and timestamp after restart");
+        ctrl2.Shutdown();
+    }
+
+    fast_server.Stop();
+    slow_server.Stop();
+    std::filesystem::remove_all(dir, ec);
+    return true;
+}
+
 int main() {
     int passed = 0;
-    const int total = 23;
+    const int total = 30;
 
     std::cout << "====================================================\n";
     std::cout << " Radium Core Dedicated Unit Test Suite (Fast CTest)\n";
@@ -3063,6 +3780,13 @@ int main() {
     run_test("Queue Scheduler Slot Promotion, Pause, Resume, Cancel & Priority", TestQueueSchedulerSlotPromotionAndPriority);
     run_test("Torrent File Association, CLI Launch & Single-Instance Regression", TestTorrentFileAssociationAndLaunchRegression);
     run_test("Missing Completed File Handling & Native Dialog Regression", TestMissingCompletedFileHandlingRegression);
+    run_test("AsyncPartWriter Coalescing, Memory Budget & Fast Discard", TestAsyncPartWriterCoalescingBackpressureAndDiscard);
+    run_test("SegmentScheduler Request-End Hint & Durable Snapshots", TestSegmentSchedulerRequestEndHintAndDurableSnapshots);
+    run_test("GCRA Limiter & TransferSpeedMeter Post-Stall Recovery", TestGcraLimiterAndSpeedMeterPostStallRecovery);
+    run_test("SqliteStore Batch Transactions & Lock-Free Controller Scaling", TestSqliteBatchAndLockFreeControllerScaling);
+    run_test("DesktopView 2,000-Row Cached Layout, Filtering & Hit Testing", TestDesktopView2000RowCacheAndUiPrimitives);
+    run_test("Speculative Completion & DesktopView Status Synchronization", TestDesktopViewSpeculativeCompletionAndSync);
+    run_test("Speculative Adoption Scenarios (Pre-Completed, Cancel, Failure)", TestSpeculativeAdoptionScenariosAndCancel);
 
     std::cout << "\nResult: " << passed << " / " << total << " dedicated test suites PASSED.\n";
     return (passed == total) ? 0 : 1;

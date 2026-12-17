@@ -688,15 +688,38 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
         int reuse = 1;
         setsockopt(listener.s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
 
-        sockaddr_in bind_addr{};
-        bind_addr.sin_family = AF_INET;
-        bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-        bind_addr.sin_port = htons(6881);
-        if (bind(listener.s, reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr)) == SOCKET_ERROR ||
-            listen(listener.s, 16) == SOCKET_ERROR) {
-            RADIUM_LOG_WARN("TorrentEngine", "Incoming peer listener unavailable on port 6881");
+        bool bound_ok = false;
+        uint16_t bound_port = 0;
+        for (uint16_t candidate = 6881; candidate <= 6899; ++candidate) {
+            sockaddr_in bind_addr{};
+            bind_addr.sin_family = AF_INET;
+            bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            bind_addr.sin_port = htons(candidate);
+            if (bind(listener.s, reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr)) == 0) {
+                bound_ok = true;
+                bound_port = candidate;
+                break;
+            }
+        }
+        if (!bound_ok) {
+            sockaddr_in bind_addr{};
+            bind_addr.sin_family = AF_INET;
+            bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            bind_addr.sin_port = 0; // Ephemeral port fallback when 6881-6899 are busy
+            if (bind(listener.s, reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr)) == 0) {
+                sockaddr_in actual{};
+                socklen_t len = sizeof(actual);
+                if (getsockname(listener.s, reinterpret_cast<sockaddr*>(&actual), &len) == 0) {
+                    bound_port = ntohs(actual.sin_port);
+                }
+                bound_ok = true;
+            }
+        }
+        if (!bound_ok || listen(listener.s, 16) == SOCKET_ERROR) {
+            RADIUM_LOG_WARN("TorrentEngine", "Incoming peer listener unavailable");
             return;
         }
+        RADIUM_LOG_INFO("TorrentEngine", "Listening for incoming peers on port " + std::to_string(bound_port));
 
         auto recv_exact = [](SOCKET peer, uint8_t* dst, size_t length) {
             size_t received = 0;
@@ -708,7 +731,24 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
             return true;
         };
 
+        struct IncomingPeerWorker {
+            std::shared_ptr<std::atomic<bool>> done{std::make_shared<std::atomic<bool>>(false)};
+            std::thread thread;
+        };
+        std::vector<IncomingPeerWorker> incoming_workers;
+        auto reap_incoming_workers = [&]() {
+            for (auto it = incoming_workers.begin(); it != incoming_workers.end();) {
+                if (it->done->load(std::memory_order_acquire)) {
+                    if (it->thread.joinable()) it->thread.join();
+                    it = incoming_workers.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        };
+
         while (!incoming_stop.load() && !cancel_requested.load() && !pause_requested.load()) {
+            reap_incoming_workers();
             fd_set read_set;
             FD_ZERO(&read_set);
             FD_SET(listener.s, &read_set);
@@ -722,81 +762,103 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
 
             SOCKET peer_socket = accept(listener.s, nullptr, nullptr);
             if (peer_socket == INVALID_SOCKET) continue;
-            UniqueSocket peer(peer_socket);
-#ifdef _WIN32
-            DWORD timeout_ms = 4000;
-            setsockopt(peer.s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
-            setsockopt(peer.s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
-#endif
-
-            uint8_t peer_handshake[68]{};
-            if (!recv_exact(peer.s, peer_handshake, sizeof(peer_handshake)) ||
-                !PeerWireProtocol::VerifyHandshake(peer_handshake, sizeof(peer_handshake), torrent_info.info_hash_raw)) {
+            if (incoming_workers.size() >= 16) {
+                UniqueSocket drop(peer_socket);
                 continue;
             }
-            auto response_handshake = PeerWireProtocol::CreateHandshake(torrent_info.info_hash_raw, client_peer_id);
-            if (!SendAll(peer.s, response_handshake.data(), response_handshake.size())) continue;
+            auto done_flag = std::make_shared<std::atomic<bool>>(false);
+            std::thread worker([&, peer_socket, done_flag]() {
+                UniqueSocket peer(peer_socket);
+#ifdef _WIN32
+                DWORD timeout_ms = 4000;
+                setsockopt(peer.s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+                setsockopt(peer.s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+#endif
 
-            auto verified = piece_mgr->HavePieces();
-            std::vector<bool> upload_have(verified.size(), false);
-            for (size_t piece_index = 0; piece_index < verified.size(); ++piece_index) {
-                upload_have[piece_index] = verified[piece_index] &&
-                    torrent_info.selected_bytes_in_piece(piece_index) == torrent_info.get_piece_size(piece_index);
-            }
-            auto bitfield = PeerWireProtocol::CreateBitfield(upload_have);
-            if (!bitfield.empty() && !SendAll(peer.s, bitfield.data(), bitfield.size())) continue;
-            auto unchoke = PeerWireProtocol::CreateUnchoke();
-            if (!SendAll(peer.s, unchoke.data(), unchoke.size())) continue;
-
-            while (!incoming_stop.load() && !cancel_requested.load() && !pause_requested.load()) {
-                uint8_t length_buf[4]{};
-                if (!recv_exact(peer.s, length_buf, sizeof(length_buf))) break;
-                uint32_t payload_length = PeerWireProtocol::ReadUint32BE(length_buf);
-                if (payload_length == 0) continue;
-                if (payload_length > (1u << 20)) break;
-                std::vector<uint8_t> message(4 + payload_length);
-                std::copy(length_buf, length_buf + 4, message.begin());
-                if (!recv_exact(peer.s, message.data() + 4, payload_length)) break;
-                auto parsed = PeerWireProtocol::ParseMessage(message.data(), message.size());
-                if (!parsed || parsed->id != BtMessageId::kRequest) continue;
-
-                const auto& request = *parsed;
-                if (request.piece_index >= upload_have.size() || !upload_have[request.piece_index] ||
-                    request.block_length == 0 || request.block_length > 32768) continue;
-                uint64_t piece_size = torrent_info.get_piece_size(request.piece_index);
-                if (static_cast<uint64_t>(request.block_begin) + request.block_length > piece_size) continue;
-
-                uint64_t offset = static_cast<uint64_t>(request.piece_index) * torrent_info.piece_length + request.block_begin;
-                std::vector<uint8_t> block(request.block_length);
-                auto read_result = storage->ReadBytes(offset, block.data(), block.size());
-                if (!read_result.ok()) continue;
-                auto piece_message = PeerWireProtocol::CreatePiece(request.piece_index, request.block_begin, block.data(), block.size());
-                if (!SendAll(peer.s, piece_message.data(), piece_message.size())) break;
-
-                uint64_t uploaded = 0;
-                uint64_t upload_speed = 0;
-                {
-                    std::lock_guard<std::mutex> metric_lock(upload_mutex);
-                    uploaded = uploaded_payload_bytes.fetch_add(block.size(), std::memory_order_relaxed) + block.size();
-                    task.upload_speed_bps = upload_rate_meter.Update(uploaded);
-                    live_upload_bps.store(task.upload_speed_bps, std::memory_order_relaxed);
-                    upload_speed = task.upload_speed_bps;
+                uint8_t peer_handshake[68]{};
+                if (!recv_exact(peer.s, peer_handshake, sizeof(peer_handshake)) ||
+                    !PeerWireProtocol::VerifyHandshake(peer_handshake, sizeof(peer_handshake), torrent_info.info_hash_raw)) {
+                    done_flag->store(true, std::memory_order_release);
+                    return;
                 }
-                if (on_progress) {
-                    TorrentProgress progress;
-                    progress.task_id = task.task_id;
-                    progress.state = task.state;
-                    progress.downloaded_bytes = task.downloaded_bytes;
-                    progress.total_bytes = total_bytes;
-                    progress.speed_bps = live_download_bps.load(std::memory_order_relaxed);
-                    progress.uploaded_bytes = uploaded;
-                    progress.upload_speed_bps = upload_speed;
-                    progress.completed_pieces = task.completed_segments;
-                    progress.total_pieces = task.total_segments;
-                    progress.status_detail = "Uploading verified pieces";
-                    on_progress(progress);
+                auto response_handshake = PeerWireProtocol::CreateHandshake(torrent_info.info_hash_raw, client_peer_id);
+                if (!SendAll(peer.s, response_handshake.data(), response_handshake.size())) {
+                    done_flag->store(true, std::memory_order_release);
+                    return;
                 }
-            }
+
+                auto verified = piece_mgr->HavePieces();
+                std::vector<bool> upload_have(verified.size(), false);
+                for (size_t piece_index = 0; piece_index < verified.size(); ++piece_index) {
+                    upload_have[piece_index] = verified[piece_index] &&
+                        torrent_info.selected_bytes_in_piece(piece_index) == torrent_info.get_piece_size(piece_index);
+                }
+                auto bitfield = PeerWireProtocol::CreateBitfield(upload_have);
+                if (!bitfield.empty() && !SendAll(peer.s, bitfield.data(), bitfield.size())) {
+                    done_flag->store(true, std::memory_order_release);
+                    return;
+                }
+                auto unchoke = PeerWireProtocol::CreateUnchoke();
+                if (!SendAll(peer.s, unchoke.data(), unchoke.size())) {
+                    done_flag->store(true, std::memory_order_release);
+                    return;
+                }
+
+                while (!incoming_stop.load() && !cancel_requested.load() && !pause_requested.load()) {
+                    uint8_t length_buf[4]{};
+                    if (!recv_exact(peer.s, length_buf, sizeof(length_buf))) break;
+                    uint32_t payload_length = PeerWireProtocol::ReadUint32BE(length_buf);
+                    if (payload_length == 0) continue;
+                    if (payload_length > (1u << 20)) break;
+                    std::vector<uint8_t> message(4 + payload_length);
+                    std::copy(length_buf, length_buf + 4, message.begin());
+                    if (!recv_exact(peer.s, message.data() + 4, payload_length)) break;
+                    auto parsed = PeerWireProtocol::ParseMessage(message.data(), message.size());
+                    if (!parsed || parsed->id != BtMessageId::kRequest) continue;
+
+                    const auto& request = *parsed;
+                    if (request.piece_index >= upload_have.size() || !upload_have[request.piece_index] ||
+                        request.block_length == 0 || request.block_length > 32768) continue;
+                    uint64_t piece_size = torrent_info.get_piece_size(request.piece_index);
+                    if (static_cast<uint64_t>(request.block_begin) + request.block_length > piece_size) continue;
+
+                    uint64_t offset = static_cast<uint64_t>(request.piece_index) * torrent_info.piece_length + request.block_begin;
+                    std::vector<uint8_t> block(request.block_length);
+                    auto read_result = storage->ReadBytes(offset, block.data(), block.size());
+                    if (!read_result.ok()) continue;
+                    auto piece_message = PeerWireProtocol::CreatePiece(request.piece_index, request.block_begin, block.data(), block.size());
+                    if (!SendAll(peer.s, piece_message.data(), piece_message.size())) break;
+
+                    uint64_t uploaded = 0;
+                    uint64_t upload_speed = 0;
+                    {
+                        std::lock_guard<std::mutex> metric_lock(upload_mutex);
+                        uploaded = uploaded_payload_bytes.fetch_add(block.size(), std::memory_order_relaxed) + block.size();
+                        task.upload_speed_bps = upload_rate_meter.Update(uploaded);
+                        live_upload_bps.store(task.upload_speed_bps, std::memory_order_relaxed);
+                        upload_speed = task.upload_speed_bps;
+                    }
+                    if (on_progress) {
+                        TorrentProgress progress;
+                        progress.task_id = task.task_id;
+                        progress.state = task.state;
+                        progress.downloaded_bytes = task.downloaded_bytes;
+                        progress.total_bytes = total_bytes;
+                        progress.speed_bps = live_download_bps.load(std::memory_order_relaxed);
+                        progress.uploaded_bytes = uploaded;
+                        progress.upload_speed_bps = upload_speed;
+                        progress.completed_pieces = task.completed_segments;
+                        progress.total_pieces = task.total_segments;
+                        progress.status_detail = "Uploading verified pieces";
+                        on_progress(progress);
+                    }
+                }
+                done_flag->store(true, std::memory_order_release);
+            });
+            incoming_workers.push_back(IncomingPeerWorker{done_flag, std::move(worker)});
+        }
+        for (auto& iw : incoming_workers) {
+            if (iw.thread.joinable()) iw.thread.join();
         }
     });
 
@@ -1362,7 +1424,13 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
 
                 for (size_t i = 0; i < sorted_peers.size(); ++i) {
                     bool should_unchoke = (i < 4) || (sorted_peers[i]->peer_id_num == optimistic_peer_id);
-                    sorted_peers[i]->is_choked_by_us.store(!should_unchoke, std::memory_order_relaxed);
+                    bool new_choked = !should_unchoke;
+                    bool prev_choked = sorted_peers[i]->is_choked_by_us.exchange(new_choked, std::memory_order_relaxed);
+                    if (prev_choked != new_choked) {
+                        std::lock_guard<std::mutex> clk(sorted_peers[i]->cancel_mu);
+                        sorted_peers[i]->pending_cancels.push_back(
+                            new_choked ? PeerWireProtocol::CreateChoke() : PeerWireProtocol::CreateUnchoke());
+                    }
                     // Reset recent counter for rolling window
                     sorted_peers[i]->downloaded_recent.store(0, std::memory_order_relaxed);
                 }

@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <thread>
@@ -68,6 +69,36 @@ Result<std::filesystem::path> RtspMmsAdapter::ExecuteStreamCapture(
         return Result<std::filesystem::path>::Err(task.error_code, task.error_message);
     }
 
+    if (!m_allow_loopback) {
+        std::string host;
+        size_t scheme_end = task.url.find("://");
+        if (scheme_end != std::string::npos) {
+            size_t host_start = scheme_end + 3;
+            size_t at_pos = task.url.find('@', host_start);
+            size_t slash_pos = task.url.find('/', host_start);
+            if (at_pos != std::string::npos && (slash_pos == std::string::npos || at_pos < slash_pos)) {
+                host_start = at_pos + 1;
+            }
+            size_t host_end = task.url.find_first_of(":/?", host_start);
+            host = task.url.substr(host_start, host_end == std::string::npos ? std::string::npos : (host_end - host_start));
+        }
+        std::string lh = host;
+        for (char& c : lh) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        bool is_private = (lh == "localhost" || lh == "::1" || lh == "[::1]" || lh == "0.0.0.0" ||
+            lh.rfind("127.", 0) == 0 || lh.rfind("10.", 0) == 0 || lh.rfind("169.254.", 0) == 0 ||
+            lh.rfind("192.168.", 0) == 0);
+        if (!is_private && lh.rfind("172.", 0) == 0) {
+            int oct2 = std::atoi(lh.c_str() + 4);
+            if (oct2 >= 16 && oct2 <= 31) is_private = true;
+        }
+        if (is_private) {
+            task.state = TaskState::kFailed;
+            task.error_code = "ERR_SEC_SSRF_BLOCKED";
+            task.error_message = "Private or loopback stream host blocked by SSRF policy";
+            return Result<std::filesystem::path>::Err(task.error_code, task.error_message);
+        }
+    }
+
     std::error_code ec;
     if (!std::filesystem::exists(m_ffmpeg_path, ec)) {
         m_ffmpeg_path = PathSanitizer::FindWorkerBinary("ffmpeg", PathSanitizer::GetExecutableDir());
@@ -88,6 +119,10 @@ Result<std::filesystem::path> RtspMmsAdapter::ExecuteStreamCapture(
     }
     std::filesystem::path final_output = save_dir / out_name;
     std::filesystem::path temp_part = save_dir / (out_name + "." + task.task_id + ".part");
+    const bool has_existing_part = std::filesystem::exists(temp_part, ec) && std::filesystem::file_size(temp_part, ec) > 0;
+    std::filesystem::path capture_target = has_existing_part
+        ? (save_dir / (out_name + "." + task.task_id + ".resume.part"))
+        : temp_part;
 
     task.part_path = temp_part.string();
     task.state = TaskState::kDownloading;
@@ -112,26 +147,47 @@ Result<std::filesystem::path> RtspMmsAdapter::ExecuteStreamCapture(
     CreatePipe(&hStdErrRead, &hStdErrWrite, &sa, 0);
     SetHandleInformation(hStdErrRead, HANDLE_FLAG_INHERIT, 0);
 
-    STARTUPINFOW si = {sizeof(si)};
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-    si.hStdError = hStdErrWrite;
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.StartupInfo.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.StartupInfo.hStdError = hStdErrWrite;
+
+    SIZE_T attr_list_size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_list_size);
+    std::vector<uint8_t> attr_buf(attr_list_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+    HANDLE inherit_handles[1] = {hStdErrWrite};
+    bool has_attr_list = false;
+    if (attr_list_size > 0 && InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_list_size)) {
+        if (UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                      inherit_handles, sizeof(inherit_handles), nullptr, nullptr)) {
+            si.lpAttributeList = attr_list;
+            has_attr_list = true;
+        } else {
+            DeleteProcThreadAttributeList(attr_list);
+        }
+    }
 
     PROCESS_INFORMATION pi = {0};
 
-    // Argument-safe command line construction
+    // Non-destructive capture: never overwrite prior temp_part on resume
     std::wstring cmd = L"\"" + m_ffmpeg_path.wstring() + L"\" -nostdin -y -i \"" +
                        std::wstring(task.url.begin(), task.url.end()) + L"\" -c copy \"" +
-                       temp_part.wstring() + L"\"";
+                       capture_target.wstring() + L"\"";
 
     std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
     cmd_buf.push_back(L'\0');
 
+    DWORD create_flags = CREATE_NO_WINDOW | (has_attr_list ? EXTENDED_STARTUPINFO_PRESENT : 0);
     BOOL ok = CreateProcessW(
         nullptr, cmd_buf.data(), nullptr, nullptr, TRUE,
-        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        create_flags, nullptr, nullptr, &si.StartupInfo, &pi);
 
+    if (has_attr_list) {
+        DeleteProcThreadAttributeList(attr_list);
+    }
     CloseHandle(hStdErrWrite);
 
     if (!ok) {
@@ -214,6 +270,7 @@ Result<std::filesystem::path> RtspMmsAdapter::ExecuteStreamCapture(
 
     if (cancel_requested.load()) {
         std::filesystem::remove(temp_part, ec);
+        if (capture_target != temp_part) std::filesystem::remove(capture_target, ec);
         task.state = TaskState::kCanceled;
         task.status_detail = "Canceled";
         return Result<std::filesystem::path>::Err("ERR_CANCELED", "Stream capture canceled");
@@ -227,12 +284,50 @@ Result<std::filesystem::path> RtspMmsAdapter::ExecuteStreamCapture(
 
     if (exit_code != 0) {
         std::error_code ec_rem;
-        std::filesystem::remove(temp_part, ec_rem);
+        if (capture_target != temp_part) {
+            std::filesystem::remove(capture_target, ec_rem);
+        } else {
+            std::filesystem::remove(temp_part, ec_rem);
+        }
         task.state = TaskState::kFailed;
         task.error_code = "ERR_FFMPEG_FAILED";
         task.error_message = "FFmpeg process failed with exit code " + std::to_string(exit_code);
         task.status_detail = task.error_message;
         return Result<std::filesystem::path>::Err(task.error_code, task.error_message);
+    }
+
+    if (capture_target != temp_part && std::filesystem::exists(capture_target, ec) &&
+        std::filesystem::file_size(capture_target, ec) > 0) {
+        // Append resumed stream segment into temp_part via FFmpeg concat demuxer
+        std::filesystem::path concat_list = save_dir / (out_name + "." + task.task_id + ".concat.txt");
+        std::filesystem::path merged_part = save_dir / (out_name + "." + task.task_id + ".merged.part");
+        {
+            std::ofstream ofs(concat_list);
+            ofs << "file '" << temp_part.generic_string() << "'\n";
+            ofs << "file '" << capture_target.generic_string() << "'\n";
+        }
+        std::wstring mcmd = L"\"" + m_ffmpeg_path.wstring() + L"\" -nostdin -y -f concat -safe 0 -i \"" +
+                            concat_list.wstring() + L"\" -c copy \"" + merged_part.wstring() + L"\"";
+        std::vector<wchar_t> mcmd_buf(mcmd.begin(), mcmd.end());
+        mcmd_buf.push_back(L'\0');
+        STARTUPINFOW msi{};
+        msi.cb = sizeof(msi);
+        PROCESS_INFORMATION mpi{};
+        if (CreateProcessW(nullptr, mcmd_buf.data(), nullptr, nullptr, FALSE,
+                           CREATE_NO_WINDOW, nullptr, nullptr, &msi, &mpi)) {
+            WaitForSingleObject(mpi.hProcess, 30000);
+            DWORD mexit = 1;
+            GetExitCodeProcess(mpi.hProcess, &mexit);
+            CloseHandle(mpi.hProcess);
+            CloseHandle(mpi.hThread);
+            if (mexit == 0 && std::filesystem::exists(merged_part, ec) &&
+                std::filesystem::file_size(merged_part, ec) > 0) {
+                std::filesystem::rename(merged_part, temp_part, ec);
+            }
+        }
+        std::filesystem::remove(concat_list, ec);
+        std::filesystem::remove(capture_target, ec);
+        std::filesystem::remove(merged_part, ec);
     }
 
     if (std::filesystem::exists(temp_part, ec) && std::filesystem::file_size(temp_part, ec) > 0) {

@@ -18,9 +18,12 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "archive/zip_preview.hpp"
+#include "application/interfaces.hpp"
+#include "core/features/feature_modules.hpp"
 #include "brisk_engine/http_download_engine.hpp"
 #include "common/types.hpp"
 #include "core/duplicate_detector.hpp"
@@ -69,6 +72,37 @@ struct ControllerConfig {
     std::function<std::string()> local_time_override;
     std::function<Result<security::ScanReport>(const std::filesystem::path&)> av_scan_override;
     std::function<bool()> av_available_override;
+    core::FeatureModuleConfig features;
+};
+
+struct TaskSummary {
+    std::string task_id;
+    TaskType task_type{TaskType::kHttpFile};
+    TaskState state{TaskState::kQueued};
+    PauseReason pause_reason{PauseReason::kNone};
+    std::string category;
+    std::string url;
+    std::string page_url;
+    std::string file_name;
+    std::string save_dir;
+    std::string status_detail;
+    std::string error_code;
+    std::string error_message;
+    uint64_t total_bytes{0};
+    uint64_t downloaded_bytes{0};
+    uint64_t uploaded_bytes{0};
+    uint64_t speed_bps{0};
+    uint64_t upload_speed_bps{0};
+    uint64_t speed_limit_bps{0};
+    TaskPriority priority{TaskPriority::kNormal};
+    int64_t created_at_ms{0};
+    int64_t completed_at_ms{0};
+    bool scheduled{false};
+    bool range_supported{false};
+    uint32_t total_segments{0};
+    uint32_t completed_segments{0};
+    double stream_percent{0.0};
+    std::string schedule_time_local;
 };
 
 class DownloadController {
@@ -239,6 +273,7 @@ public:
         const std::string& install_dir);
 
     const ControllerConfig& GetConfig() const { return m_cfg; }
+    const application::FeatureRegistry& GetFeatureRegistry() const noexcept { return m_features; }
     // Installs the UI-side selector used when a magnet link obtains multi-file metadata.
     // A null callback preserves the non-interactive/default-all behavior for headless clients.
     void SetTorrentMetadataSelectionCallback(torrent::TorrentMetadataSelectionCallback callback);
@@ -263,6 +298,9 @@ public:
     Result<void> SetTorrentSequentialMode(const std::string& task_id, bool enable);
 
     std::vector<TaskModel> ListTasks() const;
+    std::vector<TaskSummary> ListTaskSummaries() const;
+    uint64_t MetadataGeneration() const noexcept { return m_metadata_gen.load(std::memory_order_acquire); }
+    uint64_t ProgressGeneration() const noexcept { return m_progress_gen.load(std::memory_order_acquire); }
     std::optional<TaskModel> GetTask(const std::string& task_id) const;
     bool HasActiveTasks() const;
     size_t GetTaskCount() const;
@@ -364,6 +402,7 @@ private:
         SpeculativeTxState state{SpeculativeTxState::kReceived};
         bool speculative_eligible{false};
         bool accepted{false};
+        bool registered_in_tasks{false};
         bool cancelled{false};
         bool engine_finished{false};
         bool engine_succeeded{false};
@@ -386,6 +425,8 @@ private:
     static std::filesystem::path ResolveCategorySaveDirImpl(const AppSettings& settings, const std::filesystem::path& default_dir, const std::string& category, const std::string& url);
     void LoadPersistedSettingsLocked();
     Result<void> SaveSettingsLocked();
+    void PersistLoop();
+    void FlushDirtyProgressOnce();
 
     ControllerConfig m_cfg;
     mutable std::mutex m_mutex;
@@ -395,6 +436,9 @@ private:
     SqliteStore m_store;
     std::map<std::string, TaskModel> m_tasks;
     std::set<std::string> m_deleted_tasks;
+    std::unordered_set<std::string> m_dirty_progress_ids;
+    std::atomic<uint64_t> m_metadata_gen{1};
+    std::atomic<uint64_t> m_progress_gen{1};
     std::map<std::string, std::shared_ptr<ActiveTaskControl>> m_active;
     std::map<std::string, std::shared_ptr<SpeculativeTransaction>> m_pending_txs;
     std::atomic<uint32_t> m_max_concurrent{3};
@@ -404,6 +448,11 @@ private:
     TaskNotificationCallback m_task_notification_callback;
     std::set<std::string> m_notified_task_ids;
     std::thread m_scheduler_thread;
+    mutable std::mutex m_persist_mu;
+    std::condition_variable m_persist_cv;
+    std::thread m_persist_thread;
+    SlidingWindowQuota m_quota;
+    application::FeatureRegistry m_features;
 };
 
 } // namespace radium

@@ -27,21 +27,21 @@ void Logger::SetLogFile(const std::filesystem::path& log_path) {
 std::string Logger::RedactSensitiveData(std::string_view input) {
     std::string out(input);
 
-    // 1. Redact HTTP headers: Cookie, Set-Cookie, Authorization, Proxy-Authorization, X-Auth-Token, X-Api-Key
+    // 1. Redact HTTP headers: Cookie, Set-Cookie, Authorization, Proxy-Authorization, X-Auth-Token, X-Api-Key, X-TeraBox-*
     static const std::regex kHeaderRegex(
-        R"(((?:Cookie|Set-Cookie|Authorization|Proxy-Authorization|X-Auth-Token|X-Api-Key)\s*:\s*)([^\r\n"]+))",
+        R"(((?:Cookie|Set-Cookie|Authorization|Proxy-Authorization|X-Auth-Token|X-Api-Key|X-TeraBox-Cookie|X-TeraBox-Password)\s*:\s*)([^\r\n"]+))",
         std::regex_constants::icase);
     out = std::regex_replace(out, kHeaderRegex, "$1[REDACTED]");
 
     // 2. Redact JSON fields: "Cookie": "...", "cookie": "...", "Authorization": "..."
     static const std::regex kJsonCookieRegex(
-        R"re(("(?:cookie|set-cookie|authorization|proxy-authorization)"\s*:\s*")([^"]*)("))re",
+        R"re(("(?:cookie|set-cookie|authorization|proxy-authorization|ndus|bduss|bdclnd|randsk|jstoken|bdstoken)"\s*:\s*")([^"]*)("))re",
         std::regex_constants::icase);
     out = std::regex_replace(out, kJsonCookieRegex, "$1[REDACTED]$3");
 
     // 3. Redact sensitive URL query string tokens
     static const std::regex kQueryTokenRegex(
-        R"(([?&](?:token|access_token|auth|key|sig|signature|hdnea|Policy|Signature|Key-Pair-Id|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=)([^&\s"']+))",
+        R"(([?&](?:token|access_token|auth|key|sig|signature|hdnea|Policy|Signature|Key-Pair-Id|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|pwd|password|ndus|bduss|bdclnd|jsToken|bdstoken|randsk|sign)=)([^&\s"']+))",
         std::regex_constants::icase);
     out = std::regex_replace(out, kQueryTokenRegex, "$1[REDACTED]");
 

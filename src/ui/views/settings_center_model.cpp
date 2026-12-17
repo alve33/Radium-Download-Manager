@@ -1,0 +1,892 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "ui/win32_main_window.hpp"
+#include "ui/design/win32_theme_helpers.hpp"
+#include "ui/localization.hpp"
+#include "ui/render_cache.hpp"
+#include "ui/startup_log_dialog.hpp"
+#include "ui/extension_setup_dialog.hpp"
+#include "security/admin_check.hpp"
+#include "common/startup_diagnostic.hpp"
+#include "brisk_engine/http_client.hpp"
+#include "common/central_config.hpp"
+#include "common/crypto_utils.hpp"
+#include "common/json_mini.hpp"
+#include "common/logger.hpp"
+#include "common/path_sanitizer.hpp"
+#include "common/semver.hpp"
+#include "common/version.hpp"
+#include "core/extension_installer.hpp"
+#include "core/update_manager.hpp"
+#include "platform/windows_integrations.hpp"
+#include "storage/import_export.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
+#include <fstream>
+#include <iomanip>
+#include <regex>
+#include <sstream>
+#include <thread>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+namespace radium::ui {
+
+// -----------------------------------------------------------------------------
+// Professional Download Manager Settings Center Implementation
+// -----------------------------------------------------------------------------
+
+void DesktopView::OpenSettingsCenter(SettingsCategory initial_category) {
+    m_settings_center_open = true;
+    m_anim.settings_open_start_ms = GetTickCount64();
+    m_settings_category = initial_category;
+    m_settings_scroll_offset = 0;
+    m_draft_settings = m_controller.GetSettings();
+    m_settings_validation_key.clear();
+    m_settings_validation_error.clear();
+    m_last_feedback_message = "Opened Settings Dialog";
+}
+
+void DesktopView::CloseSettingsCenter(bool revert_unsaved) {
+    if (revert_unsaved) {
+        RevertSettingsChanges();
+    }
+    m_settings_center_open = false;
+    m_settings_scroll_offset = 0;
+    m_settings_search_query.clear();
+}
+
+void DesktopView::SelectSettingsCategory(SettingsCategory category) {
+    m_settings_category = category;
+    m_settings_scroll_offset = 0;
+    m_last_feedback_message = "Settings category: " + SettingsCategoryToLabel(category);
+}
+
+void DesktopView::ScrollSettingsBy(int delta_px) {
+    auto sv = BuildSettingsCenterView();
+    m_settings_scroll_offset = std::clamp(m_settings_scroll_offset + delta_px, 0, sv.max_scroll);
+}
+
+std::string DesktopView::SettingsCategoryToLabel(SettingsCategory category) {
+    switch (category) {
+        case SettingsCategory::kGeneral:             return GetLocalizationManager().Translate("General");
+        case SettingsCategory::kDownloads:           return GetLocalizationManager().Translate("Downloads & Queue");
+        case SettingsCategory::kSaveLocations:       return GetLocalizationManager().Translate("Save Locations");
+        case SettingsCategory::kConnectionsAndSpeed: return GetLocalizationManager().Translate("Connections & Speed");
+        case SettingsCategory::kBrowserIntegration:  return GetLocalizationManager().Translate("Browser Integration");
+        case SettingsCategory::kNotifications:       return GetLocalizationManager().Translate("Notifications");
+        case SettingsCategory::kAboutAndDiagnostics: return GetLocalizationManager().Translate("About & Diagnostics");
+        case SettingsCategory::kKeyboardShortcuts:   return GetLocalizationManager().Translate("Keyboard Shortcuts");
+    }
+    return GetLocalizationManager().Translate("General");
+}
+
+void DesktopView::SetSettingsSearchQuery(std::string query) {
+    m_settings_search_query = std::move(query);
+    m_settings_scroll_offset = 0;
+}
+
+void DesktopView::SetDraftSettings(const AppSettings& draft) {
+    m_draft_settings = draft;
+    auto v = ValidateSettingsInput(m_draft_settings);
+    if (!v.ok()) {
+        m_settings_validation_error = v.error->message;
+    } else {
+        m_settings_validation_key.clear();
+        m_settings_validation_error.clear();
+    }
+}
+
+bool DesktopView::HasUnsavedSettingsChanges() const {
+    return m_draft_settings != m_controller.GetSettings();
+}
+
+Result<void> DesktopView::ValidateSettingsInput(const AppSettings& candidate) const {
+    if (candidate.max_concurrent_tasks < 1 || candidate.max_concurrent_tasks > 16) {
+        return Result<void>::Err("ERR_SETTINGS_CONCURRENT_RANGE", "Simultaneous downloads must be between 1 and 16.");
+    }
+    if (candidate.default_connections_per_task < 1 || candidate.default_connections_per_task > 32) {
+        return Result<void>::Err("ERR_SETTINGS_CONNECTIONS_RANGE", "Default connections per task must be between 1 and 32.");
+    }
+    if (candidate.default_download_dir.empty()) {
+        return Result<void>::Err("ERR_SETTINGS_EMPTY_SAVE_DIR", "Default download directory cannot be empty.");
+    }
+    for (char c : candidate.default_download_dir) {
+        if (static_cast<unsigned char>(c) < 0x20) {
+            return Result<void>::Err("ERR_SETTINGS_INVALID_SAVE_DIR", "Default download directory contains invalid control characters.");
+        }
+    }
+    if (candidate.stall_timeout_ms < 500 || candidate.stall_timeout_ms > 60000) {
+        return Result<void>::Err("ERR_SETTINGS_STALL_TIMEOUT", "Segment stall timeout must be between 500 ms and 60,000 ms.");
+    }
+    if (candidate.min_split_bytes < 65536ULL || candidate.min_split_bytes > 10485760ULL) {
+        return Result<void>::Err("ERR_SETTINGS_MIN_SPLIT", "Minimum segment split size must be between 64 KiB and 10 MiB.");
+    }
+    if (candidate.min_capture_size_bytes > 10737418240ULL) {
+        return Result<void>::Err("ERR_SETTINGS_CAPTURE_SIZE", "Minimum browser capture size cannot exceed 10 GiB.");
+    }
+    if (candidate.proxy_mode != "direct" && candidate.proxy_mode != "system" && candidate.proxy_mode != "manual") {
+        return Result<void>::Err("ERR_SETTINGS_PROXY_MODE", "Proxy mode must be direct, system, or manual.");
+    }
+    if (candidate.proxy_mode == "manual" && candidate.proxy_server.empty()) {
+        return Result<void>::Err("ERR_SETTINGS_PROXY_SERVER", "Enter a manual proxy host and port before selecting Manual proxy mode.");
+    }
+    return Result<void>::Ok();
+}
+
+Result<void> DesktopView::SetDraftSettingByKey(std::string_view key, std::string_view value_str) {
+    auto parse_u64 = [](std::string_view sv, uint64_t& out) -> bool {
+        if (sv.empty()) return false;
+        std::string s(sv);
+        char* endp = nullptr;
+        long long v = std::strtoll(s.c_str(), &endp, 10);
+        if (endp == s.c_str() || *endp != '\0' || v < 0) return false;
+        out = static_cast<uint64_t>(v);
+        return true;
+    };
+    auto parse_bool = [](std::string_view sv) -> bool {
+        std::string l = ToLower(sv);
+        return l == "true" || l == "1" || l == "yes" || l == "on" || l == "enabled";
+    };
+
+    m_settings_validation_key.clear();
+    m_settings_validation_error.clear();
+
+    if (key == "start_minimized") {
+        m_draft_settings.start_minimized = parse_bool(value_str);
+    } else if (key == "close_to_tray") {
+        m_draft_settings.close_to_tray = parse_bool(value_str);
+    } else if (key == "reduced_motion") {
+        m_draft_settings.reduced_motion = parse_bool(value_str);
+    } else if (key == "theme") {
+        if (value_str != "system" && value_str != "light" && value_str != "dark") {
+            m_settings_validation_key = std::string(key);
+            m_settings_validation_error = "Choose System, Light, or Dark appearance.";
+            return Result<void>::Err("ERR_SETTINGS_THEME", m_settings_validation_error);
+        }
+        m_draft_settings.theme = std::string(value_str);
+    } else if (key == "language") {
+        if (LocalizationManager::NormalizeLocale(value_str) != value_str) {
+            m_settings_validation_key = std::string(key);
+            m_settings_validation_error = "Choose one of the supported interface languages.";
+            return Result<void>::Err("ERR_SETTINGS_LANGUAGE", m_settings_validation_error);
+        }
+        m_draft_settings.language = std::string(value_str);
+    } else if (key == "max_concurrent_tasks") {
+        uint64_t v = 0;
+        if (!parse_u64(value_str, v) || v < 1 || v > 16) {
+            m_settings_validation_key = std::string(key);
+            m_settings_validation_error = "Simultaneous downloads must be an integer between 1 and 16.";
+            return Result<void>::Err("ERR_SETTINGS_CONCURRENT_RANGE", m_settings_validation_error);
+        }
+        m_draft_settings.max_concurrent_tasks = static_cast<uint32_t>(v);
+    } else if (key == "auto_start_downloads") {
+        m_draft_settings.auto_start_downloads = parse_bool(value_str);
+    } else if (key == "conflict_policy") {
+        if (value_str != "prompt" && value_str != "auto_rename" && value_str != "overwrite" && value_str != "fail_if_exists") {
+            m_settings_validation_key = std::string(key);
+            m_settings_validation_error = "Choose a valid existing file conflict policy.";
+            return Result<void>::Err("ERR_SETTINGS_CONFLICT_POLICY", m_settings_validation_error);
+        }
+        m_draft_settings.conflict_policy = ConflictPolicyFromString(std::string(value_str));
+    } else if (key == "default_download_dir") {
+        if (value_str.empty()) {
+            m_settings_validation_key = std::string(key);
+            m_settings_validation_error = "Default download directory cannot be empty.";
+            return Result<void>::Err("ERR_SETTINGS_EMPTY_SAVE_DIR", m_settings_validation_error);
+        }
+        for (char c : value_str) {
+            if (static_cast<unsigned char>(c) < 0x20) {
+                m_settings_validation_key = std::string(key);
+                m_settings_validation_error = "Default download directory contains invalid control characters.";
+                return Result<void>::Err("ERR_SETTINGS_INVALID_SAVE_DIR", m_settings_validation_error);
+            }
+        }
+        m_draft_settings.default_download_dir = std::string(value_str);
+    } else if (key == "default_connections_per_task") {
+        uint64_t v = 0;
+        if (!parse_u64(value_str, v) || v < 1 || v > 32) {
+            m_settings_validation_key = std::string(key);
+            m_settings_validation_error = "Default connections per task must be between 1 and 32.";
+            return Result<void>::Err("ERR_SETTINGS_CONNECTIONS_RANGE", m_settings_validation_error);
+        }
+        m_draft_settings.default_connections_per_task = static_cast<uint32_t>(v);
+    } else if (key == "speed_limit_bps") {
+        uint64_t v = 0;
+        if (!parse_u64(value_str, v)) {
+            m_settings_validation_key = std::string(key);
+            m_settings_validation_error = "Global speed limit must be a non-negative byte/s rate (0 = Unlimited).";
+            return Result<void>::Err("ERR_SETTINGS_SPEED_LIMIT", m_settings_validation_error);
+        }
+        m_draft_settings.speed_limit_bps = v;
+    } else if (key == "stall_timeout_ms") {
+        uint64_t v = 0;
+        if (!parse_u64(value_str, v) || v < 500 || v > 60000) {
+            m_settings_validation_key = std::string(key);
+            m_settings_validation_error = "Segment stall timeout must be between 500 ms and 60,000 ms.";
+            return Result<void>::Err("ERR_SETTINGS_STALL_TIMEOUT", m_settings_validation_error);
+        }
+        m_draft_settings.stall_timeout_ms = static_cast<int>(v);
+    } else if (key == "min_split_bytes") {
+        uint64_t v = 0;
+        if (!parse_u64(value_str, v) || v < 65536ULL || v > 10485760ULL) {
+            m_settings_validation_key = std::string(key);
+            m_settings_validation_error = "Minimum segment split size must be between 65,536 B (64 KiB) and 10,485,760 B (10 MiB).";
+            return Result<void>::Err("ERR_SETTINGS_MIN_SPLIT", m_settings_validation_error);
+        }
+        m_draft_settings.min_split_bytes = v;
+    } else if (key == "browser_capture_enabled") {
+        m_draft_settings.browser_capture_enabled = parse_bool(value_str);
+    } else if (key == "min_capture_size_bytes") {
+        uint64_t v = 0;
+        if (!parse_u64(value_str, v) || v > 10737418240ULL) {
+            m_settings_validation_key = std::string(key);
+            m_settings_validation_error = "Minimum automatic capture size must be between 0 B and 10 GiB.";
+            return Result<void>::Err("ERR_SETTINGS_CAPTURE_SIZE", m_settings_validation_error);
+        }
+        m_draft_settings.min_capture_size_bytes = v;
+    } else if (key == "show_completion_notification") {
+        m_draft_settings.show_completion_notification = parse_bool(value_str);
+    } else if (key == "proxy_mode") {
+        if (value_str != "direct" && value_str != "system" && value_str != "manual") {
+            m_settings_validation_key = std::string(key);
+            m_settings_validation_error = "Choose Direct, Windows System Proxy, or Manual Proxy.";
+            return Result<void>::Err("ERR_SETTINGS_PROXY_MODE", m_settings_validation_error);
+        }
+        m_draft_settings.proxy_mode = std::string(value_str);
+    } else if (key == "proxy_server") {
+        for (char c : value_str) {
+            if (static_cast<unsigned char>(c) < 0x20) {
+                m_settings_validation_key = std::string(key);
+                m_settings_validation_error = "Manual proxy address contains invalid control characters.";
+                return Result<void>::Err("ERR_SETTINGS_PROXY_SERVER", m_settings_validation_error);
+            }
+        }
+        m_draft_settings.proxy_server = std::string(value_str);
+    } else if (key == "max_auto_retries") {
+        uint64_t v = 0;
+        if (!parse_u64(value_str, v) || v > 50) {
+            m_settings_validation_key = std::string(key);
+            m_settings_validation_error = "Maximum automatic retries must be between 0 and 50.";
+            return Result<void>::Err("ERR_SETTINGS_RETRIES_RANGE", m_settings_validation_error);
+        }
+        m_draft_settings.max_auto_retries = static_cast<uint32_t>(v);
+    } else if (key == "retry_interval_sec") {
+        uint64_t v = 0;
+        if (!parse_u64(value_str, v) || v < 1 || v > 600) {
+            m_settings_validation_key = std::string(key);
+            m_settings_validation_error = "Retry interval must be between 1 and 600 seconds.";
+            return Result<void>::Err("ERR_SETTINGS_RETRY_INTERVAL", m_settings_validation_error);
+        }
+        m_draft_settings.retry_interval_sec = static_cast<uint32_t>(v);
+    } else if (key == "queue_completion_action") {
+        if (value_str != "NONE" && value_str != "SLEEP" && value_str != "SHUTDOWN") {
+            m_settings_validation_key = std::string(key);
+            m_settings_validation_error = "Queue post-completion action must be NONE, SLEEP, or SHUTDOWN.";
+            return Result<void>::Err("ERR_SETTINGS_COMPLETION_ACTION", m_settings_validation_error);
+        }
+        m_draft_settings.queue_completion_action = std::string(value_str);
+    } else {
+        return Result<void>::Err("ERR_SETTINGS_UNKNOWN_KEY", "Unknown setting key: " + std::string(key));
+    }
+
+    return Result<void>::Ok();
+}
+
+Result<void> DesktopView::CycleOrToggleDraftSetting(std::string_view key) {
+    if (key == "start_minimized") {
+        m_draft_settings.start_minimized = !m_draft_settings.start_minimized;
+    } else if (key == "close_to_tray") {
+        m_draft_settings.close_to_tray = !m_draft_settings.close_to_tray;
+    } else if (key == "reduced_motion") {
+        m_draft_settings.reduced_motion = !m_draft_settings.reduced_motion;
+    } else if (key == "max_concurrent_tasks") {
+        uint32_t next = (m_draft_settings.max_concurrent_tasks >= 16) ? 1 : (m_draft_settings.max_concurrent_tasks + 1);
+        m_draft_settings.max_concurrent_tasks = next;
+    } else if (key == "auto_start_downloads") {
+        m_draft_settings.auto_start_downloads = !m_draft_settings.auto_start_downloads;
+    } else if (key == "conflict_policy") {
+        if (m_draft_settings.conflict_policy == ConflictPolicy::kAutoRename) {
+            m_draft_settings.conflict_policy = ConflictPolicy::kOverwrite;
+        } else if (m_draft_settings.conflict_policy == ConflictPolicy::kOverwrite) {
+            m_draft_settings.conflict_policy = ConflictPolicy::kFailIfExists;
+        } else if (m_draft_settings.conflict_policy == ConflictPolicy::kFailIfExists) {
+            m_draft_settings.conflict_policy = ConflictPolicy::kPrompt;
+        } else {
+            m_draft_settings.conflict_policy = ConflictPolicy::kAutoRename;
+        }
+    } else if (key == "default_connections_per_task") {
+        const uint32_t presets[] = {1, 2, 4, 8, 16, 24, 32};
+        uint32_t next = 8;
+        for (size_t i = 0; i < 7; ++i) {
+            if (m_draft_settings.default_connections_per_task == presets[i]) {
+                next = presets[(i + 1) % 7];
+                break;
+            }
+        }
+        m_draft_settings.default_connections_per_task = next;
+    } else if (key == "speed_limit_bps") {
+        const uint64_t presets[] = {0ULL, 1048576ULL, 5242880ULL, 10485760ULL, 26214400ULL, 52428800ULL};
+        uint64_t next = 0ULL;
+        for (size_t i = 0; i < 6; ++i) {
+            if (m_draft_settings.speed_limit_bps == presets[i]) {
+                next = presets[(i + 1) % 6];
+                break;
+            }
+        }
+        m_draft_settings.speed_limit_bps = next;
+    } else if (key == "stall_timeout_ms") {
+        const int presets[] = {1500, 3000, 5000, 10000, 15000};
+        int next = 3000;
+        for (size_t i = 0; i < 5; ++i) {
+            if (m_draft_settings.stall_timeout_ms == presets[i]) {
+                next = presets[(i + 1) % 5];
+                break;
+            }
+        }
+        m_draft_settings.stall_timeout_ms = next;
+    } else if (key == "min_split_bytes") {
+        const uint64_t presets[] = {65536ULL, 131072ULL, 262144ULL, 524288ULL, 1048576ULL};
+        uint64_t next = 131072ULL;
+        for (size_t i = 0; i < 5; ++i) {
+            if (m_draft_settings.min_split_bytes == presets[i]) {
+                next = presets[(i + 1) % 5];
+                break;
+            }
+        }
+        m_draft_settings.min_split_bytes = next;
+    } else if (key == "browser_capture_enabled") {
+        m_draft_settings.browser_capture_enabled = !m_draft_settings.browser_capture_enabled;
+    } else if (key == "min_capture_size_bytes") {
+        const uint64_t presets[] = {0ULL, 262144ULL, 524288ULL, 1048576ULL, 5242880ULL, 10485760ULL};
+        uint64_t next = 1048576ULL;
+        for (size_t i = 0; i < 6; ++i) {
+            if (m_draft_settings.min_capture_size_bytes == presets[i]) {
+                next = presets[(i + 1) % 6];
+                break;
+            }
+        }
+        m_draft_settings.min_capture_size_bytes = next;
+    } else if (key == "show_completion_notification") {
+        m_draft_settings.show_completion_notification = !m_draft_settings.show_completion_notification;
+    } else if (key == "proxy_mode") {
+        if (m_draft_settings.proxy_mode == "direct") {
+            m_draft_settings.proxy_mode = "system";
+        } else if (m_draft_settings.proxy_mode == "system") {
+            m_draft_settings.proxy_mode = "manual";
+        } else {
+            m_draft_settings.proxy_mode = "direct";
+        }
+    } else if (key == "queue_completion_action") {
+        if (m_draft_settings.queue_completion_action == "NONE") {
+            m_draft_settings.queue_completion_action = "SLEEP";
+        } else if (m_draft_settings.queue_completion_action == "SLEEP") {
+            m_draft_settings.queue_completion_action = "SHUTDOWN";
+        } else {
+            m_draft_settings.queue_completion_action = "NONE";
+        }
+    } else if (key == "max_auto_retries") {
+        uint32_t next = (m_draft_settings.max_auto_retries >= 15) ? 0 : (m_draft_settings.max_auto_retries + 3);
+        m_draft_settings.max_auto_retries = next;
+    } else if (key == "retry_interval_sec") {
+        const uint32_t presets[] = {5, 10, 15, 30, 60};
+        uint32_t next = 15;
+        for (size_t i = 0; i < 5; ++i) {
+            if (m_draft_settings.retry_interval_sec == presets[i]) {
+                next = presets[(i + 1) % 5];
+                break;
+            }
+        }
+        m_draft_settings.retry_interval_sec = next;
+    }
+    m_settings_validation_key.clear();
+    m_settings_validation_error.clear();
+    return Result<void>::Ok();
+}
+
+Result<void> DesktopView::ApplySettingsChanges() {
+    if (!m_settings_validation_error.empty()) {
+        return Result<void>::Err("ERR_SETTINGS_INVALID", m_settings_validation_error);
+    }
+    auto val = ValidateSettingsInput(m_draft_settings);
+    if (!val.ok()) {
+        m_settings_validation_error = val.error->message;
+        return val;
+    }
+    return ActionSaveSettings(m_draft_settings);
+}
+
+void DesktopView::RevertSettingsChanges() {
+    m_draft_settings = m_controller.GetSettings();
+    GetLocalizationManager().SetLocale(m_draft_settings.language);
+#ifdef _WIN32
+    if (m_hwnd) ApplyNativeWindowTheme(m_hwnd, m_palette);
+#endif
+    m_settings_validation_key.clear();
+    m_settings_validation_error.clear();
+    m_last_feedback_message = "Reverted unsaved settings changes";
+}
+
+std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
+    const auto saved = m_controller.GetSettings();
+    const auto& s = m_draft_settings;
+    std::string def_dir = PathSanitizer::GetDefaultDownloadsDir(PathSanitizer::GetExecutableDir()).string();
+
+    std::vector<SettingItemView> items;
+    auto add_item = [&](
+        std::string key,
+        SettingsCategory cat,
+        std::string group,
+        std::string label,
+        std::string desc,
+        SettingControlType ctrl,
+        std::string val_txt,
+        std::string def_txt,
+        bool bool_val,
+        bool modified,
+        bool adv = false) {
+        SettingItemView it;
+        it.key = std::move(key);
+        it.category = cat;
+        it.group_title = GetLocalizationManager().Translate(group);
+        it.label = GetLocalizationManager().Translate(label);
+        it.description = GetLocalizationManager().Translate(desc);
+        it.control_type = ctrl;
+        it.value_text = GetLocalizationManager().Translate(val_txt);
+        it.default_value_text = GetLocalizationManager().Translate(def_txt);
+        it.bool_value = bool_val;
+        it.is_modified = modified;
+        it.is_advanced = adv;
+        if (it.key == m_settings_validation_key) {
+            it.validation_error = m_settings_validation_error;
+        }
+        items.push_back(std::move(it));
+    };
+
+    // 1. General
+    add_item(
+        "start_minimized", SettingsCategory::kGeneral, "Startup & Window Behavior",
+        "Start Minimised to System Tray",
+        "Launch Radium quietly in the system tray without opening the main window on startup.",
+        SettingControlType::kToggleSwitch,
+        s.start_minimized ? "Enabled" : "Disabled", "Disabled",
+        s.start_minimized, s.start_minimized != saved.start_minimized);
+    add_item(
+        "close_to_tray", SettingsCategory::kGeneral, "Startup & Window Behavior",
+        "Minimize to System Tray on Close",
+        "Keep active downloads and browser IPC listening in the tray when closing the main window.",
+        SettingControlType::kToggleSwitch,
+        s.close_to_tray ? "Enabled" : "Disabled", "Enabled",
+        s.close_to_tray, s.close_to_tray != saved.close_to_tray);
+    add_item(
+        "reduced_motion", SettingsCategory::kGeneral, "Interface & Accessibility",
+        "Reduce UI Animations",
+        "Disable smooth interface transitions and progress animations for accessibility.",
+        SettingControlType::kToggleSwitch,
+        s.reduced_motion ? "Reduced Motion" : "Standard Animations", "Standard Animations",
+        s.reduced_motion, s.reduced_motion != saved.reduced_motion);
+    const std::string theme_label = s.theme == "system" ? "System" : (s.theme == "light" ? "Light" : "Dark");
+    add_item("theme", SettingsCategory::kGeneral, "Interface & Accessibility",
+        "Appearance", "Choose System to follow Windows automatically, or select Light or Dark.",
+        SettingControlType::kDropdown, theme_label, "System", false, s.theme != saved.theme);
+
+    // 2. Downloads & Queue
+    add_item(
+        "max_concurrent_tasks", SettingsCategory::kDownloads, "Queue Concurrency",
+        "Maximum Simultaneous Downloads",
+        "Active HTTP and stream transfers allowed to run concurrently in the main queue (1–16).",
+        SettingControlType::kDropdown,
+        std::to_string(s.max_concurrent_tasks) + " tasks", "3 tasks",
+        false, s.max_concurrent_tasks != saved.max_concurrent_tasks);
+    add_item(
+        "auto_start_downloads", SettingsCategory::kDownloads, "Default Task Behavior",
+        "Start New Downloads Immediately",
+        "Automatically begin transfer when a download or media stream is added from browser or clipboard.",
+        SettingControlType::kToggleSwitch,
+        s.auto_start_downloads ? "Enabled" : "Queued Paused", "Enabled",
+        s.auto_start_downloads, s.auto_start_downloads != saved.auto_start_downloads);
+    add_item(
+        "conflict_policy", SettingsCategory::kDownloads, "Default Task Behavior",
+        "Existing File Conflict Resolution",
+        "Action taken when a completed download matches an existing filename in the destination folder.",
+        SettingControlType::kDropdown,
+        FormatConflictPolicyLabel(s.conflict_policy), FormatConflictPolicyLabel(ConflictPolicy::kPrompt),
+        false, s.conflict_policy != saved.conflict_policy);
+    add_item(
+        "max_auto_retries", SettingsCategory::kDownloads, "Automation & Recovery",
+        "Max Automatic Retries",
+        "Number of automatic retries on transient network errors before marking failed (0–50).",
+        SettingControlType::kDropdown,
+        std::to_string(s.max_auto_retries) + " retries", "5 retries",
+        false, s.max_auto_retries != saved.max_auto_retries);
+    add_item(
+        "retry_interval_sec", SettingsCategory::kDownloads, "Automation & Recovery",
+        "Base Retry Interval",
+        "Initial wait interval in seconds before retry attempt (with exponential backoff).",
+        SettingControlType::kDropdown,
+        std::to_string(s.retry_interval_sec) + " seconds", "15 seconds",
+        false, s.retry_interval_sec != saved.retry_interval_sec);
+    add_item(
+        "queue_completion_action", SettingsCategory::kDownloads, "Automation & Recovery",
+        "Queue Post-Completion Action",
+        "System action taken when all active transfers finish (NONE, SLEEP, or SHUTDOWN).",
+        SettingControlType::kDropdown,
+        s.queue_completion_action, "NONE",
+        false, s.queue_completion_action != saved.queue_completion_action);
+
+    // 3. Save Locations
+    add_item(
+        "default_download_dir", SettingsCategory::kSaveLocations, "Destination Folders",
+        "Default Download Directory",
+        "Base directory where completed files and muxed media containers are saved.",
+        SettingControlType::kFolderSelector,
+        s.default_download_dir, def_dir,
+        false, s.default_download_dir != saved.default_download_dir);
+    if (!s.site_rules.empty()) {
+        add_item(
+            "site_rules_count", SettingsCategory::kSaveLocations, "Site-Specific Rules",
+            "Configured Domain Routing Rules",
+            std::to_string(s.site_rules.size()) + " domain classification rules active in SQLite persistence store.",
+            SettingControlType::kDiagnosticReadOnly,
+            std::to_string(s.site_rules.size()) + " rules", "0 rules",
+            false, false);
+    }
+
+    // 4. Connections & Speed Limits
+    add_item(
+        "default_connections_per_task", SettingsCategory::kConnectionsAndSpeed, "Segmented HTTP Engine",
+        "Default Connections per Task",
+        "Maximum dynamic work-stealing HTTP range connections spawned per file transfer (1–32).",
+        SettingControlType::kDropdown,
+        std::to_string(s.default_connections_per_task) + " connections", "8 connections",
+        false, s.default_connections_per_task != saved.default_connections_per_task);
+    add_item(
+        "speed_limit_bps", SettingsCategory::kConnectionsAndSpeed, "Bandwidth Throttling",
+        "Global Download Speed Limit",
+        "Cap aggregate transfer rate across active downloads (0 = Unlimited).",
+        SettingControlType::kDropdown,
+        FormatBandwidthLimit(s.speed_limit_bps), "Unlimited",
+        false, s.speed_limit_bps != saved.speed_limit_bps);
+    add_item(
+        "stall_timeout_ms", SettingsCategory::kConnectionsAndSpeed, "Advanced Transfer Tuning",
+        "Segment Stall Timeout",
+        "Inactivity threshold before resetting a stalled HTTP range connection (500–60,000 ms).",
+        SettingControlType::kDropdown,
+        std::to_string(s.stall_timeout_ms) + " ms", "3000 ms",
+        false, s.stall_timeout_ms != saved.stall_timeout_ms, true);
+    add_item(
+        "min_split_bytes", SettingsCategory::kConnectionsAndSpeed, "Advanced Transfer Tuning",
+        "Minimum Work-Stealing Split Size",
+        "Smallest remaining byte range eligible for dynamic segment splitting (64 KiB – 10 MiB).",
+        SettingControlType::kDropdown,
+        FormatBytes(s.min_split_bytes), "128.0 KiB",
+        false, s.min_split_bytes != saved.min_split_bytes, true);
+    add_item(
+        "proxy_mode", SettingsCategory::kConnectionsAndSpeed, "Proxy Configuration",
+        "Proxy Connection Mode",
+        "Network proxy mode for HTTP/HTTPS transfers (direct, system, manual).",
+        SettingControlType::kDropdown,
+        s.proxy_mode, "system",
+        false, s.proxy_mode != saved.proxy_mode);
+    add_item(
+        "proxy_server", SettingsCategory::kConnectionsAndSpeed, "Proxy Configuration",
+        "Manual Proxy Server",
+        "Click to edit the HTTP(S) proxy host and port used by the Manual proxy mode.",
+        SettingControlType::kActionButton,
+        s.proxy_server.empty() ? "Set proxy" : s.proxy_server, "Not configured",
+        false, s.proxy_server != saved.proxy_server);
+    add_item(
+        "proxy_bypass", SettingsCategory::kConnectionsAndSpeed, "Proxy Configuration",
+        "Proxy Bypass List (diagnostic)",
+        "Stored bypass pattern passed to the HTTP client; this value is read-only in Settings.",
+        SettingControlType::kDiagnosticReadOnly,
+        s.proxy_bypass.empty() ? "<local>" : s.proxy_bypass, "<local>",
+        false, s.proxy_bypass != saved.proxy_bypass);
+    add_item(
+        "server_auth_username", SettingsCategory::kConnectionsAndSpeed, "Server & Proxy Authentication",
+        "Configured HTTP Auth User (diagnostic)",
+        "Stored default credential identity passed to HTTP requests; credential editing is not available here.",
+        SettingControlType::kDiagnosticReadOnly,
+        s.server_auth_username.empty() ? "(None)" : s.server_auth_username, "(None)",
+        false, s.server_auth_username != saved.server_auth_username);
+
+    // 5. Browser Integration
+    add_item(
+        "browser_capture_enabled", SettingsCategory::kBrowserIntegration, "Extension Capture & Interception",
+        "Enable Browser Download & Media Capture",
+        "Accept file downloads and HLS/DASH streams from the Radium Browser Extension (hold Alt when clicking a link to bypass).",
+        SettingControlType::kToggleSwitch,
+        s.browser_capture_enabled ? "Enabled" : "Paused", "Enabled",
+        s.browser_capture_enabled, s.browser_capture_enabled != saved.browser_capture_enabled);
+    add_item(
+        "min_capture_size_bytes", SettingsCategory::kBrowserIntegration, "Extension Capture & Interception",
+        "Minimum Automatic File Capture Size",
+        "Minimum size threshold for size-based fallback download interception.",
+        SettingControlType::kDropdown,
+        FormatBytes(s.min_capture_size_bytes), "1.0 MiB",
+        false, s.min_capture_size_bytes != saved.min_capture_size_bytes);
+    auto bstat = GetBrowserIntegrationStatus();
+    const auto ext_onboarding = m_controller.GetExtensionOnboardingState();
+    const auto ext_dir = radium::core::ExtensionInstaller::DefaultInstallDir(
+        m_controller.GetConfig().state_db_path.parent_path());
+    const auto ext_info = radium::core::ExtensionInstaller::InspectInstalledExtension(
+        ext_dir, ext_onboarding.installed_commit);
+    std::string ext_desc = ext_info.installed
+        ? ("Installed v" + ext_info.version + " at: " + ext_info.install_dir.string())
+        : ("Download the latest Radium browser extension from GitHub (" +
+           std::string(radium::config::UpdateAndReleaseConfig::kGithubRepoUrl) + ").");
+    add_item(
+        "download_browser_extension", SettingsCategory::kBrowserIntegration, "Browser Extension Package",
+        "Download or Update Browser Extension",
+        ext_desc,
+        SettingControlType::kActionButton,
+        ext_info.installed ? ("Update (v" + ext_info.version + ")") : "Download", "",
+        ext_info.installed, false);
+    add_item(
+        "ipc_endpoint_status", SettingsCategory::kBrowserIntegration, "Native Messaging & IPC Status",
+        "Local IPC Endpoint (" + std::string(bstat.ipc_server_running ? "Listening" : "Offline") + ")",
+        "Host ID: com.radium.downloadmanager  |  Endpoint: " + bstat.ipc_endpoint,
+        SettingControlType::kDiagnosticReadOnly,
+        bstat.ipc_server_running ? "Connected" : "Standby", "Connected",
+        bstat.ipc_server_running, false);
+
+    // 7. Notifications
+    add_item(
+        "show_completion_notification", SettingsCategory::kNotifications, "System Tray Notifications",
+        "Show Completion & Error Notifications",
+        "Display a Windows system tray notification when a background download completes or fails.",
+        SettingControlType::kToggleSwitch,
+        s.show_completion_notification ? "Enabled" : "Muted", "Enabled",
+        s.show_completion_notification, s.show_completion_notification != saved.show_completion_notification);
+
+    // 8. Keyboard Shortcuts (read-only; shortcuts are not customizable)
+    const auto add_shortcut = [&](std::string key, std::string action, std::string chord) {
+        add_item(
+            std::move(key), SettingsCategory::kKeyboardShortcuts, "Keyboard Shortcuts",
+            std::move(action), "Supported application shortcut.",
+            SettingControlType::kDiagnosticReadOnly, std::move(chord), "", false, false);
+    };
+    add_shortcut("shortcut_add_download", "Add a download", "Ctrl+N");
+    add_shortcut("shortcut_open_settings", "Open Settings", "Ctrl+,");
+    add_shortcut("shortcut_focus_search", "Focus download search", "Ctrl+K or Ctrl+F");
+    add_shortcut("shortcut_pause_resume", "Pause or resume the selected task", "Space");
+    add_shortcut("shortcut_retry", "Retry the selected task", "F5");
+    add_shortcut("shortcut_open_file", "Open the selected completed file", "Enter");
+    add_shortcut("shortcut_remove_task", "Open task removal confirmation", "Delete");
+    add_shortcut("shortcut_close_settings", "Close Settings Center", "Esc");
+    add_shortcut("shortcut_select_rows", "Move selection between tasks", "Up / Down");
+    add_shortcut("shortcut_select_edges", "Select first or last task", "Home / End");
+
+    // 9. About & Diagnostics
+    auto ab = GetAboutDialogView();
+    add_item(
+        "diag_app_summary", SettingsCategory::kAboutAndDiagnostics, "About Radium",
+        "Radium Download Manager",
+        "Fast, clean download manager and browser video grabber for Windows 10 / 11. Multi-connection acceleration with zero bloat.",
+        SettingControlType::kDiagnosticReadOnly,
+        "v" + ab.version, "v" + ab.version, true, false);
+    add_item(
+        "diag_video_fetch", SettingsCategory::kAboutAndDiagnostics, "Video & Stream Fetching",
+        "Browser Video Sniffer & Stream Pipeline",
+        "Automatically sniffs video streams (HLS m3u8, DASH mpd, and web videos) via the browser extension and muxes quality streams with N_m3u8DL-RE & FFmpeg.",
+        SettingControlType::kDiagnosticReadOnly,
+        (bstat.nm3u8dl_available && bstat.ffmpeg_available) ? "Active" : "Workers Needed", "Active",
+        bstat.nm3u8dl_available && bstat.ffmpeg_available, false);
+    add_item(
+        "diag_version", SettingsCategory::kAboutAndDiagnostics, "System & License",
+        "Platform & License",
+        "Windows 10 / 11 x64 (Native Win32 C++20)  |  " + ab.license,
+        SettingControlType::kDiagnosticReadOnly,
+        "Active", "Active", true, false);
+    if (security::IsCurrentUserLocalAdmin()) {
+        add_item(
+            "admin_startup_log", SettingsCategory::kAboutAndDiagnostics, "Administrator Diagnostics",
+            "Download Startup Log & Performance Report",
+            "High-resolution millisecond lifecycle log tracking every stage from click to first byte transfer.",
+            SettingControlType::kActionButton,
+            "Open Log", "", false, false);
+    }
+    add_item(
+        "diag_storage", SettingsCategory::kAboutAndDiagnostics, "System & License",
+        "Queue Database",
+        "SQLite WAL active at: " + m_controller.GetConfig().state_db_path.string(),
+        SettingControlType::kDiagnosticReadOnly,
+        "WAL Active", "WAL Active", true, false);
+    add_item(
+        "check_for_updates", SettingsCategory::kAboutAndDiagnostics, "Application Updates",
+        "Check for Updates",
+        m_update_check_in_progress
+            ? "Checking GitHub for the latest release..."
+            : "Query the latest stable GitHub Release and compare it with this installed version.",
+        SettingControlType::kActionButton,
+        m_update_check_in_progress ? "Checking..." : "Check now", "", false, false);
+    add_item(
+        "diag_developer", SettingsCategory::kAboutAndDiagnostics, "Developer",
+        "Developer",
+        ab.developer_name + " and Radium Contributors",
+        SettingControlType::kDiagnosticReadOnly,
+        ab.developer_name, ab.developer_name, true, false);
+    add_item(
+        "open_developer_github", SettingsCategory::kAboutAndDiagnostics, "Developer",
+        "Developer GitHub Profile",
+        ab.developer_github_url,
+        SettingControlType::kActionButton,
+        "Open Profile", "", false, false);
+    add_item(
+        "open_github_repo", SettingsCategory::kAboutAndDiagnostics, "Developer",
+        "Radium Download Manager Repository",
+        ab.repository_url,
+        SettingControlType::kActionButton,
+        "Open GitHub", "", false, false);
+
+    return items;
+}
+
+SettingsCenterViewModel DesktopView::BuildSettingsCenterView() const {
+    SettingsCenterViewModel vm;
+    vm.is_open = m_settings_center_open;
+    vm.active_category = m_settings_category;
+    vm.search_query = m_settings_search_query;
+    vm.has_unsaved_changes = HasUnsavedSettingsChanges();
+    auto val_res = ValidateSettingsInput(m_draft_settings);
+    vm.is_valid = m_settings_validation_error.empty() && val_res.ok();
+    vm.validation_error = !m_settings_validation_error.empty()
+        ? m_settings_validation_error
+        : (val_res.ok() ? "" : val_res.error->message);
+    vm.browser_status = GetBrowserIntegrationStatus();
+    vm.about_info = GetAboutDialogView();
+
+    if (!vm.is_valid) {
+        vm.status_banner = "Validation Error: " + vm.validation_error;
+    } else if (vm.has_unsaved_changes) {
+        vm.status_banner = "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.";
+    } else {
+        vm.status_banner = "All configuration changes saved to SQLite state store.";
+    }
+
+    const auto& m = m_metrics;
+    int margin_x = DesignSystem::ScaleForDpi(44, m.dpi);
+    int margin_y = DesignSystem::ScaleForDpi(36, m.dpi);
+    vm.modal_rect = {margin_x, margin_y, m_window_width - margin_x, m_window_height - margin_y};
+    int side_w = DesignSystem::ScaleForDpi(210, m.dpi);
+    int header_h = DesignSystem::ScaleForDpi(52, m.dpi);
+    int footer_h = DesignSystem::ScaleForDpi(52, m.dpi);
+
+    vm.sidebar_rect = {vm.modal_rect.left, vm.modal_rect.top + header_h, vm.modal_rect.left + side_w, vm.modal_rect.bottom - footer_h};
+    vm.content_rect = {vm.sidebar_rect.right + 1, vm.modal_rect.top + header_h, vm.modal_rect.right, vm.modal_rect.bottom - footer_h};
+    vm.search_box_rect = {
+        vm.modal_rect.right - DesignSystem::ScaleForDpi(240, m.dpi) - m.space_md,
+        vm.modal_rect.top + (header_h - m.button_height) / 2,
+        vm.modal_rect.right - m.space_md,
+        vm.modal_rect.top + (header_h + m.button_height) / 2
+    };
+
+    int footer_btn_y = vm.modal_rect.bottom - (footer_h + m.button_height) / 2;
+    int restore_w = DesignSystem::ScaleForDpi(140, m.dpi);
+    int cancel_w = DesignSystem::ScaleForDpi(96, m.dpi);
+    int apply_w = DesignSystem::ScaleForDpi(124, m.dpi);
+
+    vm.restore_defaults_rect = {
+        vm.modal_rect.left + m.space_md,
+        footer_btn_y,
+        vm.modal_rect.left + m.space_md + restore_w,
+        footer_btn_y + m.button_height
+    };
+    vm.apply_button_rect = {
+        vm.modal_rect.right - m.space_md - apply_w,
+        footer_btn_y,
+        vm.modal_rect.right - m.space_md,
+        footer_btn_y + m.button_height
+    };
+    vm.cancel_button_rect = {
+        vm.apply_button_rect.left - m.space_sm - cancel_w,
+        footer_btn_y,
+        vm.apply_button_rect.left - m.space_sm,
+        footer_btn_y + m.button_height
+    };
+
+    auto all_items = BuildAllSettingItems();
+    const SettingsCategory all_cats[] = {
+        SettingsCategory::kGeneral,
+        SettingsCategory::kDownloads,
+        SettingsCategory::kSaveLocations,
+        SettingsCategory::kConnectionsAndSpeed,
+        SettingsCategory::kBrowserIntegration,
+        SettingsCategory::kNotifications,
+        SettingsCategory::kAboutAndDiagnostics,
+        SettingsCategory::kKeyboardShortcuts
+    };
+
+    int tab_y = vm.sidebar_rect.top + DesignSystem::ScaleForDpi(8, m.dpi);
+    int tab_h = DesignSystem::ScaleForDpi(36, m.dpi);
+    int tab_spacing = DesignSystem::ScaleForDpi(4, m.dpi);
+    for (SettingsCategory c : all_cats) {
+        size_t cnt = 0;
+        size_t mod_cnt = 0;
+        for (const auto& it : all_items) {
+            if (it.category == c) {
+                ++cnt;
+                if (it.is_modified) ++mod_cnt;
+            }
+        }
+        RectI trc{vm.sidebar_rect.left + DesignSystem::ScaleForDpi(10, m.dpi), tab_y, vm.sidebar_rect.right - DesignSystem::ScaleForDpi(10, m.dpi), tab_y + tab_h};
+        vm.categories.push_back({c, SettingsCategoryToLabel(c), cnt, mod_cnt, c == m_settings_category, trc});
+        tab_y += tab_h + tab_spacing;
+    }
+
+    std::string q = ToLower(m_settings_search_query);
+    int card_pad = DesignSystem::ScaleForDpi(14, m.dpi);
+    int top_pad = card_pad + DesignSystem::ScaleForDpi(4, m.dpi);
+    int bottom_pad = card_pad + DesignSystem::ScaleForDpi(4, m.dpi);
+    int row_h = DesignSystem::ScaleForDpi(58, m.dpi);
+    int ctrl_w = DesignSystem::ScaleForDpi(160, m.dpi);
+    int ctrl_h = DesignSystem::ScaleForDpi(28, m.dpi);
+
+    std::vector<SettingItemView> matched_items;
+    matched_items.reserve(all_items.size());
+    for (auto& it : all_items) {
+        bool matches = false;
+        if (!q.empty()) {
+            matches = ToLower(it.label).find(q) != std::string::npos ||
+                      ToLower(it.description).find(q) != std::string::npos ||
+                      ToLower(it.group_title).find(q) != std::string::npos ||
+                      ToLower(it.key).find(q) != std::string::npos;
+        } else {
+            matches = (it.category == m_settings_category);
+        }
+        if (matches) {
+            matched_items.push_back(std::move(it));
+        }
+    }
+
+    int viewport_h = std::max(1, vm.content_rect.height());
+    vm.content_total_height = matched_items.empty()
+        ? 0
+        : (top_pad + static_cast<int>(matched_items.size()) * row_h + bottom_pad);
+    vm.max_scroll = std::max(0, vm.content_total_height - viewport_h);
+    vm.scroll_offset = std::clamp(m_settings_scroll_offset, 0, vm.max_scroll);
+
+    int row_y = vm.content_rect.top + top_pad - vm.scroll_offset;
+    for (auto& it : matched_items) {
+        it.row_rect = {vm.content_rect.left + card_pad, row_y, vm.content_rect.right - card_pad, row_y + row_h};
+        it.control_rect = {
+            it.row_rect.right - ctrl_w - DesignSystem::ScaleForDpi(16, m.dpi),
+            row_y + (row_h - ctrl_h) / 2,
+            it.row_rect.right - DesignSystem::ScaleForDpi(16, m.dpi),
+            row_y + (row_h + ctrl_h) / 2
+        };
+        vm.visible_items.push_back(std::move(it));
+        row_y += row_h;
+    }
+
+    return vm;
+}
+
+
+} // namespace radium::ui

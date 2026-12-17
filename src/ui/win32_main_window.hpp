@@ -15,6 +15,7 @@
 #include "core/download_controller.hpp"
 #include "ipc/ipc_server.hpp"
 #include "ui/design_system.hpp"
+#include "ui/win32_messages.hpp"
 #include "common/version.hpp"
 
 namespace radium::ui {
@@ -616,6 +617,9 @@ public:
     std::string RenderQueueTableText() const;
     std::string RenderFullDesktopSnapshotText() const;
 
+    const std::vector<TaskSummary>& GetFilteredAndSortedSummaries() const {
+        return GetFilteredAndSortedSummariesCached();
+    }
     int RunApplicationLoop(bool headless_exit_immediately = false);
 
 #ifdef _WIN32
@@ -625,6 +629,10 @@ public:
 private:
     bool MatchesCategory(const TaskModel& t, SidebarCategory cat) const;
     bool MatchesSearch(const TaskModel& t) const;
+    static bool MatchesCategorySummary(const TaskSummary& t, SidebarCategory cat);
+    bool MatchesSearchSummary(const TaskSummary& t) const;
+    void RefreshSummaryCacheLocked() const;
+    const std::vector<TaskSummary>& GetFilteredAndSortedSummariesCached() const;
     std::vector<SettingItemView> BuildAllSettingItems() const;
 
     DownloadController& m_controller;
@@ -665,6 +673,40 @@ private:
     size_t m_scroll_offset{0};
     mutable std::map<std::string, TaskState> m_known_task_states;
     mutable bool m_known_tasks_initialized{false};
+    mutable uint64_t m_autoscroll_meta_gen{0};
+
+    // Generation-gated summary & layout caches
+    mutable uint64_t m_cache_meta_gen{0};
+    mutable uint64_t m_cache_prog_gen{0};
+    mutable std::vector<TaskSummary> m_cached_summaries;
+    mutable CategoryCounts m_cached_counts{};
+    mutable bool m_cached_has_clearable{false};
+    mutable std::vector<TaskSummary> m_cached_filtered_summaries;
+    mutable uint64_t m_cached_filter_meta_gen{0};
+    mutable uint64_t m_cached_filter_prog_gen{0};
+    mutable SidebarCategory m_cached_filter_cat{SidebarCategory::kAllDownloads};
+    mutable SortColumn m_cached_sort_col{SortColumn::kCreatedAt};
+    mutable bool m_cached_sort_asc{false};
+    mutable std::string m_cached_filter_search;
+    mutable bool m_cached_filter_valid{false};
+
+    mutable WindowLayoutGeometry m_cached_layout{};
+    mutable bool m_cached_layout_valid{false};
+    mutable int m_cached_layout_w{0};
+    mutable int m_cached_layout_h{0};
+    mutable UINT m_cached_layout_dpi{0};
+    mutable size_t m_cached_layout_scroll{0};
+    mutable std::string m_cached_layout_sel_id;
+    mutable SidebarCategory m_cached_layout_cat{SidebarCategory::kAllDownloads};
+    mutable SortColumn m_cached_layout_sort_col{SortColumn::kCreatedAt};
+    mutable bool m_cached_layout_sort_asc{false};
+    mutable std::string m_cached_layout_search;
+    mutable std::vector<int> m_cached_layout_col_widths;
+    mutable uint64_t m_cached_layout_meta_gen{0};
+    mutable uint64_t m_cached_layout_prog_gen{0};
+    mutable int m_cached_layout_resizing_col{-1};
+    mutable int m_cached_layout_lang_rev{-1};
+
     mutable std::vector<int> m_column_widths;
     int m_resizing_col_index{-1};
     int m_resize_start_x{0};

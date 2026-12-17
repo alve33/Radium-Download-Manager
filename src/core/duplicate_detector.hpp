@@ -206,8 +206,9 @@ public:
     // 2. Same Name and Size (case-insensitive filename AND known size > 0)
     // 3. Same Strong ETag from the same server host
     // Picks the newest task within each tier.
+    template <typename Container>
     static DuplicateMatch FindDuplicate(
-        const std::vector<TaskModel>& tasks,
+        const Container& tasks,
         const std::string& url,
         const std::string& file_name = "",
         uint64_t file_size = 0,
@@ -223,7 +224,8 @@ public:
         const TaskModel* best_name_size_match = nullptr;
         const TaskModel* best_etag_match = nullptr;
 
-        for (const auto& t : tasks) {
+        for (const auto& entry : tasks) {
+            const TaskModel& t = ExtractTask(entry);
             if (!exclude_task_id.empty() && t.task_id == exclude_task_id) continue;
 
             // Tier 1: Check Same URL (skip ephemeral blob: URLs so distinct transfers on the same page never collide)
@@ -281,8 +283,9 @@ public:
     }
 
     // Evaluates destination file conflict against existing tasks
+    template <typename Container>
     static DuplicateMatch FindDestinationConflict(
-        const std::vector<TaskModel>& tasks,
+        const Container& tasks,
         const std::string& save_dir,
         const std::string& file_name,
         const std::string& exclude_task_id = "",
@@ -302,7 +305,8 @@ public:
 #endif
         const TaskModel* best_match = nullptr;
 
-        for (const auto& t : tasks) {
+        for (const auto& entry : tasks) {
+            const TaskModel& t = ExtractTask(entry);
             if (!exclude_task_id.empty() && t.task_id == exclude_task_id) continue;
             if (active_or_paused_only && !IsTaskReservingDestination(t.state)) continue;
             if (t.file_name.empty() || t.save_dir.empty()) continue;
@@ -328,36 +332,9 @@ public:
         return DuplicateMatch{DuplicateKind::kNone, {}};
     }
 
-    static DuplicateMatch FindDestinationConflict(
-        const std::map<std::string, TaskModel>& tasks_map,
-        const std::string& save_dir,
-        const std::string& file_name,
-        const std::string& exclude_task_id = "",
-        bool active_or_paused_only = false) {
-
-        std::vector<TaskModel> task_list;
-        task_list.reserve(tasks_map.size());
-        for (const auto& [id, t] : tasks_map) {
-            task_list.push_back(t);
-        }
-        return FindDestinationConflict(task_list, save_dir, file_name, exclude_task_id, active_or_paused_only);
-    }
-
-    static DuplicateMatch FindDuplicate(
-        const std::map<std::string, TaskModel>& tasks_map,
-        const std::string& url,
-        const std::string& file_name = "",
-        uint64_t file_size = 0,
-        const std::string& etag = "",
-        const std::string& exclude_task_id = "") {
-
-        std::vector<TaskModel> task_list;
-        task_list.reserve(tasks_map.size());
-        for (const auto& [id, t] : tasks_map) {
-            task_list.push_back(t);
-        }
-        return FindDuplicate(task_list, url, file_name, file_size, etag, exclude_task_id);
-    }
+private:
+    static const TaskModel& ExtractTask(const TaskModel& t) noexcept { return t; }
+    static const TaskModel& ExtractTask(const std::pair<const std::string, TaskModel>& kv) noexcept { return kv.second; }
 };
 
 } // namespace radium::core

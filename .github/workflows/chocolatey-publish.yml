@@ -1,0 +1,48 @@
+name: Publish to Chocolatey
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version to pack/publish (e.g. 1.0.0)"
+        required: true
+
+jobs:
+  pack-and-publish:
+    name: Pack & Publish Chocolatey Package
+    runs-on: windows-latest
+    if: ${{ !github.event.release.prerelease && !github.event.release.draft }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Determine Version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event.inputs.version }}" -ne "") {
+            $ver = "${{ github.event.inputs.version }}"
+          } else {
+            $ver = "${{ github.event.release.tag_name }}".TrimStart('v')
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Pack Chocolatey Package
+        shell: pwsh
+        run: |
+          choco pack installer/chocolatey/radium.nuspec --version "${{ steps.ver.outputs.version }}" --outputdirectory dist/choco
+
+      - name: Upload .nupkg Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chocolatey-package
+          path: dist/choco/*.nupkg
+
+      - name: Push to Chocolatey Community Repository
+        if: ${{ secrets.CHOCOLATEY_API_KEY != '' }}
+        shell: pwsh
+        run: |
+          $nupkg = Get-ChildItem dist/choco/*.nupkg | Select-Object -First 1 -ExpandProperty FullName
+          choco push $nupkg --source https://push.chocolatey.org/ --api-key "${{ secrets.CHOCOLATEY_API_KEY }}"

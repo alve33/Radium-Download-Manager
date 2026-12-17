@@ -1,0 +1,12 @@
+VERIFICATION
+Verification is intended to assist the Chocolatey moderators and community
+in verifying that this package's contents are trustworthy.
+
+1. Download the official release installer from:
+   https://github.com/alve33/Radium-Download-Manager/releases/download/v1.0.0/Radium-Setup-x64-1.0.0.exe
+
+2. Verify the SHA-256 checksum matches the official release SHA256SUMS.txt:
+   4FA8B049DE46ADB9EA19AA246B238EB1ABF59659371E776ECCB9A6D28F73ACC3
+
+3. Source code and build scripts are publicly available at:
+   https://github.com/alve33/Radium-Download-Manager

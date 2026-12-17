@@ -70,36 +70,46 @@ struct EngineConfig {
     HttpClient::HttpNetworkOptions net_opts{};
 };
 
+// Lock-free GCRA (Generic Cell Rate Algorithm) bandwidth limiter with bounded 250ms burst
+// allowance (minimum 64 KiB) ported from Prism's limiter.rs.
 class TokenBucketLimiter {
 public:
     void Consume(size_t bytes, std::atomic<uint64_t>& limit_bps, std::atomic<bool>& stop_flag) {
-        uint64_t rate = limit_bps.load(std::memory_order_relaxed);
-        if (rate == 0 || bytes == 0) return;
-
-        std::unique_lock<std::mutex> lock(m_mu);
-        auto now = std::chrono::steady_clock::now();
-        if (m_last_time.time_since_epoch().count() == 0) {
-            m_last_time = now;
+        const uint64_t rate = limit_bps.load(std::memory_order_relaxed);
+        if (rate == 0 || bytes == 0) {
+            return;
         }
-        double elapsed_sec = std::chrono::duration<double>(now - m_last_time).count();
-        m_last_time = now;
-        m_tokens = std::min<double>(static_cast<double>(rate), m_tokens + elapsed_sec * static_cast<double>(rate));
 
-        m_tokens -= static_cast<double>(bytes);
-        if (m_tokens < 0.0) {
-            double wait_sec = (-m_tokens) / static_cast<double>(rate);
-            lock.unlock();
-            auto sleep_ms = static_cast<int>(wait_sec * 1000.0);
-            for (int slept = 0; slept < sleep_ms && !stop_flag.load(); slept += 10) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(std::min(10, sleep_ms - slept)));
+        // Clamped emission interval & burst window (250ms or at least 64 KiB burst).
+        const double emission_sec = static_cast<double>(bytes) / static_cast<double>(rate);
+        const int64_t emission_ns = std::max<int64_t>(
+            1LL, static_cast<int64_t>(emission_sec * 1'000'000'000.0));
+        const int64_t min_burst_ns = static_cast<int64_t>(
+            (65536.0 / static_cast<double>(rate)) * 1'000'000'000.0);
+        const int64_t tau_ns = std::max<int64_t>(250'000'000LL, min_burst_ns);
+
+        while (!stop_flag.load(std::memory_order_acquire)) {
+            const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            int64_t prev = m_tat_ns.load(std::memory_order_relaxed);
+            const int64_t max_allowed_tat = now_ns + tau_ns;
+            if (prev > max_allowed_tat) {
+                const int64_t excess_ms = (prev - max_allowed_tat) / 1'000'000LL;
+                const int sleep_ms = static_cast<int>(std::clamp<int64_t>(excess_ms, 1LL, 25LL));
+                std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+                continue;
+            }
+            const int64_t base = (prev > now_ns) ? prev : now_ns;
+            const int64_t next = base + emission_ns;
+            if (m_tat_ns.compare_exchange_weak(
+                    prev, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                return;
             }
         }
     }
 
 private:
-    std::mutex m_mu;
-    std::chrono::steady_clock::time_point m_last_time{};
-    double m_tokens{0.0};
+    std::atomic<int64_t> m_tat_ns{0};
 };
 
 class HttpDownloadEngine {

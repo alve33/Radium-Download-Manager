@@ -9500,14 +9500,26 @@ bool TestTransferSpeedMeterComprehensive() {
     return true;
 }
 
-int main() {
+int main(int argc, char** argv) {
     int passed = 0;
-    
+    std::string filter;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--filter" && i + 1 < argc) {
+            filter = argv[++i];
+        } else if (arg.rfind("--filter=", 0) == 0) {
+            filter = arg.substr(9);
+        }
+    }
 
-    const int total = 90;
+    int total = 0;
 
     auto run = [&](int idx, const char* name, bool (*fn)()) {
-        std::cout << "[" << idx << "/" << total << "] Running " << name << "..." << std::endl;
+        if (!filter.empty() && std::string(name).find(filter) == std::string::npos) {
+            return;
+        }
+        ++total;
+        std::cout << "[" << idx << "] Running " << name << "..." << std::endl;
         if (fn()) {
             std::cout << "  -> PASS" << std::endl;
             ++passed;

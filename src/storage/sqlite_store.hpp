@@ -10,8 +10,24 @@
 #include "common/types.hpp"
 
 struct sqlite3;
+struct sqlite3_stmt;
 
 namespace radium {
+
+struct TaskProgressRecord {
+    std::string task_id;
+    TaskState state{TaskState::kQueued};
+    uint64_t downloaded_bytes{0};
+    uint64_t total_bytes{0};
+    bool range_supported{false};
+    std::vector<Segment> segments;
+    std::string error_code;
+    std::string error_message;
+    std::string part_path;
+    std::string file_name;
+    std::string etag;
+    std::string last_modified;
+};
 
 class SqliteStore {
 public:
@@ -25,6 +41,7 @@ public:
     void Close();
 
     Result<void> UpsertTask(const TaskModel& task);
+    Result<void> UpsertTasksBatch(const std::vector<TaskModel>& tasks);
     Result<void> UpdateTaskProgressAndSegments(
         const std::string& task_id,
         TaskState state,
@@ -38,10 +55,13 @@ public:
         const std::string& file_name = "",
         const std::string& etag = "",
         const std::string& last_modified = "");
+    Result<void> UpdateProgressBatch(const std::vector<TaskProgressRecord>& updates);
 
     Result<std::optional<TaskModel>> GetTask(const std::string& task_id);
     Result<std::vector<TaskModel>> ListTasks();
     Result<void> DeleteTask(const std::string& task_id);
+    Result<void> DeleteTasksBatch(const std::vector<std::string>& task_ids);
+    Result<void> CheckpointWalTruncate();
 
     // Crash recovery protocol: transitions stale DOWNLOADING/PROBING/MUXING tasks to PAUSED
     // and rolls back incomplete segment current_offset by 64 KiB safety margin.
@@ -55,11 +75,21 @@ public:
 
 private:
     Result<void> ExecSql(const std::string& sql);
+    void FinalizeCachedStatementsLocked();
+    Result<void> UpsertTaskNoTxLocked(const TaskModel& task);
+    Result<void> UpdateTaskProgressNoTxLocked(const TaskProgressRecord& rec);
+    Result<void> DeleteSegmentsNoTxLocked(const std::string& task_id);
     Result<std::vector<Segment>> LoadSegmentsLocked(const std::string& task_id);
+    Result<void> SaveSegmentsNoTxLocked(const std::string& task_id, const std::vector<Segment>& segments);
     Result<void> SaveSegmentsLocked(const std::string& task_id, const std::vector<Segment>& segments);
 
     mutable std::mutex m_mutex;
     sqlite3* m_db{nullptr};
+    sqlite3_stmt* m_stmt_upsert_task{nullptr};
+    sqlite3_stmt* m_stmt_del_segments{nullptr};
+    sqlite3_stmt* m_stmt_ins_segment{nullptr};
+    sqlite3_stmt* m_stmt_update_progress{nullptr};
+    sqlite3_stmt* m_stmt_delete_task{nullptr};
 };
 
 } // namespace radium

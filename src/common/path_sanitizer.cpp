@@ -79,7 +79,6 @@ std::string TaskTypeToString(TaskType t) {
         case TaskType::kRtsp: return "RTSP";
         case TaskType::kSiteGrabber: return "SITE_GRABBER";
         case TaskType::kMega: return "MEGA";
-        case TaskType::kTeraBox: return "TERABOX";
     }
     return "HTTP_FILE";
 }
@@ -93,7 +92,6 @@ TaskType TaskTypeFromString(const std::string& s) {
     if (s == "RTSP" || s == "RTSPS" || s == "MMS" || s == "RTMP") return TaskType::kRtsp;
     if (s == "SITE_GRABBER" || s == "CRAWLER") return TaskType::kSiteGrabber;
     if (s == "MEGA") return TaskType::kMega;
-    if (s == "TERABOX") return TaskType::kTeraBox;
     return TaskType::kHttpFile;
 }
 

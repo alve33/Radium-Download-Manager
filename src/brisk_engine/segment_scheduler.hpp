@@ -7,9 +7,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 #include "common/types.hpp"
 
@@ -25,14 +27,38 @@ struct LiveSegment {
     std::atomic<bool> receiving{false};
     std::atomic<uint64_t> owner_generation{0};
     std::chrono::steady_clock::time_point assigned_at{};
+    std::atomic<uint64_t> written_offset{0};
+    // Optional active HTTP Range upper bound ([req_start, request_end_hint]) so splits align
+    // to keep-alive boundaries without cancelling healthy HTTP streams (UINT64_MAX = unset).
+    std::atomic<uint64_t> request_end_hint{(std::numeric_limits<uint64_t>::max)()};
+    std::atomic<int64_t> last_data_steady_ms{0};
     // True while the current HTTP request still uses the pre-split end offset.
     // Prevents repeatedly shrinking one in-flight response before it observes
     // the first split and exits.
     std::atomic<bool> split_pending{false};
     mutable std::mutex write_mu;
+    std::vector<std::pair<uint64_t, uint64_t>> extra_written_ranges;
 
     LiveSegment(uint32_t id, uint64_t start, uint64_t curr, uint64_t end, bool comp = false)
-        : segment_id(id), start_offset(start), current_offset(curr), end_offset(end), completed(comp) {}
+        : segment_id(id),
+          start_offset(start),
+          current_offset(curr),
+          end_offset(end),
+          completed(comp),
+          written_offset(curr) {}
+
+    void SetRequestEndHint(uint64_t req_end) noexcept {
+        request_end_hint.store(req_end, std::memory_order_release);
+    }
+
+    void ClearRequestEndHint() noexcept {
+        request_end_hint.store((std::numeric_limits<uint64_t>::max)(), std::memory_order_release);
+    }
+
+    void TouchDataActivity(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+        last_data_steady_ms.store(ms, std::memory_order_release);
+    }
 
     Segment Snapshot() const {
         return Segment{
@@ -42,6 +68,13 @@ struct LiveSegment {
             end_offset.load(std::memory_order_relaxed),
             completed.load(std::memory_order_relaxed)
         };
+    }
+
+    Segment DurableSnapshot() const {
+        const uint64_t w = written_offset.load(std::memory_order_acquire);
+        const uint64_t e = end_offset.load(std::memory_order_acquire);
+        const bool comp = completed.load(std::memory_order_acquire) && (e < start_offset || w > e);
+        return Segment{segment_id, start_offset, w, e, comp};
     }
 };
 
@@ -69,8 +102,13 @@ public:
     bool RollbackUnstartedStolenSegment(uint32_t segment_id);
 
     std::vector<Segment> GetSnapshots() const;
+    std::vector<Segment> GetDurableSnapshots() const;
+    void MarkWritten(uint32_t segment_id, uint64_t offset, uint64_t length);
+    void RewindToWrittenOffsets();
     uint64_t TotalDownloadedBytes() const;
+    uint64_t TotalWrittenBytes() const;
     bool AllCompleted() const;
+    bool AllWrittenAndCompleted() const;
     size_t ActiveWorkerCount() const;
     bool CanSplitAnySegment() const;
     bool HasIncompleteUnassignedSegment() const;
@@ -78,6 +116,7 @@ public:
     // Event-driven worker wakeup & TTFB preemption (MDM planner.rs port)
     void NotifyAll();
     void WaitForWork(int timeout_ms, const std::function<bool()>& stop_pred) const;
+    void WaitForCompletionOrTick(int timeout_ms, const std::function<bool()>& stop_pred) const;
     void SetPreemptAfterMs(int64_t ms);
 
     // Concurrency and rate limiting management

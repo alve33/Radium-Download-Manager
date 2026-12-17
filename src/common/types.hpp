@@ -9,24 +9,7 @@
 #include <string>
 #include <vector>
 
-#ifndef WM_APP
-#define WM_APP 0x8000
-#endif
-
-#ifndef WM_RADIUM_TRAYICON
-// Primary Radium Custom Window Messages (RDM-21)
-constexpr unsigned int WM_RADIUM_TRAYICON                = WM_APP + 101;
-constexpr unsigned int WM_RADIUM_SHOW_NEW_DOWNLOAD       = WM_APP + 102;
-constexpr unsigned int WM_RADIUM_SELECT_TORRENT_METADATA = WM_APP + 103;
-constexpr unsigned int WM_RADIUM_PROBE_COMPLETE          = WM_APP + 104;
-constexpr unsigned int WM_RADIUM_TORRENT_FETCH_COMPLETE  = WM_APP + 105;
-constexpr unsigned int WM_RADIUM_SHOW_CONFLICT           = WM_APP + 106;
-constexpr unsigned int WM_RADIUM_TASK_NOTIFICATION       = WM_APP + 107;
-constexpr unsigned int WM_RADIUM_UPDATE_CHECK_COMPLETE   = WM_APP + 108;
-constexpr unsigned int WM_RADIUM_CHECK_FIRST_LAUNCH_ONBOARDING = WM_APP + 109;
-constexpr unsigned int WM_RADIUM_CONFLICT_COMMIT_COMPLETE = WM_APP + 110;
-constexpr uintptr_t    kCopyDataLaunchTarget             = 0x52414431; // 'RAD1'
-#endif
+#include "domain/errors.hpp"
 
 namespace radium {
 
@@ -39,8 +22,7 @@ enum class TaskType {
     kTorrent,
     kRtsp,
     kSiteGrabber,
-    kMega,
-    kTeraBox
+    kMega
 };
 
 enum class TaskState {
@@ -108,36 +90,6 @@ inline uint32_t TaskPriorityWeight(TaskPriority p) {
         default: return 2u;
     }
 }
-
-struct Error {
-    std::string code;
-    std::string message;
-    bool retryable{false};
-    bool user_action_resumable{false};
-};
-
-template <typename T>
-struct Result {
-    std::optional<T> value;
-    std::optional<Error> error;
-
-    bool ok() const { return !error.has_value(); }
-    static Result<T> Ok(T val) { return Result<T>{std::move(val), std::nullopt}; }
-    static Result<T> Err(std::string code, std::string msg, bool retryable = false, bool resumable = false) {
-        return Result<T>{std::nullopt, Error{std::move(code), std::move(msg), retryable, resumable}};
-    }
-};
-
-template <>
-struct Result<void> {
-    std::optional<Error> error;
-
-    bool ok() const { return !error.has_value(); }
-    static Result<void> Ok() { return Result<void>{std::nullopt}; }
-    static Result<void> Err(std::string code, std::string msg, bool retryable = false, bool resumable = false) {
-        return Result<void>{Error{std::move(code), std::move(msg), retryable, resumable}};
-    }
-};
 
 // ByteRange & Segment data model definitions
 struct Segment {

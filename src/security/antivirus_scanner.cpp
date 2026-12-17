@@ -37,11 +37,28 @@ Result<std::pair<int, std::string>> RunProcessCaptureOutput(
     }
     SetHandleInformation(hStdOutRead, HANDLE_FLAG_INHERIT, 0);
 
-    STARTUPINFOW si = {sizeof(si)};
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = hStdOutWrite;
-    si.hStdError = hStdOutWrite;
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.StartupInfo.hStdOutput = hStdOutWrite;
+    si.StartupInfo.hStdError = hStdOutWrite;
+
+    SIZE_T attr_list_size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_list_size);
+    std::vector<uint8_t> attr_buf(attr_list_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+    HANDLE inherit_handles[1] = {hStdOutWrite};
+    bool has_attr_list = false;
+    if (attr_list_size > 0 && InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_list_size)) {
+        if (UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                      inherit_handles, sizeof(inherit_handles), nullptr, nullptr)) {
+            si.lpAttributeList = attr_list;
+            has_attr_list = true;
+        } else {
+            DeleteProcThreadAttributeList(attr_list);
+        }
+    }
 
     PROCESS_INFORMATION pi = {0};
     std::vector<wchar_t> cmd_buf(command_line.begin(), command_line.end());
@@ -49,10 +66,14 @@ Result<std::pair<int, std::string>> RunProcessCaptureOutput(
 
     LPCWSTR app = application_name.empty() ? nullptr : application_name.c_str();
 
+    DWORD create_flags = CREATE_NO_WINDOW | (has_attr_list ? EXTENDED_STARTUPINFO_PRESENT : 0);
     BOOL ok = CreateProcessW(
         app, cmd_buf.data(), nullptr, nullptr, TRUE,
-        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        create_flags, nullptr, nullptr, &si.StartupInfo, &pi);
 
+    if (has_attr_list) {
+        DeleteProcThreadAttributeList(attr_list);
+    }
     CloseHandle(hStdOutWrite);
 
     if (!ok) {

@@ -369,7 +369,6 @@ void IpcServer::AcceptLoop() {
                 DWORD written = 0;
                 if (!WriteFile(clientPipe, &resp_len, sizeof(resp_len), &written, nullptr)) break;
                 if (!WriteFile(clientPipe, resp.data(), resp_len, &written, nullptr)) break;
-                FlushFileBuffers(clientPipe);
             }
             {
                 std::lock_guard<std::mutex> lk(m_clients_mutex);
@@ -894,7 +893,9 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         int64_t chunk_index = params["chunkIndex"].as_int64(-1);
         std::string data_b64 = params["dataBase64"].as_string();
 
-        std::shared_ptr<std::ofstream> stream;
+        // Decode Base64 payload outside m_staging_mutex so other IPC calls never stall on CPU work.
+        std::vector<uint8_t> decoded = Base64Decode(data_b64);
+
         uint64_t bytes_written_total = 0;
         {
             std::lock_guard<std::mutex> lk(m_staging_mutex);
@@ -913,7 +914,7 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
                 return MakeRpcResult(id, std::move(res)).dump();
             }
 
-            stream = it->second.file_stream;
+            auto stream = it->second.file_stream;
             if (!stream || !stream->is_open()) {
                 json::Value res = json::Object{};
                 res["received"] = false;
@@ -921,20 +922,8 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
                 return MakeRpcResult(id, std::move(res)).dump();
             }
 
-            std::vector<uint8_t> decoded = Base64Decode(data_b64);
             if (!decoded.empty()) {
                 stream->write(reinterpret_cast<const char*>(decoded.data()), decoded.size());
-                if (!stream->good()) {
-                    stream->close();
-                    std::error_code ec;
-                    std::filesystem::remove(it->second.staging_path, ec);
-                    m_staging_sessions.erase(it);
-                    json::Value res = json::Object{};
-                    res["received"] = false;
-                    res["error"] = "ERR_DISK_WRITE_FAILED";
-                    return MakeRpcResult(id, std::move(res)).dump();
-                }
-                stream->flush();
                 if (!stream->good()) {
                     stream->close();
                     std::error_code ec;

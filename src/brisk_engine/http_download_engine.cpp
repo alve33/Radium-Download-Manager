@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "brisk_engine/http_download_engine.hpp"
 
+#include "brisk_engine/async_part_writer.hpp"
 #include "brisk_engine/http_client.hpp"
 #include "common/crypto_utils.hpp"
 #include "common/logger.hpp"
@@ -32,138 +33,72 @@ namespace radium::brisk {
 
 namespace {
 
-// Cross-platform random-access .part file wrapper supporting concurrent thread writes at exact byte offsets
-class PlatformPartFile {
-public:
-    PlatformPartFile() = default;
-    ~PlatformPartFile() { Close(); }
-
-    bool Open(const std::filesystem::path& path) {
+bool IsPathOnFat32Volume(const std::filesystem::path& path) {
 #ifdef _WIN32
-        m_handle = CreateFileW(
-            path.wstring().c_str(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr,
-            OPEN_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL,
-            nullptr);
-        return m_handle != INVALID_HANDLE_VALUE;
-#else
-        m_fd = ::open(path.c_str(), O_CREAT | O_RDWR, 0644);
-        return m_fd >= 0;
-#endif
-    }
-
-    bool Truncate(uint64_t size) {
-#ifdef _WIN32
-        if (m_handle == INVALID_HANDLE_VALUE) return false;
-        // On Windows NTFS, setting EOF on non-sparse files synchronously zero-fills unallocated clusters,
-        // which introduces 300ms to 1500ms+ synchronous startup latency for multi-gigabyte downloads.
-        // Marking the file sparse enables instant logical EOF expansion (<1ms) without cluster zeroing.
-        DWORD bytes_returned = 0;
-        DeviceIoControl(m_handle, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &bytes_returned, nullptr);
-
-        LARGE_INTEGER li{};
-        li.QuadPart = static_cast<LONGLONG>(size);
-        if (!SetFilePointerEx(m_handle, li, nullptr, FILE_BEGIN)) return false;
-        return SetEndOfFile(m_handle) != 0;
-#else
-        if (m_fd < 0) return false;
-        return ::ftruncate(m_fd, static_cast<off_t>(size)) == 0;
-#endif
-    }
-
-    bool PWrite(const uint8_t* data, size_t len, uint64_t offset) {
-        constexpr size_t kWriteMax = 4ULL << 20; // WRITE_MAX = 4 MiB chunked writes
-        size_t pos = 0;
-        while (pos < len) {
-            size_t chunk = std::min(kWriteMax, len - pos);
-#ifdef _WIN32
-            if (m_handle == INVALID_HANDLE_VALUE) return false;
-            OVERLAPPED ov{};
-            uint64_t cur_off = offset + pos;
-            ov.Offset = static_cast<DWORD>(cur_off & 0xFFFFFFFFULL);
-            ov.OffsetHigh = static_cast<DWORD>((cur_off >> 32) & 0xFFFFFFFFULL);
-            DWORD written = 0;
-            if (!WriteFile(m_handle, data + pos, static_cast<DWORD>(chunk), &written, &ov) ||
-                written != static_cast<DWORD>(chunk)) {
-                return false;
-            }
-#else
-            if (m_fd < 0) return false;
-            ssize_t w = ::pwrite(m_fd, data + pos, chunk, static_cast<off_t>(offset + pos));
-            if (w != static_cast<ssize_t>(chunk)) return false;
-#endif
-            pos += chunk;
-        }
-        return true;
-    }
-
-    bool PRead(uint8_t* data, size_t len, uint64_t offset) const {
-#ifdef _WIN32
-        if (m_handle == INVALID_HANDLE_VALUE) return false;
-        OVERLAPPED ov{};
-        ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFULL);
-        ov.OffsetHigh = static_cast<DWORD>((offset >> 32) & 0xFFFFFFFFULL);
-        DWORD read_bytes = 0;
-        return ReadFile(m_handle, data, static_cast<DWORD>(len), &read_bytes, &ov) &&
-               read_bytes == static_cast<DWORD>(len);
-#else
-        if (m_fd < 0) return false;
-        ssize_t r = ::pread(m_fd, data, len, static_cast<off_t>(offset));
-        return r == static_cast<ssize_t>(len);
-#endif
-    }
-
-    bool IsFat32Volume() const {
-#ifdef _WIN32
-        if (m_handle == INVALID_HANDLE_VALUE) return false;
-        wchar_t fs_name[64]{};
-        if (GetVolumeInformationByHandleW(m_handle, nullptr, 0, nullptr, nullptr, nullptr, fs_name, 64)) {
+    wchar_t fs_name[64]{};
+    HANDLE h = CreateFileW(
+        path.wstring().c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        BOOL ok = GetVolumeInformationByHandleW(h, nullptr, 0, nullptr, nullptr, nullptr, fs_name, 64);
+        CloseHandle(h);
+        if (ok) {
             return _wcsicmp(fs_name, L"FAT32") == 0;
         }
+    }
+    std::wstring probe = path.has_parent_path() ? path.parent_path().wstring() : L".";
+    if (!probe.empty() && probe.back() != L'\\' && probe.back() != L'/') {
+        probe.push_back(L'\\');
+    }
+    wchar_t root_path[MAX_PATH]{};
+    if (GetVolumePathNameW(probe.c_str(), root_path, MAX_PATH) &&
+        GetVolumeInformationW(root_path, nullptr, 0, nullptr, nullptr, nullptr, fs_name, 64)) {
+        return _wcsicmp(fs_name, L"FAT32") == 0;
+    }
+#else
+    (void)path;
 #endif
+    return false;
+}
+
+bool ReadPartFileSlice(const std::filesystem::path& path, uint8_t* data, size_t len, uint64_t offset) {
+    if (!data || len == 0) {
+        return true;
+    }
+#ifdef _WIN32
+    HANDLE h = CreateFileW(
+        path.wstring().c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
         return false;
     }
-
-    void SyncAndClose() {
-#ifdef _WIN32
-        if (m_handle != INVALID_HANDLE_VALUE) {
-            FlushFileBuffers(m_handle);
-            CloseHandle(m_handle);
-            m_handle = INVALID_HANDLE_VALUE;
-        }
+    OVERLAPPED ov{};
+    ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFULL);
+    ov.OffsetHigh = static_cast<DWORD>((offset >> 32) & 0xFFFFFFFFULL);
+    DWORD read_bytes = 0;
+    const BOOL ok = ReadFile(h, data, static_cast<DWORD>(len), &read_bytes, &ov);
+    CloseHandle(h);
+    return ok && read_bytes == static_cast<DWORD>(len);
 #else
-        if (m_fd >= 0) {
-            ::fsync(m_fd);
-            ::close(m_fd);
-            m_fd = -1;
-        }
-#endif
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return false;
     }
-
-    void Close() {
-#ifdef _WIN32
-        if (m_handle != INVALID_HANDLE_VALUE) {
-            CloseHandle(m_handle);
-            m_handle = INVALID_HANDLE_VALUE;
-        }
-#else
-        if (m_fd >= 0) {
-            ::close(m_fd);
-            m_fd = -1;
-        }
+    ssize_t r = ::pread(fd, data, len, static_cast<off_t>(offset));
+    ::close(fd);
+    return r == static_cast<ssize_t>(len);
 #endif
-    }
-
-private:
-#ifdef _WIN32
-    HANDLE m_handle{INVALID_HANDLE_VALUE};
-#else
-    int m_fd{-1};
-#endif
-};
+}
 
 } // namespace
 
@@ -404,7 +339,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
     // SegmentScheduler upon response headers, streaming first segment bytes
     // without destroying the TCP/TLS connection.
     // -------------------------------------------------------------------------
-    PlatformPartFile part_file;
+    std::unique_ptr<AsyncPartWriter> part_writer;
     std::filesystem::path part_path;
     {
         std::error_code ec_part;
@@ -460,7 +395,6 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
     }
 
     // Shared state between Worker 0 and secondary workers
-    std::unique_ptr<SegmentScheduler> scheduler;
     std::shared_ptr<LiveSegment> seg0;
     bool is_segmented = false;
     std::atomic<bool> fatal_abort{false};
@@ -491,8 +425,20 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         max_conns = std::max<uint32_t>(1u, base_max_conns / 2);
     }
     std::atomic<uint64_t> link_peak_single_bps{0};
-    constexpr uint64_t kHoldMaxBytes = 256ULL << 20; // 256 MiB disk backpressure cap
-    std::atomic<uint64_t> held_write_bytes{0};
+    std::unique_ptr<SegmentScheduler> scheduler;
+
+    auto make_writer_config = [&]() {
+        AsyncPartWriterConfig wcfg;
+        wcfg.coalesce_bytes = 1048576; // 1 MiB coalesced sequential writes
+        wcfg.idle_flush_interval = std::chrono::milliseconds(200);
+        wcfg.budget = GlobalWriteBudget::Shared();
+        wcfg.on_written = [&scheduler](int seg_id, uint64_t offset, uint64_t len) {
+            if (scheduler && seg_id >= 0) {
+                scheduler->MarkWritten(static_cast<uint32_t>(seg_id), offset, len);
+            }
+        };
+        return wcfg;
+    };
 
     auto emit_segmented_progress_if_due = [&](bool force_first) {
         if (!on_progress || !scheduler) return;
@@ -500,7 +446,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         if (!plk.owns_lock()) return;
         auto now = std::chrono::steady_clock::now();
         auto diff_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_emit_tp).count();
-        if (!force_first && seg_first_progress_emitted && diff_ms < 100) {
+        if (!force_first && seg_first_progress_emitted && diff_ms < 250) {
             return;
         }
         uint64_t dl = scheduler->TotalDownloadedBytes();
@@ -603,10 +549,33 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                 uint64_t curr = seg->current_offset.load();
                 uint64_t end = seg->end_offset.load();
                 if (curr > end) {
+                    seg->ClearRequestEndHint();
                     seg->completed.store(true);
                     seg->active_worker.store(false);
+                    scheduler->NotifyAll();
                     break;
                 }
+
+                // Prism adaptive windowed range [4 MiB, 16 MiB] (~2s per request)
+                // Keeps TCP/TLS sockets in WinHTTP Keep-Alive pool and prevents split cancellations.
+                // Before the first speed measurement settles (cur_task_bps == 0), start at 16 MiB
+                // so initial equipartitioned requests are not fragmented into 4 MiB chunks.
+                constexpr uint64_t kMinWindowBytes = 4ULL * 1024ULL * 1024ULL;
+                constexpr uint64_t kMaxWindowBytes = 16ULL * 1024ULL * 1024ULL;
+                const uint64_t cur_task_bps = speed_meter.Current();
+                uint64_t window_bytes = kMaxWindowBytes;
+                if (cur_task_bps > 0) {
+                    const uint64_t active_w = std::max<uint64_t>(1ULL, scheduler->ActiveWorkerCount());
+                    const uint64_t per_worker_bps = cur_task_bps / active_w;
+                    window_bytes = std::clamp<uint64_t>(
+                        per_worker_bps * 2ULL, kMinWindowBytes, kMaxWindowBytes);
+                }
+                uint64_t req_end = end;
+                if (!disable_splitting.load() && (end - curr + 1ULL) > window_bytes) {
+                    const uint64_t aligned_len = (window_bytes + 4095ULL) & ~4095ULL;
+                    req_end = std::min<uint64_t>(end, curr + aligned_len - 1ULL);
+                }
+                seg->SetRequestEndHint(req_end);
 
                 std::atomic<bool> req_cancel{false};
                 bool server_ignored_range = false;
@@ -631,7 +600,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                 if (http_trace_enabled) {
                     EmitRuntimeTrace("{\"event\":\"request_start\",\"request_id\":" + std::to_string(trace_request_id) +
                         ",\"worker\":" + std::to_string(worker_idx) + ",\"segment\":" + std::to_string(seg->segment_id) +
-                        ",\"range_start\":" + std::to_string(curr) + ",\"range_end\":" + std::to_string(end) +
+                        ",\"range_start\":" + std::to_string(curr) + ",\"range_end\":" + std::to_string(req_end) +
                         ",\"elapsed_us\":" + std::to_string(TraceElapsedMicroseconds(engine_start_tp)) +
                         ",\"active_requests\":" + std::to_string(active_at_start) + "}");
                 }
@@ -640,7 +609,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                     task.url,
                     req_headers,
                     curr,
-                    end,
+                    req_end,
                     m_cfg.stall_timeout_ms,
                     m_cfg.allow_loopback_redirect,
                     req_cancel,
@@ -712,7 +681,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                         {
                             RuntimeTimedLock split_lock(seg->write_mu, "segment_write", "header_split_check",
                                 trace_request_id, worker_idx, seg->segment_id);
-                            if (seg->end_offset.load() == end) {
+                            if (seg->end_offset.load() >= req_end) {
                                 seg->split_pending.store(false);
                             }
                         }
@@ -721,6 +690,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                     [&](const uint8_t* data, size_t len) -> bool {
                         RuntimeDurationAccumulator callback_timer(callback_processing_us, http_trace_enabled);
                         seg->receiving.store(true, std::memory_order_relaxed);
+                        seg->TouchDataActivity();
                         client_bytes_received += static_cast<uint64_t>(len);
                         if (fatal_abort.load() || pause_requested.load() || cancel_requested.load() ||
                             seg->owner_generation.load(std::memory_order_acquire) != my_owner_gen) {
@@ -728,12 +698,6 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                                 (cancel_requested.load() ? "user_cancel" : "fatal_abort");
                             req_cancel.store(true);
                             return false;
-                        }
-
-                        // Bounded memory-to-disk backpressure (MDM HOLD_MAX = 256 MiB)
-                        while (held_write_bytes.load(std::memory_order_relaxed) >= kHoldMaxBytes &&
-                               !fatal_abort.load() && !pause_requested.load() && !cancel_requested.load()) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
                         }
 
                         const auto limiter_started = std::chrono::steady_clock::now();
@@ -747,7 +711,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                         uint64_t current_end = seg->end_offset.load();
                         if (write_pos > current_end) {
                             seg->completed.store(true);
-                            cancel_reason = current_end < end ? "range_split" : "segment_complete";
+                            cancel_reason = current_end < req_end ? "range_split" : "segment_complete";
                             req_cancel.store(true);
                             return false;
                         }
@@ -755,20 +719,38 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                         uint64_t max_writable = (current_end >= write_pos) ? (current_end - write_pos + 1) : 0;
                         if (max_writable == 0) {
                             seg->completed.store(true);
-                            cancel_reason = current_end < end ? "range_split" : "segment_complete";
+                            cancel_reason = current_end < req_end ? "range_split" : "segment_complete";
                             req_cancel.store(true);
                             return false;
                         }
                         size_t to_write = static_cast<size_t>(std::min<uint64_t>(static_cast<uint64_t>(len), max_writable));
 
+                        seg->current_offset.fetch_add(to_write);
+                        const bool hit_seg_end = (seg->current_offset.load() > current_end);
+                        const bool should_terminate_chunk = (to_write < len || hit_seg_end);
+                        if (should_terminate_chunk) {
+                            cancel_reason = (current_end < req_end) ? "range_split" : "segment_complete";
+                            if (hit_seg_end) {
+                                seg->completed.store(true);
+                            }
+                            req_cancel.store(true);
+                        }
+                        // Unlock segment write lock before enqueuing to AsyncPartWriter (64 MiB GlobalWriteBudget)
+                        write_lk.Unlock();
+
                         const auto file_write_start = http_trace_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                        held_write_bytes.fetch_add(to_write, std::memory_order_relaxed);
-                        const bool file_write_ok = part_file.PWrite(data, to_write, write_pos);
-                        held_write_bytes.fetch_sub(to_write, std::memory_order_relaxed);
-                        if (file_write_ok && !first_write_recorded.exchange(true)) {
+                        const bool enqueue_ok = part_writer &&
+                            part_writer->EnqueueWrite(
+                                static_cast<int>(seg->segment_id),
+                                write_pos,
+                                data,
+                                to_write,
+                                &cancel_requested,
+                                &pause_requested);
+                        if (enqueue_ok && !first_write_recorded.exchange(true)) {
                             diagnostics::StartupDiagnosticRecorder::Instance().RecordEvent(
-                                task.task_id, "First bytes written to disk",
-                                "Segment worker " + std::to_string(worker_idx) + " committed " + std::to_string(to_write) +
+                                task.task_id, "First bytes queued to writer",
+                                "Segment worker " + std::to_string(worker_idx) + " queued " + std::to_string(to_write) +
                                 " bytes at offset " + std::to_string(write_pos));
                         }
                         if (http_trace_enabled) {
@@ -779,29 +761,24 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                             file_write_max_duration_us = std::max(file_write_max_duration_us, write_us);
                             ++file_write_count;
                         }
-                        if (!file_write_ok) {
+                        if (!enqueue_ok) {
+                            if (pause_requested.load() || cancel_requested.load()) {
+                                cancel_reason = pause_requested.load() ? "user_pause" : "user_cancel";
+                                req_cancel.store(true);
+                                return false;
+                            }
                             std::lock_guard<std::mutex> lk(err_mu);
-                            fatal_error = Error{"ERR_DISK_FULL", "Disk write failed on segment", false, true};
+                            auto werr = part_writer ? part_writer->LastError() : Result<void>::Err("ERR_DISK_FULL", "AsyncPartWriter error");
+                            fatal_error = Error{werr.error ? werr.error->code : "ERR_DISK_FULL",
+                                                werr.error ? werr.error->message : "Disk write failed on segment", false, true};
                             fatal_abort.store(true);
+                            scheduler->NotifyAll();
                             req_cancel.store(true);
                             cancel_reason = "disk_write_error";
                             return false;
                         }
-
-                        seg->current_offset.fetch_add(to_write);
                         file_bytes_written += static_cast<uint64_t>(to_write);
 
-                        const bool should_terminate_chunk = (to_write < len || seg->current_offset.load() > seg->end_offset.load());
-                        if (should_terminate_chunk) {
-                            cancel_reason = seg->end_offset.load() < end ? "range_split" : "segment_complete";
-                            if (seg->current_offset.load() > seg->end_offset.load()) {
-                                seg->completed.store(true);
-                            }
-                            req_cancel.store(true);
-                        }
-
-                        // Unlock segment write lock before metrics/return
-                        write_lk.Unlock();
                         if (!should_terminate_chunk && client_bytes_received > 0) {
                             const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - request_start_tp).count();
@@ -858,6 +835,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                 }
 
                 if (seg->current_offset.load() > seg->end_offset.load()) {
+                    seg->ClearRequestEndHint();
                     seg->completed.store(true);
                     seg->active_worker.store(false);
                     scheduler->NotifyAll();
@@ -874,15 +852,18 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                 }
 
                 if (pause_requested.load() || cancel_requested.load() || fatal_abort.load()) {
+                    seg->ClearRequestEndHint();
                     seg->active_worker.store(false);
                     break;
                 }
 
                 if (server_ignored_range) {
+                    seg->ClearRequestEndHint();
                     if (!scheduler->RollbackUnstartedStolenSegment(seg->segment_id)) {
                         std::lock_guard<std::mutex> lk(err_mu);
                         fatal_error = Error{"ERR_HTTP_RANGE_PROTOCOL", "Server failed range check on active segment", false, false};
                         fatal_abort.store(true);
+                        scheduler->NotifyAll();
                     }
                     break;
                 }
@@ -967,9 +948,12 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                     }
 
                     int max_retries = is_server_overloaded ? 8 : m_cfg.max_retries_per_worker;
-                    uint32_t max_streak = is_server_overloaded ? 16 : 12;
+                    uint32_t max_streak = is_server_overloaded
+                        ? 24u
+                        : std::max<uint32_t>(24u, max_conns * 3u);
 
-                    if (!res.error->retryable || retries >= max_retries || fail_streak > max_streak) {
+                    if (!res.error->retryable || retries >= max_retries ||
+                        (fail_streak > max_streak && scheduler->GetMaxConnections() <= 1)) {
                         RADIUM_LOG_ERROR("BriskEngine", "Task " + task.task_id + " segment #" +
                             std::to_string(seg->segment_id) + " fatal error: " + res.error->code +
                             " (" + res.error->message + "), cancel_reason=" + cancel_reason +
@@ -1023,14 +1007,34 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
     bool single_stream_resuming = false;
     bool restart_from_zero = false;
 
+    auto stop_attempt_workers = [&]() {
+        if (!secondary_workers.empty()) {
+            fatal_abort.store(true);
+            if (scheduler) {
+                scheduler->NotifyAll();
+            }
+            for (auto& t : secondary_workers) {
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+            secondary_workers.clear();
+            fatal_abort.store(false);
+        }
+        seg0.reset();
+        scheduler.reset();
+        is_segmented = false;
+    };
+
     for (int initial_attempt = 1; initial_attempt <= kMaxInitialAttempts; ++initial_attempt) {
         captured_retry_after_sec = 0;
         restart_from_zero = false;
         std::atomic<bool> req_cancel{false};
 
         const bool has_strong_etag = (!task.etag.empty() && task.etag.rfind("W/", 0) != 0);
-        const uint64_t overlap_bytes = (is_resume && !has_strong_etag && resume_start >= 4096ULL) ? 4096ULL : 0ULL;
+        const uint64_t overlap_bytes = (!single_stream_resuming && is_resume && !has_strong_etag && resume_start >= 4096ULL) ? 4096ULL : 0ULL;
         uint64_t overlap_remaining = overlap_bytes;
+        uint32_t pending_secondary_workers = 0;
         std::vector<uint8_t> overlap_rx_buf;
 
         // Plain GET on fresh downloads (MDM download.rs / GD3 pattern); Range only on resume.
@@ -1262,15 +1266,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                     }
                 }
 
-                if (!part_file.Open(part_path)) {
-                    std::lock_guard<std::mutex> lk(err_mu);
-                    fatal_error = Error{"ERR_STORAGE_OPEN", "Failed to open part file: " + part_path.string(), false, false};
-                    fatal_abort.store(true);
-                    return HeaderAction::kAbort;
-                }
-
-                if (total_bytes > 4294967295ULL && part_file.IsFat32Volume()) {
-                    part_file.Close();
+                if (total_bytes > 4294967295ULL && IsPathOnFat32Volume(part_path)) {
                     std::lock_guard<std::mutex> lk(err_mu);
                     fatal_error = Error{"ERR_DISK_FAT32_LIMIT", "File exceeds FAT32 4 GiB - 1 maximum file size", false, false};
                     fatal_abort.store(true);
@@ -1285,24 +1281,27 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                     }
                 }
 
+                uint64_t prealloc_bytes = 0;
                 if (total_bytes > 0 && !single_stream_resuming) {
-                    diagnostics::StartupDiagnosticRecorder::Instance().RecordEvent(
-                        task.task_id, "Storage allocation begins", "Allocating " + std::to_string(total_bytes) + " bytes using sparse file optimization");
-                    auto alloc_t0 = std::chrono::steady_clock::now();
-                    if (!is_resume) {
-                        if (!part_file.Truncate(total_bytes)) {
-                            part_file.Close();
-                            std::lock_guard<std::mutex> lk(err_mu);
-                            fatal_error = Error{"ERR_DISK_FULL", "Failed to pre-allocate disk space", false, true};
-                            fatal_abort.store(true);
-                            return HeaderAction::kAbort;
-                        }
-                    } else {
-                        uint64_t actual_part_sz = std::filesystem::file_size(part_path, ec);
-                        if (actual_part_sz != total_bytes) {
-                            part_file.Truncate(total_bytes);
-                        }
+                    if (!is_resume || actual_part_bytes != total_bytes) {
+                        prealloc_bytes = total_bytes;
                     }
+                }
+                auto alloc_t0 = std::chrono::steady_clock::now();
+                if (prealloc_bytes > 0) {
+                    diagnostics::StartupDiagnosticRecorder::Instance().RecordEvent(
+                        task.task_id, "Storage allocation begins", "Allocating " + std::to_string(total_bytes) + " bytes using sparse async writer");
+                }
+                part_writer = std::make_unique<AsyncPartWriter>(make_writer_config());
+                auto open_res = part_writer->Open(part_path, prealloc_bytes);
+                if (!open_res.ok()) {
+                    part_writer.reset();
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    fatal_error = Error{"ERR_STORAGE_OPEN", open_res.error ? open_res.error->message : ("Failed to open part file: " + part_path.string()), false, false};
+                    fatal_abort.store(true);
+                    return HeaderAction::kAbort;
+                }
+                if (prealloc_bytes > 0) {
                     auto alloc_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - alloc_t0).count();
                     t_disk_alloc_ms.store(alloc_ms, std::memory_order_relaxed);
                     diagnostics::StartupDiagnosticRecorder::Instance().RecordEvent(
@@ -1314,12 +1313,17 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
 
                 if (range_supported && total_bytes > m_cfg.min_split_bytes && max_conns > 1) {
                     is_segmented = true;
+                    uint32_t initial_conns = max_conns;
+                    if (!is_resume) {
+                        if (total_bytes <= 512ULL * 1024ULL) initial_conns = 1u;
+                        else if (total_bytes <= 2ULL * 1024ULL * 1024ULL) initial_conns = std::min(max_conns, 2u);
+                    }
                     scheduler = std::make_unique<SegmentScheduler>(total_bytes, max_conns, m_cfg.min_split_bytes);
                     scheduler->SetPreemptAfterMs(std::max<int64_t>(1000, 4 * t_connect_ms.load(std::memory_order_relaxed)));
                     if (is_resume && !task.segments.empty()) {
                         scheduler->Initialize(task.segments);
                     } else {
-                        scheduler->InitializeEquipartition(max_conns);
+                        scheduler->InitializeEquipartition(initial_conns);
                     }
                     speed_meter.Reset(scheduler->TotalDownloadedBytes());
                     {
@@ -1330,7 +1334,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                     if (seg0) {
                         seg0->active_worker.store(true);
                     }
-                    task.status_detail = "Downloading (" + std::to_string(max_conns) + " connections)";
+                    task.status_detail = "Downloading (" + std::to_string(initial_conns) + " connections)";
                     task.segments = scheduler->GetSnapshots();
                     if (on_progress) {
                         EngineProgress ep;
@@ -1349,11 +1353,15 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                         on_progress(ep);
                     }
                     diagnostics::StartupDiagnosticRecorder::Instance().RecordEvent(
-                        task.task_id, "Worker initialization begins", "Spawning " + std::to_string(max_conns) + " download worker connections");
+                        task.task_id, "Worker initialization begins", "Spawning " + std::to_string(initial_conns) + " download worker connections");
 
-                    // Spawn secondary workers 1..max_conns-1
-                    for (uint32_t i = 1; i < max_conns; ++i) {
-                        secondary_workers.emplace_back(worker_fn, i);
+                    // Defer spawning secondary workers until resume overlap verification succeeds.
+                    if (overlap_remaining == 0) {
+                        for (uint32_t i = 1; i < initial_conns; ++i) {
+                            secondary_workers.emplace_back(worker_fn, i);
+                        }
+                    } else {
+                        pending_secondary_workers = initial_conns;
                     }
                 } else {
                     is_segmented = false;
@@ -1398,7 +1406,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                     len -= take;
                     if (overlap_remaining == 0) {
                         std::vector<uint8_t> disk_buf(overlap_bytes);
-                        if (!part_file.PRead(disk_buf.data(), overlap_bytes, resume_start - overlap_bytes) ||
+                        if (!ReadPartFileSlice(part_path, disk_buf.data(), overlap_bytes, resume_start - overlap_bytes) ||
                             disk_buf != overlap_rx_buf) {
                             RADIUM_LOG_WARN("HttpEngine", "Resume overlap verification failed; restarting from byte 0");
                             task.segments.clear();
@@ -1407,6 +1415,12 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                             restart_from_zero = true;
                             req_cancel.store(true);
                             return false;
+                        }
+                        if (pending_secondary_workers > 1 && is_segmented && scheduler) {
+                            for (uint32_t i = 1; i < pending_secondary_workers; ++i) {
+                                secondary_workers.emplace_back(worker_fn, i);
+                            }
+                            pending_secondary_workers = 0;
                         }
                     }
                     if (len == 0) return true;
@@ -1436,10 +1450,27 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                         return false;
                     }
                     size_t to_write = static_cast<size_t>(std::min<uint64_t>(static_cast<uint64_t>(len), max_writable));
-                    if (!part_file.PWrite(data, to_write, write_pos)) {
-                        std::lock_guard<std::mutex> lk(err_mu);
-                        fatal_error = Error{"ERR_DISK_FULL", "Disk write failed on Worker 0", false, true};
-                        fatal_abort.store(true);
+                    const uint32_t seg0_id = seg0->segment_id;
+                    seg0->TouchDataActivity();
+                    seg0->current_offset.fetch_add(to_write);
+                    const bool seg0_done = (seg0->current_offset.load() > current_end);
+                    if (seg0_done) {
+                        seg0->completed.store(true);
+                        seg0->active_worker.store(false);
+                        req_cancel.store(true);
+                    }
+                    write_lk.Unlock();
+
+                    if (!part_writer || !part_writer->EnqueueWrite(
+                            static_cast<int>(seg0_id), write_pos, data, to_write, &cancel_requested, &pause_requested)) {
+                        if (!pause_requested.load() && !cancel_requested.load()) {
+                            std::lock_guard<std::mutex> lk(err_mu);
+                            auto werr = part_writer ? part_writer->LastError() : Result<void>::Err("ERR_DISK_FULL", "Disk write failed on Worker 0");
+                            fatal_error = Error{werr.error ? werr.error->code : "ERR_DISK_FULL",
+                                                werr.error ? werr.error->message : "Disk write failed on Worker 0", false, true};
+                            fatal_abort.store(true);
+                            if (scheduler) scheduler->NotifyAll();
+                        }
                         req_cancel.store(true);
                         return false;
                     }
@@ -1456,28 +1487,26 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                             " t_connect_ms=" + std::to_string(t_connect_ms.load(std::memory_order_relaxed)) +
                             " t_first_byte_ms=" + std::to_string(first_byte_ms));
                         diagnostics::StartupDiagnosticRecorder::Instance().RecordEvent(
-                            task.task_id, "First bytes written to disk",
-                            "Worker 0 committed " + std::to_string(to_write) + " bytes at offset " + std::to_string(write_pos) +
+                            task.task_id, "First bytes queued to writer",
+                            "Worker 0 queued " + std::to_string(to_write) + " bytes at offset " + std::to_string(write_pos) +
                             " (t_first_byte_ms=" + std::to_string(first_byte_ms) + ")");
                     }
-                    seg0->current_offset.fetch_add(to_write);
-                    const bool seg0_done = (seg0->current_offset.load() > seg0->end_offset.load());
-                    if (seg0_done) {
-                        seg0->completed.store(true);
-                        seg0->active_worker.store(false);
-                        req_cancel.store(true);
-                    }
-                    write_lk.Unlock();
                     emit_segmented_progress_if_due(is_first_w0);
                     if (seg0_done) {
+                        if (scheduler) scheduler->NotifyAll();
                         return false;
                     }
                 } else {
                     bool is_first_single = false;
-                    if (!part_file.PWrite(data, len, single_stream_written)) {
-                        std::lock_guard<std::mutex> lk(err_mu);
-                        fatal_error = Error{"ERR_DISK_FULL", "Disk write failed in single stream", false, true};
-                        fatal_abort.store(true);
+                    if (!part_writer || !part_writer->EnqueueWrite(
+                            0, single_stream_written, data, len, &cancel_requested, &pause_requested)) {
+                        if (!pause_requested.load() && !cancel_requested.load()) {
+                            std::lock_guard<std::mutex> lk(err_mu);
+                            auto werr = part_writer ? part_writer->LastError() : Result<void>::Err("ERR_DISK_FULL", "Disk write failed in single stream");
+                            fatal_error = Error{werr.error ? werr.error->code : "ERR_DISK_FULL",
+                                                werr.error ? werr.error->message : "Disk write failed in single stream", false, true};
+                            fatal_abort.store(true);
+                        }
                         req_cancel.store(true);
                         return false;
                     }
@@ -1493,8 +1522,8 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                             " t_connect_ms=" + std::to_string(t_connect_ms.load(std::memory_order_relaxed)) +
                             " t_first_byte_ms=" + std::to_string(first_byte_ms));
                         diagnostics::StartupDiagnosticRecorder::Instance().RecordEvent(
-                            task.task_id, "First bytes written to disk",
-                            "Single stream committed " + std::to_string(len) + " bytes at offset " + std::to_string(single_stream_written) +
+                            task.task_id, "First bytes queued to writer",
+                            "Single stream queued " + std::to_string(len) + " bytes at offset " + std::to_string(single_stream_written) +
                             " (t_first_byte_ms=" + std::to_string(first_byte_ms) + ")");
                     }
                     single_stream_written += len;
@@ -1502,7 +1531,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
 
                     auto now = std::chrono::steady_clock::now();
                     auto diff_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_emit_tp).count();
-                    if ((is_first_single || diff_ms >= 100) && on_progress) {
+                    if ((is_first_single || diff_ms >= 250) && on_progress) {
                         single_stream_speed = speed_meter.Update(single_stream_written, now);
                         last_emit_tp = now;
 
@@ -1528,7 +1557,11 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
             m_cfg.net_opts);
 
         if (restart_from_zero && initial_attempt < kMaxInitialAttempts) {
-            part_file.Close();
+            stop_attempt_workers();
+            if (part_writer) {
+                part_writer->Discard();
+                part_writer.reset();
+            }
             req_headers.erase("If-Range");
             is_resume = false;
             single_stream_resuming = false;
@@ -1544,7 +1577,11 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         if (captured_retry_after_sec > 0 ||
             (!initial_res.ok() && initial_res.error &&
              (initial_res.error->code == "ERR_HTTP_429_RATE_LIMITED" || initial_res.error->code == "ERR_HTTP_5XX_TRANSIENT"))) {
-            part_file.Close();
+            stop_attempt_workers();
+            if (part_writer) {
+                part_writer->Discard();
+                part_writer.reset();
+            }
             if (captured_retry_after_sec > 30) {
                 RADIUM_LOG_WARN("HttpEngine", "Task " + task.task_id + ": Initial request received HTTP " +
                     (initial_res.error ? initial_res.error->code : "429") + " with Retry-After: " + std::to_string(captured_retry_after_sec) + "s > 30s");
@@ -1571,7 +1608,14 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         bool retryable_net_err = (!initial_res.ok() && initial_res.error && initial_res.error->retryable);
         if (!is_segmented && !fatal_abort.load() && !pause_requested.load() && !cancel_requested.load() &&
             initial_attempt < kMaxInitialAttempts && (single_stream_incomplete || retryable_net_err)) {
-            part_file.Close();
+            if (part_writer) {
+                if (single_stream_written > 0 && task.range_supported) {
+                    (void)part_writer->Close(false, 0);
+                } else {
+                    part_writer->Discard();
+                }
+                part_writer.reset();
+            }
             if (single_stream_written > 0 && task.range_supported) {
                 single_stream_resuming = true;
                 if (!task.etag.empty() && task.etag.rfind("W/", 0) != 0) {
@@ -1612,10 +1656,12 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
             secondary_workers.emplace_back(worker_fn, 0);
         }
         uint64_t current_speed = speed_meter.Current();
-        uint32_t spawned = max_conns;
+        uint32_t spawned = static_cast<uint32_t>(secondary_workers.size() + 1);
 
         while (!scheduler->AllCompleted() && !fatal_abort.load() && !pause_requested.load() && !cancel_requested.load()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            scheduler->WaitForCompletionOrTick(200, [&]() {
+                return fatal_abort.load() || pause_requested.load() || cancel_requested.load();
+            });
             auto now = std::chrono::steady_clock::now();
             const int live_prio = task_priority ? task_priority->load(std::memory_order_relaxed) : initial_prio;
             const uint32_t prio_max_conns = (live_prio == static_cast<int>(TaskPriority::kLow))
@@ -1632,7 +1678,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
 
             std::unique_lock<std::mutex> plk(progress_mu);
             auto diff_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_emit_tp).count();
-            if (diff_ms >= 100) {
+            if (diff_ms >= 250) {
                 uint64_t dl = scheduler->TotalDownloadedBytes();
                 task.downloaded_bytes = dl;
                 task.segments = scheduler->GetSnapshots();
@@ -1664,11 +1710,45 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
             if (t.joinable()) t.join();
         }
 
-        part_file.SyncAndClose();
-        task.downloaded_bytes = scheduler->TotalDownloadedBytes();
-        task.segments = scheduler->GetSnapshots();
+        if (part_writer) {
+            if (cancel_requested.load()) {
+                part_writer->Discard();
+            } else {
+                const bool complete_ok = !fatal_abort.load() && !pause_requested.load() && scheduler->AllCompleted();
+                auto close_res = part_writer->Close(complete_ok, complete_ok ? task.total_bytes : 0);
+                if (!close_res.ok() && !fatal_abort.load() && !pause_requested.load()) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    fatal_error = Error{close_res.error ? close_res.error->code : "ERR_IO_SYNC_FAILED",
+                                        close_res.error ? close_res.error->message : "Failed to flush/close part file",
+                                        false, true};
+                    fatal_abort.store(true);
+                }
+                if (!complete_ok) {
+                    scheduler->RewindToWrittenOffsets();
+                }
+            }
+            part_writer.reset();
+        }
+        task.downloaded_bytes = scheduler->TotalWrittenBytes();
+        task.segments = scheduler->GetDurableSnapshots();
     } else {
-        part_file.SyncAndClose();
+        if (part_writer) {
+            if (cancel_requested.load()) {
+                part_writer->Discard();
+            } else {
+                const bool complete_ok = !fatal_abort.load() && !pause_requested.load() && initial_res.ok() &&
+                    (task.total_bytes == 0 || single_stream_written >= task.total_bytes);
+                auto close_res = part_writer->Close(complete_ok, complete_ok ? single_stream_written : 0);
+                if (!close_res.ok() && !fatal_abort.load() && !pause_requested.load()) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    fatal_error = Error{close_res.error ? close_res.error->code : "ERR_IO_SYNC_FAILED",
+                                        close_res.error ? close_res.error->message : "Failed to flush/close part file",
+                                        false, true};
+                    fatal_abort.store(true);
+                }
+            }
+            part_writer.reset();
+        }
         if (pause_requested.load()) {
             if (single_stream_written > 0 && task.total_bytes > 0 && task.range_supported) {
                 task.segments = { Segment{0, 0, single_stream_written, task.total_bytes - 1, false} };

@@ -25,7 +25,7 @@ public:
 
     static constexpr double kSpeedTauSec = 3.0;
     static constexpr double kStillTimeoutSec = 5.0;
-    static constexpr double kShownEverySec = 0.5;
+    static constexpr double kShownEverySec = 0.25;
     static constexpr auto kMinSampleInterval = std::chrono::milliseconds(50);
 
     static double Average(double avg, uint64_t bytes, double dt_sec, double tau_sec = kSpeedTauSec) noexcept {
@@ -119,7 +119,9 @@ public:
             m_moved_time = now;
         } else if (std::chrono::duration<double>(now - m_moved_time).count() >= kStillTimeoutSec) {
             m_avg = 0.0;
+            m_weight = 0.0;
             m_shown = 0.0;
+            m_tick.reset();
         }
 
         UpdateShownTickUnlocked(now);
@@ -179,7 +181,9 @@ public:
             m_moved_time = now;
         } else if (std::chrono::duration<double>(now - m_moved_time).count() >= kStillTimeoutSec) {
             m_avg = 0.0;
+            m_weight = 0.0;
             m_shown = 0.0;
+            m_tick.reset();
         }
 
         UpdateShownTickUnlocked(now);

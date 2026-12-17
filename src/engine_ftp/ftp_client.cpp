@@ -370,6 +370,25 @@ public:
 #endif
     }
 
+    int WaitReadable(int timeout_ms) const {
+        if (m_tls && !m_plain_buf.empty()) {
+            return 1;
+        }
+        SOCKET raw = m_sock.Get();
+        if (raw == INVALID_SOCKET) return -1;
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(raw, &fds);
+        timeval tv{};
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+#ifdef _WIN32
+        return select(0, &fds, nullptr, nullptr, &tv);
+#else
+        return select(raw + 1, &fds, nullptr, nullptr, &tv);
+#endif
+    }
+
     int Recv(char* out, size_t cap) {
         if (!m_tls) {
             return recv(m_sock.Get(), out, static_cast<int>(cap), 0);
@@ -575,6 +594,10 @@ Result<FtpUrl> FtpUrl::Parse(std::string_view url_str) {
 
     if (out.host.empty()) {
         return Result<FtpUrl>::Err("ERR_INVALID_FTP_HOST", "Missing FTP host in URL");
+    }
+    if (out.host.find('\r') != std::string::npos || out.host.find('\n') != std::string::npos || out.host.find('\0') != std::string::npos ||
+        out.remote_path.find('\r') != std::string::npos || out.remote_path.find('\n') != std::string::npos || out.remote_path.find('\0') != std::string::npos) {
+        return Result<FtpUrl>::Err("ERR_FTP_INVALID_URL", "CRLF or null injection detected in FTP URL");
     }
 
     // Extract filename
@@ -847,9 +870,39 @@ Result<uint64_t> FtpClient::DownloadFile(
     radium::TransferSpeedMeter ftp_speed_meter;
     ftp_speed_meter.Reset(total_written, start_time);
     auto last_calc = start_time;
+    auto last_data_tp = start_time;
     auto task_limiter = std::make_shared<brisk::TokenBucketLimiter>();
 
     while (!pause_requested.load() && !cancel_requested.load()) {
+        int ready = data_sock.WaitReadable(100);
+        if (ready == 0) {
+            auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_data_tp).count() >= 30000) {
+                ofs.close();
+                data_sock.Close();
+                SendFtpCommand(ctrl, "ABOR");
+                SendFtpCommand(ctrl, "QUIT");
+                return Result<uint64_t>::Err("ERR_FTP_TIMEOUT", "FTP data connection timed out");
+            }
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_calc).count() >= 250 && on_progress) {
+                uint64_t speed = ftp_speed_meter.Update(total_written, now);
+                last_calc = now;
+                FtpProgress prog;
+                prog.downloaded_bytes = total_written;
+                prog.total_bytes = total_size;
+                prog.speed_bps = speed;
+                prog.status_detail = "Downloading via FTP";
+                on_progress(prog);
+            }
+            continue;
+        }
+        if (ready < 0) {
+            ofs.close();
+            data_sock.Close();
+            SendFtpCommand(ctrl, "ABOR");
+            SendFtpCommand(ctrl, "QUIT");
+            return Result<uint64_t>::Err("ERR_FTP_TRANSFER", "FTP select error on data connection");
+        }
         int n = data_sock.Recv(buf.data(), buf.size());
         if (n < 0) {
             ofs.close();
@@ -861,6 +914,7 @@ Result<uint64_t> FtpClient::DownloadFile(
         if (n == 0) {
             break; // EOF
         }
+        last_data_tp = std::chrono::steady_clock::now();
 
         // Dual token bucket rate limiting (per-task cap and aggregate global cap)
         if (task_speed_limit_bps.load(std::memory_order_relaxed) > 0) {

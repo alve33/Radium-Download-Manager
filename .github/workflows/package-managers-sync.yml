@@ -1,0 +1,124 @@
+name: Sync Scoop Bucket & WinGet Manifests
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading 'v' (e.g. 1.0.0)"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-release:
+    name: Resolve Release Version & Hashes
+    runs-on: ubuntu-latest
+    if: ${{ !github.event.release.prerelease && !github.event.release.draft }}
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      x64_zip_sha256: ${{ steps.meta.outputs.x64_zip_sha256 }}
+      arm64_zip_sha256: ${{ steps.meta.outputs.arm64_zip_sha256 }}
+    steps:
+      - name: Compute Version and ZIP SHA-256 Hashes
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            VER="${{ github.event.inputs.version }}"
+          else
+            VER="${{ github.event.release.tag_name }}"
+            VER="${VER#v}"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+          X64_URL="https://github.com/${{ github.repository }}/releases/download/v${VER}/Radium-v${VER}-Windows-x64-Full.zip"
+          ARM64_URL="https://github.com/${{ github.repository }}/releases/download/v${VER}/Radium-v${VER}-Windows-ARM64-Full.zip"
+
+          curl -fsSL "$X64_URL" -o x64.zip
+          curl -fsSL "$ARM64_URL" -o arm64.zip
+
+          X64_SHA=$(sha256sum x64.zip | awk '{print $1}')
+          ARM64_SHA=$(sha256sum arm64.zip | awk '{print $1}')
+
+          echo "x64_zip_sha256=$X64_SHA" >> "$GITHUB_OUTPUT"
+          echo "arm64_zip_sha256=$ARM64_SHA" >> "$GITHUB_OUTPUT"
+
+  update-scoop-bucket:
+    name: Update alve33/scoop-bucket
+    needs: resolve-release
+    runs-on: ubuntu-latest
+    if: ${{ secrets.WINGET_TOKEN != '' }}
+    steps:
+      - name: Checkout alve33/scoop-bucket
+        uses: actions/checkout@v4
+        with:
+          repository: alve33/scoop-bucket
+          token: ${{ secrets.WINGET_TOKEN }}
+
+      - name: Update bucket/radium.json
+        env:
+          VER: ${{ needs.resolve-release.outputs.version }}
+          X64_SHA: ${{ needs.resolve-release.outputs.x64_zip_sha256 }}
+          ARM64_SHA: ${{ needs.resolve-release.outputs.arm64_zip_sha256 }}
+          REPO: ${{ github.repository }}
+        run: |
+          jq --arg ver "$VER" \
+             --arg x64_url "https://github.com/${REPO}/releases/download/v${VER}/Radium-v${VER}-Windows-x64-Full.zip" \
+             --arg x64_sha "$X64_SHA" \
+             --arg arm64_url "https://github.com/${REPO}/releases/download/v${VER}/Radium-v${VER}-Windows-ARM64-Full.zip" \
+             --arg arm64_sha "$ARM64_SHA" \
+             '.version = $ver
+              | .architecture."64bit".url = $x64_url
+              | .architecture."64bit".hash = $x64_sha
+              | .architecture.arm64.url = $arm64_url
+              | .architecture.arm64.hash = $arm64_sha' \
+             bucket/radium.json > bucket/radium.json.tmp
+          mv bucket/radium.json.tmp bucket/radium.json
+
+      - name: Commit & Push Scoop Manifest
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet bucket/radium.json; then
+            echo "Scoop manifest already up to date."
+            exit 0
+          fi
+          git add bucket/radium.json
+          git commit -m "radium: Update to version ${{ needs.resolve-release.outputs.version }}"
+          git push
+
+  update-winget-pkgs:
+    name: Update alve33/winget-pkgs & Open PR via wingetcreate
+    needs: resolve-release
+    runs-on: windows-latest
+    if: ${{ secrets.WINGET_TOKEN != '' }}
+    steps:
+      - name: Sync Fork Master with microsoft/winget-pkgs
+        env:
+          GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          gh repo sync alve33/winget-pkgs -b master
+
+      - name: Download wingetcreate
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://aka.ms/wingetcreate/latest" -OutFile "wingetcreate.exe"
+
+      - name: Update Manifest & Submit PR to microsoft/winget-pkgs
+        shell: pwsh
+        env:
+          VER: ${{ needs.resolve-release.outputs.version }}
+          REPO: ${{ github.repository }}
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          $x64Url = "https://github.com/$env:REPO/releases/download/v$env:VER/Radium-Setup-x64-$env:VER.exe"
+          $arm64Url = "https://github.com/$env:REPO/releases/download/v$env:VER/Radium-Setup-ARM64-$env:VER.exe"
+          .\wingetcreate.exe update Radium.RadiumDownloadManager `
+            --version $env:VER `
+            --urls $x64Url $arm64Url `
+            --token $env:WINGET_TOKEN `
+            --submit

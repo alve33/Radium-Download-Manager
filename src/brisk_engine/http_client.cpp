@@ -968,10 +968,11 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
         if (!hSession) {
             return Result<HttpResponseMeta>::Err("ERR_NET_INIT", "WinHttpOpen failed", true);
         }
-        int resolve_timeout = std::clamp(timeout_ms, 2000, 15000);
-        int connect_timeout = std::clamp(timeout_ms, 3000, 20000);
-        int send_timeout = std::clamp(timeout_ms, 3000, 30000);
-        int recv_timeout = std::clamp(timeout_ms, 1000, 60000);
+        int resolve_timeout = std::clamp(timeout_ms * 3, 10000, 30000);
+        int connect_timeout = std::clamp(timeout_ms * 4, 15000, 30000);
+        int send_timeout = std::clamp(timeout_ms * 4, 15000, 30000);
+        int recv_timeout = std::clamp(timeout_ms * 4, 10000, 60000);
+        int header_timeout = std::clamp(timeout_ms * 5, 20000, 60000);
 
         std::wstring whost = Utf8ToWide(pu.host);
         HINTERNET hConnect = WinHttpConnect(hSession, whost.c_str(), pu.port, 0);
@@ -1030,11 +1031,13 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
                     cleanup_winhttp();
                     return Result<bool>::Err("ERR_CANCELED", "Transfer canceled");
                 }
-                if (std::chrono::steady_clock::now() >= deadline) {
+                auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
                     cleanup_winhttp();
                     return Result<bool>::Err("ERR_NET_TIMEOUT", "WinHTTP async operation timed out", true, true);
                 }
-                WaitForSingleObject(async_ctx->hComplete, 25);
+                DWORD rem_ms = static_cast<DWORD>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+                WaitForSingleObject(async_ctx->hComplete, std::min<DWORD>(rem_ms, 50));
             }
             DWORD err_code = async_ctx->async_error.load(std::memory_order_acquire);
             if (err_code != 0) {
@@ -1043,7 +1046,7 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
             return Result<bool>::Ok(true);
         };
 
-        WinHttpSetTimeouts(hRequest, resolve_timeout, connect_timeout, send_timeout, recv_timeout);
+        WinHttpSetTimeouts(hRequest, resolve_timeout, connect_timeout, send_timeout, header_timeout);
 
         // Disable automatic WinHTTP redirects so Radium's SSRF redirect guard inspects every hop
         DWORD disable_redirects = WINHTTP_DISABLE_REDIRECTS;
@@ -1076,6 +1079,14 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
         // Optimize TCP read buffer for high-speed segmented downloading
         DWORD read_buf_size = 524288; // 512 KiB socket read buffer
         WinHttpSetOption(hRequest, WINHTTP_OPTION_READ_BUFFER_SIZE, &read_buf_size, sizeof(read_buf_size));
+#if defined(WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL)
+        if (range_start.has_value()) {
+            // Force HTTP/1.1 per-connection TCP sockets for ranged segment workers
+            // so multiple workers do not multiplex onto a single HTTP/2 connection.
+            DWORD http_proto = 0;
+            WinHttpSetOption(hRequest, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http_proto, sizeof(http_proto));
+        }
+#endif
 
         if (net_opts.enable_integrated_auth) {
             DWORD autologon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_MEDIUM;
@@ -1100,7 +1111,8 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
                 continue; // Prevent CRLF header injection (SEC-04)
             }
             std::string kl = ToLower(k);
-            if (kl == "range" || kl == "host" || kl == "connection") continue;
+            if (kl == "range" || kl == "host" || kl == "connection" ||
+                (range_start.has_value() && kl == "accept-encoding")) continue;
             if (kl == "content-type") has_content_type = true;
             hdr_stream << k << ": " << v << "\r\n";
         }
@@ -1180,7 +1192,7 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
         async_ctx->async_error.store(0, std::memory_order_release);
         BOOL response_ok = WinHttpReceiveResponse(hRequest, nullptr);
         if (response_ok) {
-            auto wres = wait_async_step(async_ctx->headers_done, recv_timeout);
+            auto wres = wait_async_step(async_ctx->headers_done, header_timeout);
             if (!wres.ok()) {
                 if (wres.error->code == "ERR_CANCELED") return Result<HttpResponseMeta>::Err("ERR_CANCELED", "Transfer canceled");
                 DWORD e = async_ctx->async_error.load();
@@ -1331,6 +1343,7 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
                 return Result<HttpResponseMeta>::Err("ERR_CONSUMER_ABORTED", "Chunk consumer returned false");
             }
         }
+        WinHttpSetTimeouts(hRequest, resolve_timeout, connect_timeout, send_timeout, recv_timeout);
         constexpr size_t kSocketBufSize = 524288;
         auto rbuf = std::make_unique<uint8_t[]>(kSocketBufSize);
         auto first_body_byte_start = std::chrono::steady_clock::now();
@@ -1517,7 +1530,8 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
                 continue;
             }
             if (ToLower(k) == "user-agent") has_ua = true;
-            if (ToLower(k) == "range" || ToLower(k) == "host" || ToLower(k) == "connection") continue;
+            if (ToLower(k) == "range" || ToLower(k) == "host" || ToLower(k) == "connection" ||
+                (range_start.has_value() && ToLower(k) == "accept-encoding")) continue;
             req << k << ": " << v << "\r\n";
         }
         if (!has_ua) {

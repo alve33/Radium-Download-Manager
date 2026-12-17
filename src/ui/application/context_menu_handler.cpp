@@ -1,0 +1,593 @@
+// SPDX-License-Identifier: Apache-2.0
+#ifdef _WIN32
+#include "ui/win32_main_window.hpp"
+#include "ui/design/win32_theme_helpers.hpp"
+#include "ui/localization.hpp"
+#include "ui/render_cache.hpp"
+#include "ui/startup_log_dialog.hpp"
+#include "ui/extension_setup_dialog.hpp"
+#include "security/admin_check.hpp"
+#include "common/startup_diagnostic.hpp"
+#include "brisk_engine/http_client.hpp"
+#include "common/central_config.hpp"
+#include "common/crypto_utils.hpp"
+#include "common/json_mini.hpp"
+#include "common/logger.hpp"
+#include "common/path_sanitizer.hpp"
+#include "common/semver.hpp"
+#include "common/version.hpp"
+#include "core/extension_installer.hpp"
+#include "core/update_manager.hpp"
+#include "platform/windows_integrations.hpp"
+#include "storage/import_export.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
+#include <deque>
+#include <fstream>
+#include <iomanip>
+#include <regex>
+#include <sstream>
+#include <thread>
+
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <commdlg.h>
+#include <dwmapi.h>
+#include <objidl.h>
+#include <gdiplus.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <winreg.h>
+#include <uiautomation.h>
+
+#include "ui/application/context_menu_handler.hpp"
+#include "ui/application/win32_window_context.hpp"
+#include "ui/controls/custom_controls.hpp"
+#include "ui/dialogs/new_download_dialog.hpp"
+#include "ui/dialogs/add_torrent_dialog.hpp"
+
+namespace radium::ui {
+
+void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel> sel_task) {
+    if (!ctx || !ctx->view || !ctx->controller) return;
+    const bool has_sel = sel_task.has_value();
+    const std::string sel = has_sel ? sel_task->task_id : "";
+            if (cmd == IDM_CTX_START) ctx->view->ActionStartSelected();
+            else if (cmd == IDM_CTX_PAUSE) ctx->view->ActionPauseSelected();
+            else if (cmd == IDM_CTX_RESUME) ctx->view->ActionResumeSelected();
+            else if (cmd == IDM_CTX_RETRY) ctx->view->ActionRetrySelected();
+            else if (cmd == IDM_CTX_CANCEL) ctx->view->ActionCancelSelected();
+            else if (cmd == IDM_CTX_OPEN_FILE) ctx->view->ActionOpenCompletedFile(false);
+            else if (cmd == IDM_CTX_OPEN_FOLDER) ctx->view->ActionOpenDestinationFolder(false);
+            else if (cmd == IDM_CTX_PRIORITY_HIGH || cmd == IDM_CTX_PRIORITY_NORMAL || cmd == IDM_CTX_PRIORITY_LOW) {
+                if (has_sel) {
+                    TaskPriority new_prio = TaskPriority::kNormal;
+                    if (cmd == IDM_CTX_PRIORITY_HIGH) new_prio = TaskPriority::kHigh;
+                    else if (cmd == IDM_CTX_PRIORITY_LOW) new_prio = TaskPriority::kLow;
+                    auto r = ctx->controller->SetTaskPriority(sel, new_prio);
+                    if (r.ok()) {
+                        ctx->view->SetFeedbackMessage("Priority set to " + TaskPriorityDisplayName(new_prio));
+                    } else {
+                        MessageBoxW(hwnd, Utf8ToW(r.error->message).c_str(), L"Set Priority Failed", MB_OK | MB_ICONWARNING);
+                    }
+                }
+            }
+            else if (cmd == IDM_CTX_RENAME) {
+                if (has_sel) {
+                    std::wstring new_name;
+                    if (ShowSimpleInputDialogWin32(hwnd, L"Rename Download", L"Enter new file name:", Utf8ToW(sel_task->file_name), new_name)) {
+                        std::string clean_name = PathSanitizer::SanitizeFileName(WToUtf8(new_name));
+                        if (!clean_name.empty()) {
+                            std::filesystem::path old_p = std::filesystem::path(sel_task->save_dir) / sel_task->file_name;
+                            std::filesystem::path new_p = std::filesystem::path(sel_task->save_dir) / clean_name;
+                            std::error_code ec;
+                            if (std::filesystem::exists(old_p, ec)) {
+                                std::filesystem::rename(old_p, new_p, ec);
+                            }
+                            sel_task->file_name = clean_name;
+                            ctx->controller->UpdateTask(*sel_task);
+                            ctx->view->SetFeedbackMessage("Renamed download to " + clean_name);
+                        }
+                    }
+                }
+            } else if (cmd == IDM_CTX_MOVE_TO) {
+                if (has_sel) {
+                    std::string chosen_dir = sel_task->save_dir;
+                    if (SelectFolderWithDialogWin32(hwnd, chosen_dir) && chosen_dir != sel_task->save_dir) {
+                        std::filesystem::path old_p = std::filesystem::path(sel_task->save_dir) / sel_task->file_name;
+                        std::filesystem::path new_p = std::filesystem::path(chosen_dir) / sel_task->file_name;
+                        std::error_code ec;
+                        if (std::filesystem::exists(old_p, ec)) {
+                            std::filesystem::rename(old_p, new_p, ec);
+                        }
+                        sel_task->save_dir = chosen_dir;
+                        ctx->controller->UpdateTask(*sel_task);
+                        ctx->view->SetFeedbackMessage("Moved download to " + chosen_dir);
+                    }
+                }
+            } else if (cmd == IDM_CTX_COPY_URL) {
+                if (has_sel) {
+                    CopyTextToClipboardWin32(hwnd, sel_task->url);
+                    ctx->view->SetFeedbackMessage("Copied download URL to clipboard");
+                }
+            } else if (cmd == IDM_CTX_REFRESH_URL) {
+                if (has_sel) {
+                    std::wstring new_url_w;
+                    if (ShowSimpleInputDialogWin32(hwnd, L"Refresh / Change URL", L"Enter updated download URL (e.g. refreshed signed link):", Utf8ToW(sel_task->url), new_url_w)) {
+                        std::string new_u = WToUtf8(new_url_w);
+                        while (!new_u.empty() && (new_u.front() == ' ' || new_u.front() == '\t')) new_u.erase(0, 1);
+                        while (!new_u.empty() && (new_u.back() == ' ' || new_u.back() == '\t')) new_u.pop_back();
+                        if (!new_u.empty()) {
+                            auto r = ctx->controller->RefreshTaskUrl(sel, new_u);
+                            if (r.ok()) {
+                                ctx->view->SetFeedbackMessage("Updated download URL");
+                            } else {
+                                MessageBoxW(hwnd, Utf8ToW(r.error->message).c_str(), L"Failed to Update URL", MB_OK | MB_ICONERROR);
+                            }
+                        }
+                    }
+                }
+            } else if (cmd == IDM_CTX_ADD_MIRROR) {
+                if (has_sel) {
+                    std::wstring mirror_w;
+                    if (ShowSimpleInputDialogWin32(hwnd, L"Add Mirror URL", L"Enter alternate download mirror URL:", L"", mirror_w)) {
+                        std::string mir = WToUtf8(mirror_w);
+                        while (!mir.empty() && (mir.front() == ' ' || mir.front() == '\t')) mir.erase(0, 1);
+                        while (!mir.empty() && (mir.back() == ' ' || mir.back() == '\t')) mir.pop_back();
+                        if (!mir.empty()) {
+                            auto r = ctx->controller->AddAlternateUrl(sel, mir);
+                            if (r.ok()) {
+                                ctx->view->SetFeedbackMessage("Added alternate mirror URL");
+                            } else {
+                                MessageBoxW(hwnd, Utf8ToW(r.error->message).c_str(), L"Failed to Add Mirror", MB_OK | MB_ICONERROR);
+                            }
+                        }
+                    }
+                }
+            } else if (cmd == IDM_CTX_SPEED_LIMIT) {
+                if (has_sel) {
+                    uint64_t cur_limit = sel_task->speed_limit_bps;
+                    std::wstring init_val = (cur_limit > 0) ? std::to_wstring(cur_limit / 1024) : L"0";
+                    std::wstring val_w;
+                    if (ShowSimpleInputDialogWin32(hwnd, L"Set Download Speed Limit", L"Enter speed limit in KB/s (0 = Unlimited):", init_val, val_w)) {
+                        std::string val_str = WToUtf8(val_w);
+                        try {
+                            uint64_t kbps = std::stoull(val_str);
+                            uint64_t bps = kbps * 1024ULL;
+                            auto r = ctx->controller->SetTaskSpeedLimit(sel, bps);
+                            if (r.ok()) {
+                                ctx->view->SetFeedbackMessage((bps == 0) ? "Task speed limit set to Unlimited" : ("Task speed limit set to " + DesktopView::FormatSpeed(bps)));
+                            } else {
+                                MessageBoxW(hwnd, Utf8ToW(r.error->message).c_str(), L"Speed Limit Failed", MB_OK | MB_ICONWARNING);
+                            }
+                        } catch (...) {
+                            MessageBoxW(hwnd, L"Invalid speed limit number entered.", L"Invalid Input", MB_OK | MB_ICONWARNING);
+                        }
+                    }
+                }
+            } else if (cmd == IDM_CTX_SCHEDULE) {
+                if (has_sel) {
+                    std::wstring init_t = sel_task->schedule_time_local.empty() ? L"23:00" : Utf8ToW(sel_task->schedule_time_local);
+                    std::wstring time_w;
+                    if (ShowSimpleInputDialogWin32(hwnd, L"Schedule Download", L"Enter scheduled start time (24-hour HH:MM format, e.g. 23:00):", init_t, time_w)) {
+                        std::string t_str = WToUtf8(time_w);
+                        auto r = ctx->controller->SetTaskSchedule(sel, t_str, "");
+                        if (r.ok()) {
+                            ctx->view->SetFeedbackMessage("Scheduled download for " + t_str);
+                        } else {
+                            MessageBoxW(hwnd, Utf8ToW(r.error->message).c_str(), L"Schedule Failed", MB_OK | MB_ICONWARNING);
+                        }
+                    }
+                }
+            } else if (cmd == IDM_CTX_FILE_INTEGRITY) {
+                if (has_sel) {
+                    std::filesystem::path fp = std::filesystem::path(sel_task->save_dir) / sel_task->file_name;
+                    std::error_code ec;
+                    if (!std::filesystem::exists(fp, ec)) {
+                        MessageBoxW(hwnd, L"Completed file does not exist on disk.", L"File Missing", MB_OK | MB_ICONWARNING);
+                    } else {
+                        auto sha_res = CryptoUtils::ComputeFileSha256Hex(fp);
+                        if (sha_res.ok()) {
+                            std::string hash = *sha_res.value;
+                            std::wstring msg_text = L"File: " + Utf8ToW(sel_task->file_name) + L"\n"
+                                                  + L"SHA-256 Checksum:\n" + Utf8ToW(hash) + L"\n\n"
+                                                  + L"Copy checksum to clipboard?";
+                            if (MessageBoxW(hwnd, msg_text.c_str(), L"File Integrity (SHA-256)", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+                                CopyTextToClipboardWin32(hwnd, hash);
+                                ctx->view->SetFeedbackMessage("Copied SHA-256 hash to clipboard");
+                            }
+                        } else {
+                            MessageBoxW(hwnd, Utf8ToW(sha_res.error->message).c_str(), L"Checksum Computation Error", MB_OK | MB_ICONERROR);
+                        }
+                    }
+                }
+            } else if (cmd == IDM_CTX_REMOVE_LIST) {
+                ctx->view->ActionRemoveSelectedFromList();
+            } else if (cmd == IDM_CTX_DELETE_DISK) {
+                ShowDeleteConfirmationDialogWin32(hwnd, *ctx->view, *ctx->controller);
+            } else if (cmd == IDM_CTX_ANTIVIRUS) {
+                if (!sel.empty()) {
+                    auto rep = ctx->controller->ScanTaskFile(sel);
+                    if (rep.ok()) {
+                        std::wstring alert_info;
+                        UINT icon = MB_ICONINFORMATION;
+                        if (rep.value->status == security::ScanStatus::kClean) {
+                            alert_info = L"Antivirus scan completed: Verified clean. No threats were found.";
+                            icon = MB_ICONINFORMATION;
+                        } else if (rep.value->status == security::ScanStatus::kThreatDetected) {
+                            alert_info = L"SECURITY WARNING: A threat was detected by " +
+                                std::wstring(rep.value->scanner_name.begin(), rep.value->scanner_name.end()) +
+                                L"!\nAutomatic execution of this file is blocked.";
+                            icon = MB_ICONSTOP;
+                        } else if (rep.value->status == security::ScanStatus::kScannerError) {
+                            alert_info = L"Antivirus scan failed: The scanner encountered an error during execution.";
+                            icon = MB_ICONWARNING;
+                        } else if (rep.value->status == security::ScanStatus::kUnavailable) {
+                            alert_info = L"Antivirus scanner is unavailable on this system.";
+                            icon = MB_ICONWARNING;
+                        } else {
+                            alert_info = L"Antivirus scan was skipped or not performed.";
+                            icon = MB_ICONWARNING;
+                        }
+                        MessageBoxW(hwnd, alert_info.c_str(), L"Antivirus Scan Result", MB_OK | icon);
+                    } else {
+                        std::wstring err_msg = L"Failed to initiate antivirus scan: " +
+                            std::wstring(rep.error->message.begin(), rep.error->message.end());
+                        MessageBoxW(hwnd, err_msg.c_str(), L"Antivirus Scan Error", MB_OK | MB_ICONERROR);
+                    }
+                }
+            } else if (cmd == IDM_CTX_ZIP_PREVIEW) {
+                if (!sel.empty()) {
+                    auto t = ctx->controller->GetTask(sel);
+                    if (t.has_value()) {
+                        std::filesystem::path fp = std::filesystem::path(t->save_dir) / t->file_name;
+                        auto preview_res = ctx->controller->PreviewZipArchive(fp);
+                        if (preview_res.ok()) {
+                            std::wstring preview_info = L"Archive: " + fp.filename().wstring() + L"\n" +
+                                                        L"Files: " + std::to_wstring(preview_res.value->total_files) + L"\n" +
+                                                        L"Folders: " + std::to_wstring(preview_res.value->total_folders) + L"\n" +
+                                                        L"Total Uncompressed: " + std::to_wstring(preview_res.value->total_uncompressed_bytes / 1024) + L" KB\n" +
+                                                        (preview_res.value->is_potential_zip_bomb ? L"[ALERT: High compression ratio (Zip Bomb Risk)]\n" : L"") +
+                                                        (preview_res.value->has_zip_slip_risk ? L"[ALERT: Suspicious paths (Zip Slip Risk)]\n" : L"");
+                            MessageBoxW(hwnd, preview_info.c_str(), L"ZIP Archive Preview", MB_OK | MB_ICONINFORMATION);
+                        } else {
+                            MessageBoxW(hwnd, L"Could not read ZIP Central Directory (file may not be a valid ZIP archive).", L"ZIP Preview Error", MB_OK | MB_ICONEXCLAMATION);
+                        }
+                    }
+                }
+            } else if (cmd == IDM_CTX_EXPORT_TASKS) {
+                auto exp_str = ctx->controller->ExportTasksData(storage::ExportFormat::kJson);
+                if (exp_str.ok()) {
+                    std::filesystem::path exp_path = PathSanitizer::GetDefaultDownloadDir() / "radium_tasks_export.json";
+                    std::ofstream ofs(exp_path);
+                    if (ofs) {
+                        ofs << exp_str.value.value();
+                        std::wstring export_info = L"Tasks successfully exported to:\n" + exp_path.wstring();
+                        MessageBoxW(hwnd, export_info.c_str(), L"Export Tasks", MB_OK | MB_ICONINFORMATION);
+                    }
+                }
+            } else if (cmd == IDM_CTX_OPEN_TORRENT) {
+                wchar_t szFile[MAX_PATH] = L"";
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = hwnd;
+                ofn.lpstrFile = szFile;
+                ofn.nMaxFile = sizeof(szFile) / sizeof(szFile[0]);
+                ofn.lpstrFilter = L"Torrent Files (*.torrent)\0*.torrent\0All Files (*.*)\0*.*\0\0";
+                ofn.nFilterIndex = 1;
+                ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+                if (GetOpenFileNameW(&ofn)) {
+                    std::string tor_path = WToUtf8(szFile);
+                    auto parsed = torrent::TorrentParser::ParseTorrentFile(tor_path);
+                    if (parsed.ok()) {
+                        auto tinfo = std::move(*parsed.value);
+                        std::string default_dir = ctx->controller->GetSettings().default_download_dir;
+                        bool start_torrent = true;
+                        if (ShowAddTorrentDialogWin32(hwnd, *ctx->view, *ctx->controller, tinfo, tor_path, default_dir,
+                                                      start_torrent, &default_dir, &start_torrent)) {
+                            TaskModel t;
+                            t.task_type = TaskType::kTorrent;
+                            t.url = tor_path;
+                            t.file_name = tinfo.name.empty() ? PathSanitizer::PathToUtf8(std::filesystem::path(tor_path).filename()) : tinfo.name;
+                            t.save_dir = default_dir;
+                            t.total_bytes = tinfo.selected_bytes();
+                            for (const auto& file : tinfo.files) {
+                                t.torrent_file_paths.push_back(file.relative_path.generic_string());
+                                t.torrent_file_selection.push_back(file.selected ? 1 : 0);
+                            }
+                            auto res = ctx->controller->AddTask(std::move(t), start_torrent, false);
+                            if (res.ok()) {
+                                ctx->view->SelectTask(res.value->task_id);
+                                ctx->view->ScrollTaskIntoView(res.value->task_id, true);
+                            }
+                        }
+                    } else {
+                        std::wstring err = L"Failed to parse torrent file:\n" + Utf8ToW(parsed.error->message);
+                        MessageBoxW(hwnd, err.c_str(), L"Invalid Torrent", MB_OK | MB_ICONERROR);
+                    }
+                }
+            } else if (cmd == IDM_CTX_TORRENT_SWARM) {
+                if (has_sel) {
+                    auto swarm = ctx->controller->GetTorrentSwarmDetails(sel);
+                    if (swarm.ok() && swarm.value) {
+                        std::wostringstream wss;
+                        wss << L"Active Peers: " << swarm.value->active_peer_count
+                            << L"\nSeeds: " << swarm.value->total_seeds
+                            << L" | Leechers: " << swarm.value->total_leechers
+                            << L"\nSequential Mode: " << (swarm.value->sequential_mode ? L"ON" : L"OFF")
+                            << L"\nTrackers (" << swarm.value->trackers.size() << L"):";
+                        for (size_t i = 0; i < (std::min<size_t>)(5, swarm.value->trackers.size()); ++i) {
+                            wss << L"\n - " << Utf8ToW(swarm.value->trackers[i].url)
+                                << L" [" << Utf8ToW(swarm.value->trackers[i].status) << L"]";
+                        }
+                        MessageBoxW(hwnd, wss.str().c_str(), L"Torrent Swarm Details", MB_OK | MB_ICONINFORMATION);
+                    } else {
+                        MessageBoxW(hwnd, L"Torrent task is not currently active in the swarm.", L"Torrent Swarm", MB_OK | MB_ICONINFORMATION);
+                    }
+                }
+            } else if (cmd == IDM_CTX_TORRENT_ADD_TRACKER) {
+                if (has_sel) {
+                    std::wstring tr_w;
+                    if (ShowSimpleInputDialogWin32(hwnd, L"Add Torrent Tracker", L"Enter tracker URL (http/udp):", L"", tr_w)) {
+                        std::string tr_url = WToUtf8(tr_w);
+                        if (!tr_url.empty()) {
+                            auto res = ctx->controller->AddTrackersToTask(sel, {tr_url});
+                            if (!res.ok() && res.error) {
+                                MessageBoxW(hwnd, Utf8ToW(res.error->message).c_str(), L"Add Tracker", MB_OK | MB_ICONWARNING);
+                            }
+                        }
+                    }
+                }
+            } else if (cmd == IDM_CTX_TORRENT_SEQUENTIAL) {
+                if (has_sel) {
+                    auto swarm = ctx->controller->GetTorrentSwarmDetails(sel);
+                    bool next_seq = (swarm.ok() && swarm.value) ? !swarm.value->sequential_mode : true;
+                    auto res = ctx->controller->SetTorrentSequentialMode(sel, next_seq);
+                    if (res.ok()) {
+                        MessageBoxW(hwnd, next_seq ? L"Sequential torrent mode enabled." : L"Sequential torrent mode disabled.", L"Sequential Mode", MB_OK | MB_ICONINFORMATION);
+                    } else if (res.error) {
+                        MessageBoxW(hwnd, Utf8ToW(res.error->message).c_str(), L"Sequential Mode", MB_OK | MB_ICONWARNING);
+                    }
+                }
+            } else if (cmd == IDM_CTX_CREATE_TORRENT) {
+                wchar_t srcFile[MAX_PATH] = L"";
+                OPENFILENAMEW ofnSrc{};
+                ofnSrc.lStructSize = sizeof(ofnSrc);
+                ofnSrc.hwndOwner = hwnd;
+                ofnSrc.lpstrFile = srcFile;
+                ofnSrc.nMaxFile = MAX_PATH;
+                ofnSrc.lpstrFilter = L"All Files (*.*)\0*.*\0";
+                ofnSrc.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+                if (GetOpenFileNameW(&ofnSrc)) {
+                    wchar_t outFile[MAX_PATH] = L"output.torrent";
+                    OPENFILENAMEW ofnOut{};
+                    ofnOut.lStructSize = sizeof(ofnOut);
+                    ofnOut.hwndOwner = hwnd;
+                    ofnOut.lpstrFile = outFile;
+                    ofnOut.nMaxFile = MAX_PATH;
+                    ofnOut.lpstrFilter = L"Torrent Files (*.torrent)\0*.torrent\0";
+                    ofnOut.lpstrDefExt = L"torrent";
+                    ofnOut.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+                    if (GetSaveFileNameW(&ofnOut)) {
+                        auto res = ctx->controller->CreateTorrentFile(std::filesystem::path(srcFile), std::filesystem::path(outFile));
+                        if (res.ok()) {
+                            MessageBoxW(hwnd, L"Torrent file created successfully.", L"Create Torrent", MB_OK | MB_ICONINFORMATION);
+                        } else if (res.error) {
+                            MessageBoxW(hwnd, Utf8ToW(res.error->message).c_str(), L"Create Torrent", MB_OK | MB_ICONERROR);
+                        }
+                    }
+                }
+            } else if (cmd == IDM_CTX_SITE_GRABBER) {
+                std::string start_url = PromptTextModalWin32(hwnd, L"Site Grabber", L"Start URL (http/https):", "", ctx->view->GetPalette());
+                if (!start_url.empty()) {
+                    crawler::SiteGrabberConfig scfg;
+                    scfg.start_url = start_url;
+                    scfg.max_depth = 2;
+                    scfg.max_pages = 50;
+                    std::atomic<bool> cancel_crawl{false};
+                    auto crawl_res = ctx->view->ActionLaunchSiteGrabber(scfg, cancel_crawl);
+                    if (crawl_res.ok() && crawl_res.value) {
+                        auto groups = crawler::SiteGrabber::GroupGrabbedItems(*crawl_res.value);
+                        std::vector<std::string> batch_urls;
+                        for (const auto& grp : groups) {
+                            for (const auto& item : grp.items) {
+                                batch_urls.push_back(item.url);
+                            }
+                        }
+                        if (!batch_urls.empty()) {
+                            ctx->controller->AddBatchTasks(batch_urls, start_url, {}, {});
+                        }
+                        std::wstring info_msg = L"Site Grabber found " + std::to_wstring(crawl_res.value->size()) +
+                                                L" item(s) across " + std::to_wstring(groups.size()) + L" group(s) (including split-volume packages).";
+                        MessageBoxW(hwnd, info_msg.c_str(), L"Site Grabber", MB_OK | MB_ICONINFORMATION);
+                    } else if (crawl_res.error) {
+                        MessageBoxW(hwnd, Utf8ToW(crawl_res.error->message).c_str(), L"Site Grabber Error", MB_OK | MB_ICONWARNING);
+                    }
+                }
+            } else if (cmd == IDM_CTX_BATCH_URL) {
+                std::string tmpl = PromptTextModalWin32(hwnd, L"Batch URL Template", L"URL Template (e.g. https://host/file_[01-05].zip or /{a,b}/):", "", ctx->view->GetPalette());
+                if (!tmpl.empty()) {
+                    auto urls = crawler::SiteGrabber::ExpandBatchUrlTemplate(tmpl);
+                    if (!urls.empty()) {
+                        ctx->controller->AddBatchTasks(urls, "", {}, {});
+                    }
+                    std::wstring info_msg = L"Queued " + std::to_wstring(urls.size()) + L" URL(s) from template.";
+                    MessageBoxW(hwnd, info_msg.c_str(), L"Batch URL Expander", MB_OK | MB_ICONINFORMATION);
+                }
+            } else if (cmd == IDM_CTX_QUEUE_MANAGER) {
+                auto queues = ctx->controller->ListQueues();
+                std::wostringstream wss;
+                wss << L"Configured Queues (" << queues.size() << L"):\n";
+                for (const auto& q : queues) {
+                    wss << L" - " << Utf8ToW(q.name) << L" [" << Utf8ToW(q.queue_id)
+                        << L"] | Max Concurrent: " << q.max_concurrent_tasks
+                        << L" | Schedule: " << (q.schedule_enabled ? L"ON" : L"OFF");
+                    if (!q.start_time_local.empty() || !q.stop_time_local.empty()) {
+                        wss << L" (" << Utf8ToW(q.start_time_local) << L" - " << Utf8ToW(q.stop_time_local) << L")";
+                    }
+                    wss << L"\n";
+                }
+                wss << L"\nEnter a new Queue ID to create/update (or Cancel):";
+                std::string qname = PromptTextModalWin32(hwnd, L"Multi-Queue Manager", wss.str(), "", ctx->view->GetPalette());
+                if (!qname.empty()) {
+                    QueueConfig qc;
+                    qc.queue_id = PathSanitizer::SanitizeFileName(qname);
+                    qc.name = qname;
+                    qc.max_concurrent_tasks = 2;
+                    ctx->controller->UpsertQueue(qc);
+                    MessageBoxW(hwnd, L"Queue saved.", L"Multi-Queue Manager", MB_OK | MB_ICONINFORMATION);
+                }
+            } else if (cmd == IDM_CTX_DROP_TARGET) {
+                if (ctx->hDropTargetWnd && IsWindow(ctx->hDropTargetWnd)) {
+                    ShowWindow(ctx->hDropTargetWnd, IsWindowVisible(ctx->hDropTargetWnd) ? SW_HIDE : SW_SHOW);
+                } else {
+                    ctx->hDropTargetWnd = CreateWindowExW(
+                        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                        L"STATIC", L"Radium Drop Target\n(Drop URL or .torrent)",
+                        WS_POPUP | WS_BORDER | WS_VISIBLE | SS_CENTER,
+                        120, 120, 180, 56, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+                    if (ctx->hDropTargetWnd) {
+                        platform::WindowsIntegrations::RegisterWindowDropTarget(ctx->hDropTargetWnd, [hwnd, ctx](const std::string& dropped) {
+                            TaskModel t;
+                            t.url = dropped;
+                            ctx->controller->AddTask(std::move(t), true);
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        });
+                    }
+                }
+            } else if (cmd == IDM_CTX_TRAY_PROGRESS) {
+                auto tasks = ctx->controller->ListTasks();
+                size_t active_n = 0;
+                uint64_t total_bps = 0;
+                std::wostringstream wss;
+                for (const auto& t : tasks) {
+                    if (t.state == TaskState::kDownloading || t.state == TaskState::kProbing || t.state == TaskState::kMuxing) {
+                        ++active_n;
+                        total_bps += t.speed_bps;
+                        wss << L" - " << Utf8ToW(t.file_name) << L" (" << t.downloaded_bytes << L"/" << t.total_bytes << L" B)\n";
+                    }
+                }
+                std::wstring hdr = L"Active Transfers: " + std::to_wstring(active_n) + L" (" + std::to_wstring(total_bps / 1024) + L" KiB/s)\n";
+                MessageBoxW(hwnd, (hdr + wss.str()).c_str(), L"Radium Transfer Panel", MB_OK | MB_ICONINFORMATION);
+            } else if (cmd == IDM_CTX_EXPORT_EF2) {
+                wchar_t szFile[MAX_PATH] = L"radium_tasks.ef2";
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = hwnd;
+                ofn.lpstrFile = szFile;
+                ofn.nMaxFile = MAX_PATH;
+                ofn.lpstrFilter = L"IDM Export File (*.ef2)\0*.ef2\0All Files (*.*)\0*.*\0";
+                ofn.lpstrDefExt = L"ef2";
+                ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+                if (GetSaveFileNameW(&ofn)) {
+                    auto tasks = ctx->controller->ListTasks();
+                    auto res = storage::TaskImportExport::ExportTasksToFile(tasks, std::filesystem::path(szFile), storage::ExportFormat::kEf2, false);
+                    MessageBoxW(hwnd, res.ok() ? L"Exported .ef2 successfully." : Utf8ToW(res.error->message).c_str(), L"Export .ef2", MB_OK | (res.ok() ? MB_ICONINFORMATION : MB_ICONERROR));
+                }
+            } else if (cmd == IDM_CTX_IMPORT_EF2) {
+                wchar_t szFile[MAX_PATH] = L"";
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = hwnd;
+                ofn.lpstrFile = szFile;
+                ofn.nMaxFile = MAX_PATH;
+                ofn.lpstrFilter = L"IDM Export File (*.ef2)\0*.ef2\0All Files (*.*)\0*.*\0";
+                ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+                if (GetOpenFileNameW(&ofn)) {
+                    std::ifstream ifs(std::filesystem::path(szFile), std::ios::binary);
+                    if (ifs) {
+                        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                        auto imp = storage::TaskImportExport::ImportFromEf2(content);
+                        if (imp.ok() && imp.value) {
+                            std::vector<std::string> urls;
+                            urls.reserve(imp.value->size());
+                            for (const auto& t : *imp.value) urls.push_back(t.url);
+                            if (!urls.empty()) ctx->controller->AddBatchTasks(urls, "", {}, {});
+                            std::wstring info_msg = L"Imported " + std::to_wstring(imp.value->size()) + L" task(s) from .ef2.";
+                            MessageBoxW(hwnd, info_msg.c_str(), L"Import .ef2", MB_OK | MB_ICONINFORMATION);
+                        }
+                    }
+                }
+            } else if (cmd == IDM_CTX_IMPORT_TASKS) {
+                wchar_t szFile[MAX_PATH] = L"";
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = hwnd;
+                ofn.lpstrFile = szFile;
+                ofn.nMaxFile = sizeof(szFile) / sizeof(szFile[0]);
+                ofn.lpstrFilter = L"Task Files (*.json;*.csv;*.txt)\0*.json;*.csv;*.txt\0JSON Files (*.json)\0*.json\0CSV / Text Files (*.csv;*.txt)\0*.csv;*.txt\0All Files (*.*)\0*.*\0";
+                ofn.nFilterIndex = 1;
+                ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+                if (GetOpenFileNameW(&ofn)) {
+                    std::filesystem::path imp_path(szFile);
+                    std::ifstream ifs(imp_path, std::ios::binary);
+                    if (ifs) {
+                        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                        storage::ExportFormat fmt = (imp_path.extension() == ".json") ? storage::ExportFormat::kJson : storage::ExportFormat::kCsv;
+                        auto imp_res = ctx->controller->ImportTasksData(content, fmt);
+                        if (imp_res.ok()) {
+                            std::wstring ok_msg = L"Successfully imported " + std::to_wstring(*imp_res.value) + L" task(s).";
+                            MessageBoxW(hwnd, ok_msg.c_str(), L"Import Tasks", MB_OK | MB_ICONINFORMATION);
+                        } else {
+                            std::wstring err = L"Failed to import tasks: " + Utf8ToW(imp_res.error->message);
+                            MessageBoxW(hwnd, err.c_str(), L"Import Error", MB_OK | MB_ICONERROR);
+                        }
+                    }
+                }
+            } else if (cmd == IDM_CTX_SETTINGS) ctx->view->OpenSettingsCenter(SettingsCategory::kGeneral);
+            else if (cmd == IDM_CTX_BROWSER_STAT) ctx->view->OpenSettingsCenter(SettingsCategory::kBrowserIntegration);
+            else if (cmd == IDM_CTX_STARTUP_LOG) ShowStartupLogDialogWin32(hwnd, *ctx->controller, ctx->view->GetPalette());
+            else if (cmd == IDM_CTX_ABOUT) ctx->view->OpenSettingsCenter(SettingsCategory::kAboutAndDiagnostics);
+            InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void ShowGlobalToolsMenuWin32(HWND hwnd, Win32WindowContext* ctx, POINT screen_pt) {
+    if (!ctx || !ctx->view) return;
+    HMENU hMenu = CreatePopupMenu();
+    AppendMenuW(hMenu, MF_STRING, IDM_CTX_SITE_GRABBER, L"Site Grabber && Link Crawler...");
+    AppendMenuW(hMenu, MF_STRING, IDM_CTX_BATCH_URL, L"Add Batch URL Template ([01-10], {a,b})...");
+    AppendMenuW(hMenu, MF_STRING, IDM_CTX_QUEUE_MANAGER, L"Multi-Queue && Schedule Manager...");
+    AppendMenuW(hMenu, MF_STRING, IDM_CTX_DROP_TARGET, L"Show Floating Drop Target");
+    AppendMenuW(hMenu, MF_STRING, IDM_CTX_TRAY_PROGRESS, L"Show Active Transfer Summary");
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+
+    HMENU hImportExport = CreatePopupMenu();
+    AppendMenuW(hImportExport, MF_STRING, IDM_CTX_IMPORT_TASKS, L"Import Tasks from File...");
+    AppendMenuW(hImportExport, MF_STRING, IDM_CTX_EXPORT_TASKS, L"Export Tasks (JSON / CSV)...");
+    AppendMenuW(hImportExport, MF_STRING, IDM_CTX_EXPORT_EF2, L"Export Tasks to IDM (.ef2)...");
+    AppendMenuW(hImportExport, MF_STRING, IDM_CTX_IMPORT_EF2, L"Import Tasks from IDM (.ef2)...");
+    AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hImportExport), L"Import / Export Tasks");
+
+    HMENU hTorrentTools = CreatePopupMenu();
+    AppendMenuW(hTorrentTools, MF_STRING, IDM_CTX_OPEN_TORRENT, L"Open Torrent File...");
+    AppendMenuW(hTorrentTools, MF_STRING, IDM_CTX_CREATE_TORRENT, L"Create Torrent File...");
+    AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hTorrentTools), L"Torrent Tools");
+
+    HMENU hDiag = CreatePopupMenu();
+    AppendMenuW(hDiag, MF_STRING, IDM_CTX_BROWSER_STAT, L"Browser Integration Diagnostics...");
+    if (security::IsCurrentUserLocalAdmin()) {
+        AppendMenuW(hDiag, MF_STRING, IDM_CTX_STARTUP_LOG, L"Download Startup Log (Admin)...");
+    }
+    AppendMenuW(hDiag, MF_STRING, IDM_CTX_ABOUT, L"About Radium Download Manager...");
+    AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hDiag), L"Diagnostics && Logs");
+
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hMenu, MF_STRING, IDM_CTX_SETTINGS, L"Settings && Configuration (Ctrl+,)...");
+
+    int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, screen_pt.x, screen_pt.y, 0, hwnd, nullptr);
+    DestroyMenu(hMenu);
+    if (cmd != 0) {
+        ExecuteContextCommandWin32(hwnd, ctx, cmd, std::nullopt);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+}
+
+} // namespace radium::ui
+#endif

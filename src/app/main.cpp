@@ -20,6 +20,7 @@
 #include "platform/windows_integrations.hpp"
 #include "remote/remote_control.hpp"
 #include "ui/win32_main_window.hpp"
+#include "ui/win32_messages.hpp"
 
 #include <algorithm>
 #include <chrono>

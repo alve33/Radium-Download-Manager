@@ -27,6 +27,7 @@ SqliteStore::~SqliteStore() {
 Result<void> SqliteStore::Open(const std::filesystem::path& db_path) {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_db) {
+        FinalizeCachedStatementsLocked();
         sqlite3_close(m_db);
         m_db = nullptr;
     }
@@ -75,6 +76,9 @@ Result<void> SqliteStore::Open(const std::filesystem::path& db_path) {
     const char* kSchemaSql = R"SQL(
         
         PRAGMA synchronous = NORMAL;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA cache_size = -16000;
+        PRAGMA mmap_size = 67108864;
         PRAGMA foreign_keys = ON;
         PRAGMA busy_timeout = 5000;
 
@@ -186,9 +190,24 @@ Result<void> SqliteStore::Open(const std::filesystem::path& db_path) {
     return Result<void>::Ok();
 }
 
+void SqliteStore::FinalizeCachedStatementsLocked() {
+    auto fin = [](sqlite3_stmt*& s) {
+        if (s) {
+            sqlite3_finalize(s);
+            s = nullptr;
+        }
+    };
+    fin(m_stmt_upsert_task);
+    fin(m_stmt_del_segments);
+    fin(m_stmt_ins_segment);
+    fin(m_stmt_update_progress);
+    fin(m_stmt_delete_task);
+}
+
 void SqliteStore::Close() {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_db) {
+        FinalizeCachedStatementsLocked();
         sqlite3_close(m_db);
         m_db = nullptr;
     }
@@ -205,8 +224,7 @@ Result<void> SqliteStore::ExecSql(const std::string& sql) {
     return Result<void>::Ok();
 }
 
-Result<void> SqliteStore::UpsertTask(const TaskModel& task) {
-    std::lock_guard<std::mutex> lock(m_mutex);
+Result<void> SqliteStore::UpsertTaskNoTxLocked(const TaskModel& task) {
     if (!m_db) return Result<void>::Err("ERR_SQLITE_CLOSED", "Database not open");
 
     json::Value headers_obj = json::Object{};
@@ -257,7 +275,8 @@ Result<void> SqliteStore::UpsertTask(const TaskModel& task) {
         stream_obj["torrent_fastresume_filesize"] = static_cast<int64_t>(task.torrent_fastresume_filesize);
     }
 
-    const char* sql = R"SQL(
+    if (!m_stmt_upsert_task) {
+        const char* sql = R"SQL(
         INSERT INTO tasks (
             task_id, task_type, state, pause_reason, queue_id, queue_order, category,
             url, page_url, file_name, save_dir, part_path, correlation_id,
@@ -312,12 +331,15 @@ Result<void> SqliteStore::UpsertTask(const TaskModel& task) {
             retry_count=excluded.retry_count,
             failure_notification_sent=excluded.failure_notification_sent,
             priority=excluded.priority;
-    )SQL";
-
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        return Result<void>::Err("ERR_SQLITE_PREPARE", sqlite3_errmsg(m_db));
+        )SQL";
+        if (sqlite3_prepare_v2(m_db, sql, -1, &m_stmt_upsert_task, nullptr) != SQLITE_OK) {
+            return Result<void>::Err("ERR_SQLITE_PREPARE", sqlite3_errmsg(m_db));
+        }
+    } else {
+        sqlite3_reset(m_stmt_upsert_task);
+        sqlite3_clear_bindings(m_stmt_upsert_task);
     }
+    sqlite3_stmt* stmt = m_stmt_upsert_task;
 
     std::string type_s = TaskTypeToString(task.task_type);
     std::string state_s = TaskStateToString(task.state);
@@ -382,21 +404,97 @@ Result<void> SqliteStore::UpsertTask(const TaskModel& task) {
     sqlite3_bind_text(stmt, 38, priority_s.c_str(), -1, SQLITE_TRANSIENT);
 
     int rc = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
+    sqlite3_reset(stmt);
     if (rc != SQLITE_DONE) {
         return Result<void>::Err("ERR_SQLITE_STEP", sqlite3_errmsg(m_db));
     }
 
     if (task.state == TaskState::kCompleted || task.state == TaskState::kCanceled) {
-        sqlite3_stmt* del_stmt = nullptr;
-        if (sqlite3_prepare_v2(m_db, "DELETE FROM task_segments WHERE task_id = ?;", -1, &del_stmt, nullptr) == SQLITE_OK) {
-            sqlite3_bind_text(del_stmt, 1, task.task_id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(del_stmt);
-            sqlite3_finalize(del_stmt);
-        }
-        return Result<void>::Ok();
+        return DeleteSegmentsNoTxLocked(task.task_id);
     }
-    return SaveSegmentsLocked(task.task_id, task.segments);
+    return SaveSegmentsNoTxLocked(task.task_id, task.segments);
+}
+
+Result<void> SqliteStore::UpsertTask(const TaskModel& task) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return Result<void>::Err("ERR_SQLITE_CLOSED", "Database not open");
+    if (!ExecSql("BEGIN IMMEDIATE TRANSACTION;").ok()) {
+        return Result<void>::Err("ERR_SQLITE_TX", "Failed to begin transaction");
+    }
+    auto res = UpsertTaskNoTxLocked(task);
+    if (!res.ok()) {
+        ExecSql("ROLLBACK;");
+        return res;
+    }
+    return ExecSql("COMMIT;");
+}
+
+Result<void> SqliteStore::UpsertTasksBatch(const std::vector<TaskModel>& tasks) {
+    if (tasks.empty()) return Result<void>::Ok();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return Result<void>::Err("ERR_SQLITE_CLOSED", "Database not open");
+    if (!ExecSql("BEGIN IMMEDIATE TRANSACTION;").ok()) {
+        return Result<void>::Err("ERR_SQLITE_TX", "Failed to begin transaction");
+    }
+    for (const auto& t : tasks) {
+        auto res = UpsertTaskNoTxLocked(t);
+        if (!res.ok()) {
+            ExecSql("ROLLBACK;");
+            return res;
+        }
+    }
+    return ExecSql("COMMIT;");
+}
+
+Result<void> SqliteStore::DeleteSegmentsNoTxLocked(const std::string& task_id) {
+    if (!m_stmt_del_segments) {
+        if (sqlite3_prepare_v2(m_db, "DELETE FROM task_segments WHERE task_id = ?;", -1, &m_stmt_del_segments, nullptr) != SQLITE_OK) {
+            return Result<void>::Err("ERR_SQLITE_PREPARE", sqlite3_errmsg(m_db));
+        }
+    } else {
+        sqlite3_reset(m_stmt_del_segments);
+        sqlite3_clear_bindings(m_stmt_del_segments);
+    }
+    sqlite3_bind_text(m_stmt_del_segments, 1, task_id.c_str(), -1, SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(m_stmt_del_segments);
+    sqlite3_reset(m_stmt_del_segments);
+    if (rc != SQLITE_DONE) {
+        return Result<void>::Err("ERR_SQLITE_EXEC", sqlite3_errmsg(m_db));
+    }
+    return Result<void>::Ok();
+}
+
+Result<void> SqliteStore::SaveSegmentsNoTxLocked(const std::string& task_id, const std::vector<Segment>& segments) {
+    auto del_res = DeleteSegmentsNoTxLocked(task_id);
+    if (!del_res.ok()) return del_res;
+    if (segments.empty()) return Result<void>::Ok();
+
+    if (!m_stmt_ins_segment) {
+        const char* ins_sql = R"SQL(
+            INSERT INTO task_segments(task_id, segment_id, start_offset, current_offset, end_offset, completed)
+            VALUES (?, ?, ?, ?, ?, ?);
+        )SQL";
+        if (sqlite3_prepare_v2(m_db, ins_sql, -1, &m_stmt_ins_segment, nullptr) != SQLITE_OK) {
+            return Result<void>::Err("ERR_SQLITE_PREPARE", sqlite3_errmsg(m_db));
+        }
+    }
+
+    for (const auto& seg : segments) {
+        sqlite3_reset(m_stmt_ins_segment);
+        sqlite3_clear_bindings(m_stmt_ins_segment);
+        sqlite3_bind_text(m_stmt_ins_segment, 1, task_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(m_stmt_ins_segment, 2, static_cast<int>(seg.segment_id));
+        sqlite3_bind_int64(m_stmt_ins_segment, 3, static_cast<int64_t>(seg.start_offset));
+        sqlite3_bind_int64(m_stmt_ins_segment, 4, static_cast<int64_t>(seg.current_offset));
+        sqlite3_bind_int64(m_stmt_ins_segment, 5, static_cast<int64_t>(seg.end_offset));
+        sqlite3_bind_int(m_stmt_ins_segment, 6, seg.completed ? 1 : 0);
+        if (sqlite3_step(m_stmt_ins_segment) != SQLITE_DONE) {
+            sqlite3_reset(m_stmt_ins_segment);
+            return Result<void>::Err("ERR_SQLITE_STEP", sqlite3_errmsg(m_db));
+        }
+    }
+    sqlite3_reset(m_stmt_ins_segment);
+    return Result<void>::Ok();
 }
 
 Result<void> SqliteStore::SaveSegmentsLocked(const std::string& task_id, const std::vector<Segment>& segments) {
@@ -404,47 +502,75 @@ Result<void> SqliteStore::SaveSegmentsLocked(const std::string& task_id, const s
     if (!ExecSql("BEGIN IMMEDIATE TRANSACTION;").ok()) {
         return Result<void>::Err("ERR_SQLITE_TX", "Failed to begin transaction");
     }
-
-    sqlite3_stmt* del_stmt = nullptr;
-    if (sqlite3_prepare_v2(m_db, "DELETE FROM task_segments WHERE task_id = ?;", -1, &del_stmt, nullptr) != SQLITE_OK) {
+    auto res = SaveSegmentsNoTxLocked(task_id, segments);
+    if (!res.ok()) {
         ExecSql("ROLLBACK;");
-        return Result<void>::Err("ERR_SQLITE_PREPARE", sqlite3_errmsg(m_db));
+        return res;
     }
-    sqlite3_bind_text(del_stmt, 1, task_id.c_str(), -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(del_stmt) != SQLITE_DONE) {
-        sqlite3_finalize(del_stmt);
-        ExecSql("ROLLBACK;");
-        return Result<void>::Err("ERR_SQLITE_EXEC", sqlite3_errmsg(m_db));
-    }
-    sqlite3_finalize(del_stmt);
-
-    const char* ins_sql = R"SQL(
-        INSERT INTO task_segments(task_id, segment_id, start_offset, current_offset, end_offset, completed)
-        VALUES (?, ?, ?, ?, ?, ?);
-    )SQL";
-    sqlite3_stmt* ins_stmt = nullptr;
-    if (sqlite3_prepare_v2(m_db, ins_sql, -1, &ins_stmt, nullptr) != SQLITE_OK) {
-        ExecSql("ROLLBACK;");
-        return Result<void>::Err("ERR_SQLITE_PREPARE", sqlite3_errmsg(m_db));
-    }
-
-    for (const auto& seg : segments) {
-        sqlite3_reset(ins_stmt);
-        sqlite3_clear_bindings(ins_stmt);
-        sqlite3_bind_text(ins_stmt, 1, task_id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(ins_stmt, 2, static_cast<int>(seg.segment_id));
-        sqlite3_bind_int64(ins_stmt, 3, static_cast<int64_t>(seg.start_offset));
-        sqlite3_bind_int64(ins_stmt, 4, static_cast<int64_t>(seg.current_offset));
-        sqlite3_bind_int64(ins_stmt, 5, static_cast<int64_t>(seg.end_offset));
-        sqlite3_bind_int(ins_stmt, 6, seg.completed ? 1 : 0);
-        if (sqlite3_step(ins_stmt) != SQLITE_DONE) {
-            sqlite3_finalize(ins_stmt);
-            ExecSql("ROLLBACK;");
-            return Result<void>::Err("ERR_SQLITE_STEP", sqlite3_errmsg(m_db));
-        }
-    }
-    sqlite3_finalize(ins_stmt);
     return ExecSql("COMMIT;");
+}
+
+Result<void> SqliteStore::UpdateTaskProgressNoTxLocked(const TaskProgressRecord& rec) {
+    std::string state_s = TaskStateToString(rec.state);
+    int64_t now_ms = NowEpochMs();
+    int64_t comp_ms = (rec.state == TaskState::kCompleted) ? now_ms : 0;
+
+    if (!m_stmt_update_progress) {
+        const char* sql = R"SQL(
+            UPDATE tasks SET
+                state = ?,
+                downloaded_bytes = ?,
+                total_bytes = CASE WHEN ? > 0 THEN ? ELSE total_bytes END,
+                range_supported = ?,
+                error_code = ?,
+                error_message = ?,
+                part_path = CASE WHEN ? != '' THEN ? ELSE part_path END,
+                file_name = CASE WHEN ? != '' THEN ? ELSE file_name END,
+                etag = CASE WHEN ? != '' THEN ? ELSE etag END,
+                last_modified = CASE WHEN ? != '' THEN ? ELSE last_modified END,
+                updated_at_ms = ?,
+                completed_at_ms = CASE WHEN ? > 0 THEN ? ELSE completed_at_ms END,
+                encrypted_auth_blob = CASE WHEN ? IN ('COMPLETED', 'CANCELED') THEN NULL ELSE encrypted_auth_blob END
+            WHERE task_id = ? AND (state NOT IN ('CANCELED', 'COMPLETED') OR ? IN ('CANCELED', 'COMPLETED'));
+        )SQL";
+        if (sqlite3_prepare_v2(m_db, sql, -1, &m_stmt_update_progress, nullptr) != SQLITE_OK) {
+            return Result<void>::Err("ERR_SQLITE_PREPARE", sqlite3_errmsg(m_db));
+        }
+    } else {
+        sqlite3_reset(m_stmt_update_progress);
+        sqlite3_clear_bindings(m_stmt_update_progress);
+    }
+    sqlite3_stmt* stmt = m_stmt_update_progress;
+    sqlite3_bind_text(stmt, 1, state_s.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, static_cast<int64_t>(rec.downloaded_bytes));
+    sqlite3_bind_int64(stmt, 3, static_cast<int64_t>(rec.total_bytes));
+    sqlite3_bind_int64(stmt, 4, static_cast<int64_t>(rec.total_bytes));
+    sqlite3_bind_int(stmt, 5, rec.range_supported ? 1 : 0);
+    sqlite3_bind_text(stmt, 6, rec.error_code.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 7, rec.error_message.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 8, rec.part_path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 9, rec.part_path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 10, rec.file_name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 11, rec.file_name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 12, rec.etag.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 13, rec.etag.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 14, rec.last_modified.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 15, rec.last_modified.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 16, now_ms);
+    sqlite3_bind_int64(stmt, 17, comp_ms);
+    sqlite3_bind_int64(stmt, 18, comp_ms);
+    sqlite3_bind_text(stmt, 19, state_s.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 20, rec.task_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 21, state_s.c_str(), -1, SQLITE_TRANSIENT);
+    const int step_rc = sqlite3_step(stmt);
+    sqlite3_reset(stmt);
+    if (step_rc != SQLITE_DONE) {
+        return Result<void>::Err("ERR_SQLITE_STEP", sqlite3_errmsg(m_db));
+    }
+    if (rec.state == TaskState::kCompleted || rec.state == TaskState::kCanceled) {
+        return DeleteSegmentsNoTxLocked(rec.task_id);
+    }
+    return SaveSegmentsNoTxLocked(rec.task_id, rec.segments);
 }
 
 Result<void> SqliteStore::UpdateTaskProgressAndSegments(
@@ -462,72 +588,34 @@ Result<void> SqliteStore::UpdateTaskProgressAndSegments(
     const std::string& last_modified) {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_db) return Result<void>::Err("ERR_SQLITE_CLOSED", "Database not open");
-
-    std::string state_s = TaskStateToString(state);
-    int64_t now_ms = NowEpochMs();
-    int64_t comp_ms = (state == TaskState::kCompleted) ? now_ms : 0;
-
-    const char* sql = R"SQL(
-        UPDATE tasks SET
-            state = ?,
-            downloaded_bytes = ?,
-            total_bytes = CASE WHEN ? > 0 THEN ? ELSE total_bytes END,
-            range_supported = ?,
-            error_code = ?,
-            error_message = ?,
-            part_path = CASE WHEN ? != '' THEN ? ELSE part_path END,
-            file_name = CASE WHEN ? != '' THEN ? ELSE file_name END,
-            etag = CASE WHEN ? != '' THEN ? ELSE etag END,
-            last_modified = CASE WHEN ? != '' THEN ? ELSE last_modified END,
-            updated_at_ms = ?,
-            completed_at_ms = CASE WHEN ? > 0 THEN ? ELSE completed_at_ms END,
-            encrypted_auth_blob = CASE WHEN ? IN ('COMPLETED', 'CANCELED') THEN NULL ELSE encrypted_auth_blob END
-        WHERE task_id = ? AND (state NOT IN ('CANCELED', 'COMPLETED') OR ? IN ('CANCELED', 'COMPLETED'));
-    )SQL";
-
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        return Result<void>::Err("ERR_SQLITE_PREPARE", sqlite3_errmsg(m_db));
+    if (!ExecSql("BEGIN IMMEDIATE TRANSACTION;").ok()) {
+        return Result<void>::Err("ERR_SQLITE_TX", "Failed to begin transaction");
     }
-    sqlite3_bind_text(stmt, 1, state_s.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 2, static_cast<int64_t>(downloaded_bytes));
-    sqlite3_bind_int64(stmt, 3, static_cast<int64_t>(total_bytes));
-    sqlite3_bind_int64(stmt, 4, static_cast<int64_t>(total_bytes));
-    sqlite3_bind_int(stmt, 5, range_supported ? 1 : 0);
-    sqlite3_bind_text(stmt, 6, error_code.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 7, error_message.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 8, part_path.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 9, part_path.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 10, file_name.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 11, file_name.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 12, etag.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 13, etag.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 14, last_modified.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 15, last_modified.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 16, now_ms);
-    sqlite3_bind_int64(stmt, 17, comp_ms);
-    sqlite3_bind_int64(stmt, 18, comp_ms);
-    sqlite3_bind_text(stmt, 19, state_s.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 20, task_id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 21, state_s.c_str(), -1, SQLITE_TRANSIENT);
-    int step_rc = sqlite3_step(stmt);
-    if (step_rc != SQLITE_DONE) {
-        std::string err = sqlite3_errmsg(m_db);
-        sqlite3_finalize(stmt);
-        return Result<void>::Err("ERR_SQLITE_STEP", err);
+    TaskProgressRecord rec{task_id, state, downloaded_bytes, total_bytes, range_supported, segments,
+                           error_code, error_message, part_path, file_name, etag, last_modified};
+    auto res = UpdateTaskProgressNoTxLocked(rec);
+    if (!res.ok()) {
+        ExecSql("ROLLBACK;");
+        return res;
     }
-    sqlite3_finalize(stmt);
+    return ExecSql("COMMIT;");
+}
 
-    if (state == TaskState::kCompleted || state == TaskState::kCanceled) {
-        sqlite3_stmt* del_stmt = nullptr;
-        if (sqlite3_prepare_v2(m_db, "DELETE FROM task_segments WHERE task_id = ?;", -1, &del_stmt, nullptr) == SQLITE_OK) {
-            sqlite3_bind_text(del_stmt, 1, task_id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(del_stmt);
-            sqlite3_finalize(del_stmt);
+Result<void> SqliteStore::UpdateProgressBatch(const std::vector<TaskProgressRecord>& updates) {
+    if (updates.empty()) return Result<void>::Ok();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return Result<void>::Err("ERR_SQLITE_CLOSED", "Database not open");
+    if (!ExecSql("BEGIN IMMEDIATE TRANSACTION;").ok()) {
+        return Result<void>::Err("ERR_SQLITE_TX", "Failed to begin transaction");
+    }
+    for (const auto& rec : updates) {
+        auto res = UpdateTaskProgressNoTxLocked(rec);
+        if (!res.ok()) {
+            ExecSql("ROLLBACK;");
+            return res;
         }
-        return Result<void>::Ok();
     }
-    return SaveSegmentsLocked(task_id, segments);
+    return ExecSql("COMMIT;");
 }
 
 Result<std::vector<Segment>> SqliteStore::LoadSegmentsLocked(const std::string& task_id) {
@@ -755,18 +843,58 @@ Result<std::vector<TaskModel>> SqliteStore::ListTasks() {
 Result<void> SqliteStore::DeleteTask(const std::string& task_id) {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_db) return Result<void>::Err("ERR_SQLITE_CLOSED", "Database not open");
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(m_db, "DELETE FROM tasks WHERE task_id = ?;", -1, &stmt, nullptr) != SQLITE_OK) {
-        return Result<void>::Err("ERR_SQLITE_PREPARE", sqlite3_errmsg(m_db));
+    if (!m_stmt_delete_task) {
+        if (sqlite3_prepare_v2(m_db, "DELETE FROM tasks WHERE task_id = ?;", -1, &m_stmt_delete_task, nullptr) != SQLITE_OK) {
+            return Result<void>::Err("ERR_SQLITE_PREPARE", sqlite3_errmsg(m_db));
+        }
+    } else {
+        sqlite3_reset(m_stmt_delete_task);
+        sqlite3_clear_bindings(m_stmt_delete_task);
     }
-    sqlite3_bind_text(stmt, 1, task_id.c_str(), -1, SQLITE_TRANSIENT);
-    const int step_result = sqlite3_step(stmt);
+    sqlite3_bind_text(m_stmt_delete_task, 1, task_id.c_str(), -1, SQLITE_TRANSIENT);
+    const int step_result = sqlite3_step(m_stmt_delete_task);
+    sqlite3_reset(m_stmt_delete_task);
     if (step_result != SQLITE_DONE) {
-        const std::string message = sqlite3_errmsg(m_db);
-        sqlite3_finalize(stmt);
-        return Result<void>::Err("ERR_SQLITE_DELETE", message);
+        return Result<void>::Err("ERR_SQLITE_DELETE", sqlite3_errmsg(m_db));
     }
-    sqlite3_finalize(stmt);
+    return Result<void>::Ok();
+}
+
+Result<void> SqliteStore::DeleteTasksBatch(const std::vector<std::string>& task_ids) {
+    if (task_ids.empty()) return Result<void>::Ok();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return Result<void>::Err("ERR_SQLITE_CLOSED", "Database not open");
+    if (!ExecSql("BEGIN IMMEDIATE TRANSACTION;").ok()) {
+        return Result<void>::Err("ERR_SQLITE_TX", "Failed to begin transaction");
+    }
+    if (!m_stmt_delete_task) {
+        if (sqlite3_prepare_v2(m_db, "DELETE FROM tasks WHERE task_id = ?;", -1, &m_stmt_delete_task, nullptr) != SQLITE_OK) {
+            ExecSql("ROLLBACK;");
+            return Result<void>::Err("ERR_SQLITE_PREPARE", sqlite3_errmsg(m_db));
+        }
+    }
+    for (const auto& id : task_ids) {
+        sqlite3_reset(m_stmt_delete_task);
+        sqlite3_clear_bindings(m_stmt_delete_task);
+        sqlite3_bind_text(m_stmt_delete_task, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(m_stmt_delete_task) != SQLITE_DONE) {
+            sqlite3_reset(m_stmt_delete_task);
+            std::string err = sqlite3_errmsg(m_db);
+            ExecSql("ROLLBACK;");
+            return Result<void>::Err("ERR_SQLITE_DELETE", err);
+        }
+    }
+    sqlite3_reset(m_stmt_delete_task);
+    return ExecSql("COMMIT;");
+}
+
+Result<void> SqliteStore::CheckpointWalTruncate() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return Result<void>::Ok();
+    int rc = sqlite3_wal_checkpoint_v2(m_db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
+    if (rc != SQLITE_OK) {
+        return Result<void>::Err("ERR_SQLITE_CHECKPOINT", sqlite3_errmsg(m_db));
+    }
     return Result<void>::Ok();
 }
 
