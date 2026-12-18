@@ -51,8 +51,8 @@ os.environ["RADIUM_ALLOW_LOOPBACK"] = "1"
 
 def find_binary(name: str) -> Path:
     candidates = [
-        ROOT / "build" / "win-x64" / "Release" / f"{name}{EXE_EXT}",
         ROOT / "build" / "Release" / f"{name}{EXE_EXT}",
+        ROOT / "build" / "win-x64" / "Release" / f"{name}{EXE_EXT}",
         ROOT / "build" / f"{name}{EXE_EXT}",
         ROOT / "tools" / "win-x64" / f"{name}{EXE_EXT}",
         ROOT / "tools" / f"{name}{EXE_EXT}",

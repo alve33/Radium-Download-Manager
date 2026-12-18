@@ -178,17 +178,36 @@ Result<void> TorrentCreator::CreateTorrentFile(
     return Result<void>::Ok();
 }
 
+namespace {
+std::string UrlEncodeMagnetComponent(std::string_view in) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(in.size());
+    for (unsigned char c : in) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0xF]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return out;
+}
+} // namespace
+
 std::string TorrentCreator::GenerateMagnetLink(
     const std::string& info_hash_hex,
     const std::string& display_name,
     const std::vector<std::string>& announce_urls) {
     std::string magnet = "magnet:?xt=urn:btih:" + info_hash_hex;
     if (!display_name.empty()) {
-        magnet += "&dn=" + display_name;
+        magnet += "&dn=" + UrlEncodeMagnetComponent(display_name);
     }
     for (const auto& tr : announce_urls) {
         if (!tr.empty()) {
-            magnet += "&tr=" + tr;
+            magnet += "&tr=" + UrlEncodeMagnetComponent(tr);
         }
     }
     return magnet;

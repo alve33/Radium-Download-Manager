@@ -316,6 +316,27 @@ void PaintDetailsPanelWin32(HDC hdc, DesktopView& view, const RectI& rect, HFONT
     RECT top_div{det_rc.left, det_rc.top, det_rc.right, det_rc.top + 1};
     FillRectSolid(hdc, top_div, pal.border_subtle);
 
+    if (details.total_bytes > 0 && details.segments.size() > 1) {
+        const int bar_h = DesignSystem::ScaleForDpi(4, m.dpi);
+        const int bar_y = det_rc.bottom - bar_h - DesignSystem::ScaleForDpi(2, m.dpi);
+        const int bar_left = det_rc.left + DesignSystem::ScaleForDpi(14, m.dpi);
+        const int bar_w = std::max<int>(1, (det_rc.right - DesignSystem::ScaleForDpi(14, m.dpi)) - bar_left);
+        RECT track_rc{bar_left, bar_y, bar_left + bar_w, bar_y + bar_h};
+        FillRectSolid(hdc, track_rc, pal.surface_elevated);
+        for (const auto& seg : details.segments) {
+            if (seg.end_offset < seg.start_offset) continue;
+            const uint64_t seg_done = seg.completed
+                ? (seg.end_offset - seg.start_offset + 1)
+                : ((seg.current_offset > seg.start_offset) ? (seg.current_offset - seg.start_offset) : 0);
+            const int x0 = bar_left + static_cast<int>((seg.start_offset * static_cast<uint64_t>(bar_w)) / details.total_bytes);
+            const int x1 = bar_left + static_cast<int>(((seg.start_offset + seg_done) * static_cast<uint64_t>(bar_w)) / details.total_bytes);
+            if (x1 > x0) {
+                RECT seg_rc{x0, bar_y, std::min<int>(bar_left + bar_w, x1), bar_y + bar_h};
+                FillRectSolid(hdc, seg_rc, pal.accent_primary);
+            }
+        }
+    }
+
     RECT card_rc = det_rc;
 
     auto geometry = view.ComputeLayoutGeometry(view.GetScrollOffset());
@@ -1129,6 +1150,8 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
         SetTextColor(hdc, pal.accent_primary.ToWin32ColorRef());
         DrawTextW(hdc, L"Press Ctrl+N to Add URL", -1, &hint_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     } else {
+        Gdiplus::Graphics gStat(hdc);
+        gStat.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         for (size_t i = 0; i < rows.size() && i < geom.task_rows.size(); ++i) {
             const auto& rl = geom.task_rows[i];
             RECT rrc = ToWinRect(rl.row_rect);
@@ -1258,8 +1281,6 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
                 RECT status_icon_rc{status_left, icon_top, status_left + icon_sz, icon_top + icon_sz};
 
                 {
-                    Gdiplus::Graphics gStat(hdc);
-                    gStat.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
                     Gdiplus::Pen pStat(Gdiplus::Color(r.status_indicator_color.a, r.status_indicator_color.r,
                                                       r.status_indicator_color.g, r.status_indicator_color.b), 1.8f);
                     pStat.SetStartCap(Gdiplus::LineCapRound);
@@ -1583,6 +1604,26 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
                        l.rename_edit.right - l.rename_edit.left, l.rename_edit.bottom - l.rename_edit.top, FALSE);
             ShowWindow(ctx->hConflictRenameEdit, SW_SHOW);
         }
+    }
+
+    if (view.IsDragOverlayActive()) {
+        const int ov_w = DesignSystem::ScaleForDpi(420, m.dpi);
+        const int ov_h = DesignSystem::ScaleForDpi(150, m.dpi);
+        const int ov_x = (w - ov_w) / 2;
+        const int ov_y = (h - ov_h) / 2;
+        RECT ov_rc{ov_x, ov_y, ov_x + ov_w, ov_y + ov_h};
+        DrawRoundedBoxGdi(hdc, ov_rc, DesignSystem::ScaleForDpi(14, m.dpi),
+                          pal.surface_elevated, pal.accent_primary, 2);
+        SelectObject(hdc, hFontTitle);
+        SetTextColor(hdc, pal.accent_primary.ToWin32ColorRef());
+        RECT ov_title{ov_rc.left + 16, ov_rc.top + DesignSystem::ScaleForDpi(34, m.dpi),
+                      ov_rc.right - 16, ov_rc.top + DesignSystem::ScaleForDpi(74, m.dpi)};
+        DrawTextW(hdc, L"Drop to Download with Radium", -1, &ov_title, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, hFontBody);
+        SetTextColor(hdc, pal.text_secondary.ToWin32ColorRef());
+        RECT ov_sub{ov_rc.left + 16, ov_rc.top + DesignSystem::ScaleForDpi(78, m.dpi),
+                    ov_rc.right - 16, ov_rc.top + DesignSystem::ScaleForDpi(118, m.dpi)};
+        DrawTextW(hdc, L"Supports HTTP/HTTPS URLs, Magnet Links, and .torrent files", -1, &ov_sub, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
     SelectObject(hdc, old_font);

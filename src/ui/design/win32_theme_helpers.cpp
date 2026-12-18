@@ -59,8 +59,33 @@ HMODULE GetUxThemeModule() {
     return module;
 }
 
+DWORD GetWindowsBuildNumber() {
+    static const DWORD build = []() -> DWORD {
+        using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll) {
+            auto rtl_get_version = reinterpret_cast<RtlGetVersionFn>(
+                GetProcAddress(ntdll, "RtlGetVersion"));
+            if (rtl_get_version) {
+                OSVERSIONINFOW ovi{};
+                ovi.dwOSVersionInfoSize = sizeof(ovi);
+                if (rtl_get_version(&ovi) == 0) {
+                    return ovi.dwBuildNumber;
+                }
+            }
+        }
+        return 0;
+    }();
+    return build;
+}
+
+bool IsWindows11OrGreater() {
+    return GetWindowsBuildNumber() >= 22000;
+}
+
 using SetPreferredAppModeFn = int(WINAPI*)(int mode);
 using AllowDarkModeForWindowFn = BOOL(WINAPI*)(HWND hwnd, BOOL allow);
+using FlushMenuThemesFn = void(WINAPI*)();
 
 SetPreferredAppModeFn GetSetPreferredAppModeFn() {
     static auto fn = reinterpret_cast<SetPreferredAppModeFn>(
@@ -72,6 +97,42 @@ AllowDarkModeForWindowFn GetAllowDarkModeForWindowFn() {
     static auto fn = reinterpret_cast<AllowDarkModeForWindowFn>(
         GetProcAddress(GetUxThemeModule(), MAKEINTRESOURCEA(133)));
     return fn;
+}
+
+void FlushWin32MenuThemes() {
+    static auto fn = reinterpret_cast<FlushMenuThemesFn>(
+        GetProcAddress(GetUxThemeModule(), MAKEINTRESOURCEA(136)));
+    if (fn) {
+        fn();
+    }
+}
+
+void ApplyWin32AppDarkModePreference(bool use_dark) {
+    const DWORD build = GetWindowsBuildNumber();
+    if (build != 0 && build < 17763) {
+        return;
+    }
+    if (auto set_app_mode = GetSetPreferredAppModeFn()) {
+        if (build >= 18362 || build == 0) {
+            // Windows 10 1903+ (Build 18362+): SetPreferredAppMode(ForceDark = 2, ForceLight = 3).
+            set_app_mode(use_dark ? 2 : 3);
+        } else {
+            // Windows 10 1809 (Build 17763): ordinal 135 is AllowDarkModeForApp(BOOL).
+            set_app_mode(use_dark ? 1 : 0);
+        }
+    }
+}
+
+bool ApplyDwmDarkModeAttribute(HWND hwnd, bool use_dark) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    BOOL dark = use_dark ? TRUE : FALSE;
+    // DWMWA_USE_IMMERSIVE_DARK_MODE is 20 on Windows 10 20H1 (Build 18985+) and Windows 11,
+    // and was 19 on Windows 10 1809-1909 (Builds 17763-18363).
+    HRESULT hr = DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+    if (FAILED(hr)) {
+        hr = DwmSetWindowAttribute(hwnd, 19 /* DWMWA_USE_IMMERSIVE_DARK_MODE (pre-20H1) */, &dark, sizeof(dark));
+    }
+    return SUCCEEDED(hr);
 }
 
 void ApplyNativeEditTheme(HWND hwnd, bool use_dark) {
@@ -86,15 +147,16 @@ void ApplyNativeEditTheme(HWND hwnd, bool use_dark) {
     UpdateWindow(hwnd);
 }
 
-void SetWindowRightToLeft(HWND hwnd, bool /*right_to_left*/) {
-    SetProcessDefaultLayout(0);
+void SetWindowRightToLeft(HWND hwnd, bool right_to_left) {
+    SetProcessDefaultLayout(right_to_left ? LAYOUT_RTL : 0);
     if (!hwnd || !IsWindow(hwnd)) return;
     LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     const LONG_PTR rtl_flags = static_cast<LONG_PTR>(WS_EX_LAYOUTRTL) |
                                static_cast<LONG_PTR>(WS_EX_RTLREADING) |
                                static_cast<LONG_PTR>(WS_EX_RIGHT);
-    if (ex_style & rtl_flags) {
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & ~rtl_flags);
+    const LONG_PTR new_style = right_to_left ? (ex_style | rtl_flags) : (ex_style & ~rtl_flags);
+    if (new_style != ex_style) {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
@@ -106,14 +168,11 @@ BOOL CALLBACK ApplyChildRightToLeft(HWND child, LPARAM rtl_param) {
 }
 
 void ApplyWin32DarkModePreference(HWND hwnd, bool use_dark) {
-    if (auto set_app_mode = GetSetPreferredAppModeFn()) {
-        // PreferredAppMode: ForceDark = 2, ForceLight = 3. Radium paints its
-        // own surfaces, while this keeps native child controls in that mode.
-        set_app_mode(use_dark ? 2 : 3);
-    }
+    ApplyWin32AppDarkModePreference(use_dark);
     if (auto allow_window_dark = GetAllowDarkModeForWindowFn()) {
         allow_window_dark(hwnd, use_dark ? TRUE : FALSE);
     }
+    FlushWin32MenuThemes();
 }
 
 BOOL CALLBACK ApplyChildDarkModePreference(HWND child, LPARAM use_dark_param) {
@@ -129,19 +188,44 @@ BOOL CALLBACK ApplyChildDarkModePreference(HWND child, LPARAM use_dark_param) {
     return TRUE;
 }
 
+void ForceWin10TitleBarRedraw(HWND hwnd) {
+    // Windows 10 DWM does not always repaint the non-client caption bar immediately
+    // after DWMWA_USE_IMMERSIVE_DARK_MODE changes on an existing window.
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    if (IsWindowVisible(hwnd)) {
+        const bool is_active = (GetForegroundWindow() == hwnd);
+        SendMessageW(hwnd, WM_NCACTIVATE, is_active ? FALSE : TRUE, 0);
+        SendMessageW(hwnd, WM_NCACTIVATE, is_active ? TRUE : FALSE, 0);
+    }
+}
+
 void ApplyNativeWindowTheme(HWND hwnd, const ThemePalette& palette) {
-    BOOL use_dark = palette.mode != ThemeMode::kLight;
+    if (!hwnd || !IsWindow(hwnd)) return;
+    const bool use_dark = palette.mode != ThemeMode::kLight;
     const bool right_to_left = GetLocalizationManager().IsRightToLeft();
     SetWindowRightToLeft(hwnd, right_to_left);
     EnumChildWindows(hwnd, ApplyChildRightToLeft, right_to_left ? TRUE : FALSE);
-    ApplyWin32DarkModePreference(hwnd, use_dark != FALSE);
-    EnumChildWindows(hwnd, ApplyChildDarkModePreference, static_cast<LPARAM>(use_dark));
-    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &use_dark, sizeof(use_dark));
-    COLORREF caption = palette.app_background.ToWin32ColorRef();
-    DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
-    COLORREF text = palette.text_primary.ToWin32ColorRef();
-    DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &text, sizeof(text));
-    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    ApplyWin32DarkModePreference(hwnd, use_dark);
+    EnumChildWindows(hwnd, ApplyChildDarkModePreference, static_cast<LPARAM>(use_dark ? TRUE : FALSE));
+    ApplyDwmDarkModeAttribute(hwnd, use_dark);
+    if (IsWindows11OrGreater()) {
+        DWORD corner_pref = 2; // DWMWCP_ROUND
+        DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corner_pref, sizeof(corner_pref));
+        DWORD backdrop = 2; // DWMSBT_MAINWINDOW (Mica)
+        if (FAILED(DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &backdrop, sizeof(backdrop)))) {
+            BOOL mica_legacy = TRUE;
+            DwmSetWindowAttribute(hwnd, 1029 /* DWMWA_MICA_EFFECT */, &mica_legacy, sizeof(mica_legacy));
+        }
+        COLORREF caption = palette.app_background.ToWin32ColorRef();
+        DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
+        COLORREF text = palette.text_primary.ToWin32ColorRef();
+        DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &text, sizeof(text));
+    }
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+    if (!IsWindows11OrGreater()) {
+        ForceWin10TitleBarRedraw(hwnd);
+    }
 }
 
 #else

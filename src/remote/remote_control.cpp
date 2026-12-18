@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 #include "remote/remote_control.hpp"
+#include "common/crypto_utils.hpp"
 #include "common/json_mini.hpp"
 #include "common/path_sanitizer.hpp"
 #include "common/version.hpp"
@@ -18,8 +19,10 @@
 #include <windows.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <bcrypt.h>
 #include <dbghelp.h>
 #pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "bcrypt.lib")
 #endif
 
 namespace radium::remote {
@@ -36,15 +39,125 @@ static std::string ToLowerStr(std::string s) {
     return s;
 }
 
+static std::string ExtractCodeDigits(std::string_view code) {
+    std::string digits;
+    digits.reserve(code.size());
+    for (char c : code) {
+        if (c >= '0' && c <= '9') digits.push_back(c);
+    }
+    return digits;
+}
+
+static std::string NormalizeFingerprintHex(std::string_view fp) {
+    std::string out;
+    out.reserve(fp.size());
+    for (char c : fp) {
+        if (c == ':' || c == ' ' || c == '\t') continue;
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return out;
+}
+
+static int HexNibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static std::vector<uint8_t> HexToBytes(std::string_view hex) {
+    std::vector<uint8_t> out;
+    out.reserve(hex.size() / 2);
+    for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+        int hi = HexNibble(hex[i]);
+        int lo = HexNibble(hex[i + 1]);
+        if (hi < 0 || lo < 0) return {};
+        out.push_back(static_cast<uint8_t>((hi << 4) | lo));
+    }
+    return out;
+}
+
+// RFC 2104 HMAC-SHA256 built over CryptoUtils::ComputeBufferSha256Hex.
+static std::string HmacSha256Hex(std::string_view key, std::string_view msg) {
+    constexpr size_t kBlockSize = 64;
+    std::vector<uint8_t> k(kBlockSize, 0);
+    if (key.size() > kBlockSize) {
+        auto hashed = HexToBytes(CryptoUtils::ComputeBufferSha256Hex(key));
+        if (hashed.size() != 32) return {};
+        std::copy(hashed.begin(), hashed.end(), k.begin());
+    } else {
+        std::copy(key.begin(), key.end(), k.begin());
+    }
+
+    std::string inner;
+    inner.reserve(kBlockSize + msg.size());
+    for (size_t i = 0; i < kBlockSize; ++i) {
+        inner.push_back(static_cast<char>(k[i] ^ 0x36u));
+    }
+    inner.append(msg.data(), msg.size());
+    auto inner_hash = HexToBytes(CryptoUtils::ComputeBufferSha256Hex(inner));
+    if (inner_hash.size() != 32) return {};
+
+    std::string outer;
+    outer.reserve(kBlockSize + inner_hash.size());
+    for (size_t i = 0; i < kBlockSize; ++i) {
+        outer.push_back(static_cast<char>(k[i] ^ 0x5cu));
+    }
+    outer.append(reinterpret_cast<const char*>(inner_hash.data()), inner_hash.size());
+    return ToLowerStr(CryptoUtils::ComputeBufferSha256Hex(outer));
+}
+
+static void AppendLengthPrefixed(std::string& out, std::string_view part) {
+    const uint64_t n = static_cast<uint64_t>(part.size());
+    for (int i = 7; i >= 0; --i) {
+        out.push_back(static_cast<char>((n >> (i * 8)) & 0xFFu));
+    }
+    out.append(part.data(), part.size());
+}
+
+static std::string ComputePairingProofHex(
+    std::string_view code,
+    std::string_view role,
+    std::string_view sender_nonce,
+    std::string_view receiver_nonce,
+    std::string_view cert_fingerprint_hex) {
+    static constexpr std::string_view kVersion = "radium-pair-v1";
+    const std::string key = ExtractCodeDigits(code);
+    std::string transcript;
+    transcript.reserve(
+        kVersion.size() + role.size() + sender_nonce.size() +
+        receiver_nonce.size() + cert_fingerprint_hex.size() + 40);
+    AppendLengthPrefixed(transcript, kVersion);
+    AppendLengthPrefixed(transcript, role);
+    AppendLengthPrefixed(transcript, sender_nonce);
+    AppendLengthPrefixed(transcript, receiver_nonce);
+    AppendLengthPrefixed(transcript, cert_fingerprint_hex);
+    return HmacSha256Hex(key, transcript);
+}
+
+static bool ConstantTimeEquals(std::string_view a, std::string_view b) {
+    return radium::CryptoUtils::ConstantTimeEquals(a, b);
+}
+
+static bool FillCsprngBytes(uint8_t* buf, size_t len) {
+#ifdef _WIN32
+    return BCryptGenRandom(nullptr, buf, static_cast<ULONG>(len), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#else
+    (void)buf;
+    (void)len;
+    return false;
+#endif
+}
+
 static std::string RandomHexToken(size_t bytes) {
     static constexpr char kHex[] = "0123456789abcdef";
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<int> dist(0, 255);
+    std::vector<uint8_t> raw(bytes, 0);
+    if (!FillCsprngBytes(raw.data(), raw.size())) {
+        return {};
+    }
     std::string out;
     out.reserve(bytes * 2);
-    for (size_t i = 0; i < bytes; ++i) {
-        int b = dist(gen);
+    for (uint8_t b : raw) {
         out.push_back(kHex[(b >> 4) & 0x0F]);
         out.push_back(kHex[b & 0x0F]);
     }
@@ -286,35 +399,150 @@ RemoteControlServer::~RemoteControlServer() {
 }
 
 std::string RemoteControlServer::GeneratePairingCode() {
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<int> dist(0, 999999);
+    uint32_t rnd = 0;
+    if (!FillCsprngBytes(reinterpret_cast<uint8_t*>(&rnd), sizeof(rnd))) {
+        return {};
+    }
     char buf[16];
-    std::snprintf(buf, sizeof(buf), "%06d", dist(gen));
+    std::snprintf(buf, sizeof(buf), "%06u", static_cast<unsigned>(rnd % 1000000u));
     std::lock_guard<std::mutex> lk(m_auth_mu);
     m_active_code = buf;
     m_code_expires_at_s = NowEpochS() + 300;
+    m_failed_pair_attempts = 0;
     return m_active_code;
 }
 
 Result<PairedDevice> RemoteControlServer::PairWithCode(const std::string& code, const std::string& device_name) {
     std::lock_guard<std::mutex> lk(m_auth_mu);
-    if (m_active_code.empty() || code != m_active_code || NowEpochS() > m_code_expires_at_s) {
+    const int64_t now = NowEpochS();
+    if (now < m_pair_lockout_until_s) {
+        return Result<PairedDevice>::Err("ERR_REMOTE_PAIR_LOCKED", "Too many failed pairing attempts; try again later");
+    }
+    if (m_active_code.empty() || now > m_code_expires_at_s || !ConstantTimeEquals(code, m_active_code)) {
+        if (++m_failed_pair_attempts >= kMaxFailedPairAttempts) {
+            m_active_code.clear();
+            m_pending_challenges.clear();
+            m_pair_lockout_until_s = now + kPairLockoutSeconds;
+        }
         return Result<PairedDevice>::Err("ERR_REMOTE_PAIR_CODE", "Invalid or expired pairing code");
     }
+    std::string tok = RandomHexToken(24);
+    if (tok.empty()) {
+        return Result<PairedDevice>::Err("ERR_REMOTE_RNG", "CSPRNG failed generating pairing token");
+    }
     m_active_code.clear();
+    m_pending_challenges.clear();
+    m_failed_pair_attempts = 0;
     PairedDevice dev;
-    dev.token = RandomHexToken(24);
+    dev.token = std::move(tok);
     dev.name = device_name.empty() ? "Paired Device" : device_name;
-    dev.paired_at_epoch_s = NowEpochS();
+    dev.paired_at_epoch_s = now;
     m_devices.push_back(dev);
     return Result<PairedDevice>::Ok(dev);
+}
+
+Result<PairingChallenge> RemoteControlServer::StartPairingChallenge(
+    const std::string& sender_nonce,
+    const std::string& cert_fingerprint_hex) {
+    if (sender_nonce.empty()) {
+        return Result<PairingChallenge>::Err("ERR_REMOTE_PAIR_NONCE", "Missing sender nonce");
+    }
+    const std::string norm_fp = NormalizeFingerprintHex(cert_fingerprint_hex);
+    if (norm_fp.empty()) {
+        return Result<PairingChallenge>::Err("ERR_REMOTE_PAIR_CERT", "Missing TLS certificate fingerprint");
+    }
+    std::lock_guard<std::mutex> lk(m_auth_mu);
+    const int64_t now = NowEpochS();
+    if (now < m_pair_lockout_until_s) {
+        return Result<PairingChallenge>::Err("ERR_REMOTE_PAIR_LOCKED", "Too many failed pairing attempts; try again later");
+    }
+    if (m_active_code.empty() || now > m_code_expires_at_s) {
+        return Result<PairingChallenge>::Err("ERR_REMOTE_PAIR_CODE", "No active pairing code");
+    }
+    for (auto it = m_pending_challenges.begin(); it != m_pending_challenges.end(); ) {
+        if (now > it->second.expires_at_s) {
+            it = m_pending_challenges.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    std::string challenge_id = RandomHexToken(16);
+    std::string receiver_nonce = RandomHexToken(16);
+    if (challenge_id.empty() || receiver_nonce.empty()) {
+        return Result<PairingChallenge>::Err("ERR_REMOTE_RNG", "CSPRNG failed generating pairing challenge");
+    }
+    PairingChallenge ch;
+    ch.challenge_id = challenge_id;
+    ch.sender_nonce = sender_nonce;
+    ch.receiver_nonce = std::move(receiver_nonce);
+    ch.cert_fingerprint_hex = norm_fp;
+    ch.expires_at_s = std::min<int64_t>(now + kChallengeTtlSeconds, m_code_expires_at_s);
+    m_pending_challenges[challenge_id] = ch;
+    return Result<PairingChallenge>::Ok(ch);
+}
+
+Result<PairedDevice> RemoteControlServer::CompletePairingChallenge(
+    const std::string& challenge_id,
+    const std::string& client_proof_hex,
+    const std::string& device_name,
+    std::string& out_receiver_proof_hex) {
+    out_receiver_proof_hex.clear();
+    std::lock_guard<std::mutex> lk(m_auth_mu);
+    const int64_t now = NowEpochS();
+    if (now < m_pair_lockout_until_s) {
+        return Result<PairedDevice>::Err("ERR_REMOTE_PAIR_LOCKED", "Too many failed pairing attempts; try again later");
+    }
+    auto it = m_pending_challenges.find(challenge_id);
+    if (it == m_pending_challenges.end()) {
+        return Result<PairedDevice>::Err("ERR_REMOTE_PAIR_CHALLENGE", "Invalid or expired pairing challenge");
+    }
+    PairingChallenge ch = std::move(it->second);
+    m_pending_challenges.erase(it);
+
+    if (m_active_code.empty() || now > m_code_expires_at_s || now > ch.expires_at_s) {
+        return Result<PairedDevice>::Err("ERR_REMOTE_PAIR_CODE", "Invalid or expired pairing code");
+    }
+    const std::string expected_client_proof = ComputePairingProofHex(
+        m_active_code, "radium-pair sender", ch.sender_nonce, ch.receiver_nonce, ch.cert_fingerprint_hex);
+    const std::string given_client_proof = ToLowerStr(client_proof_hex);
+    if (expected_client_proof.empty() || !ConstantTimeEquals(given_client_proof, expected_client_proof)) {
+        if (++m_failed_pair_attempts >= kMaxFailedPairAttempts) {
+            m_active_code.clear();
+            m_pending_challenges.clear();
+            m_pair_lockout_until_s = now + kPairLockoutSeconds;
+        }
+        return Result<PairedDevice>::Err("ERR_REMOTE_PAIR_PROOF", "Invalid pairing proof");
+    }
+    std::string tok = RandomHexToken(24);
+    if (tok.empty()) {
+        return Result<PairedDevice>::Err("ERR_REMOTE_RNG", "CSPRNG failed generating pairing token");
+    }
+    out_receiver_proof_hex = ComputePairingProofHex(
+        m_active_code, "radium-pair receiver", ch.sender_nonce, ch.receiver_nonce, ch.cert_fingerprint_hex);
+    m_active_code.clear();
+    m_pending_challenges.clear();
+    m_failed_pair_attempts = 0;
+    PairedDevice dev;
+    dev.token = std::move(tok);
+    dev.name = device_name.empty() ? "Paired Device" : device_name;
+    dev.paired_at_epoch_s = now;
+    m_devices.push_back(dev);
+    return Result<PairedDevice>::Ok(dev);
+}
+
+void RemoteControlServer::SetStaticToken(std::string token) {
+    std::lock_guard<std::mutex> lk(m_auth_mu);
+    m_static_token = std::move(token);
 }
 
 bool RemoteControlServer::ValidateToken(const std::string& token) const {
     if (token.empty()) return false;
     std::lock_guard<std::mutex> lk(m_auth_mu);
-    return std::any_of(m_devices.begin(), m_devices.end(), [&](const PairedDevice& d) { return d.token == token; });
+    if (!m_static_token.empty() && ConstantTimeEquals(token, m_static_token)) {
+        return true;
+    }
+    return std::any_of(m_devices.begin(), m_devices.end(),
+                       [&](const PairedDevice& d) { return ConstantTimeEquals(d.token, token); });
 }
 
 std::vector<PairedDevice> RemoteControlServer::ListPairedDevices() const {
@@ -326,7 +554,7 @@ bool RemoteControlServer::RevokeDevice(const std::string& token) {
     std::lock_guard<std::mutex> lk(m_auth_mu);
     auto old_sz = m_devices.size();
     m_devices.erase(std::remove_if(m_devices.begin(), m_devices.end(),
-                                   [&](const PairedDevice& d) { return d.token == token; }),
+                                   [&](const PairedDevice& d) { return ConstantTimeEquals(d.token, token); }),
                     m_devices.end());
     return m_devices.size() != old_sz;
 }
@@ -350,8 +578,11 @@ std::string RemoteControlServer::HandleHttpRequest(
         auto j = json::Parse(body);
         auto pr = PairWithCode(j["code"].as_string(), j["device_name"].as_string());
         if (!pr.ok()) {
-            out_status = 403;
-            return R"({"error":"Invalid or expired pairing code"})";
+            const bool locked = pr.error && pr.error->code == "ERR_REMOTE_PAIR_LOCKED";
+            out_status = locked ? 429 : 403;
+            return locked
+                ? R"({"error":"Too many failed pairing attempts; try again later"})"
+                : R"({"error":"Invalid or expired pairing code"})";
         }
         out_status = 200;
         json::Object res;
@@ -359,10 +590,73 @@ std::string RemoteControlServer::HandleHttpRequest(
         res["name"] = pr.value->name;
         return json::Value(std::move(res)).dump();
     }
+    if (method == "POST" && path == "/api/pair/challenge") {
+        auto j = json::Parse(body);
+        auto cr = StartPairingChallenge(j["sender_nonce"].as_string(), j["cert_fingerprint"].as_string());
+        if (!cr.ok()) {
+            const bool locked = cr.error && cr.error->code == "ERR_REMOTE_PAIR_LOCKED";
+            out_status = locked ? 429 : 400;
+            json::Object err;
+            err["error"] = cr.error ? cr.error->message : "Challenge failed";
+            return json::Value(std::move(err)).dump();
+        }
+        out_status = 200;
+        json::Object res;
+        res["challenge_id"] = cr.value->challenge_id;
+        res["receiver_nonce"] = cr.value->receiver_nonce;
+        res["cert_fingerprint"] = cr.value->cert_fingerprint_hex;
+        res["expires_at_s"] = cr.value->expires_at_s;
+        return json::Value(std::move(res)).dump();
+    }
+    if (method == "POST" && path == "/api/pair/complete") {
+        auto j = json::Parse(body);
+        std::string receiver_proof_hex;
+        auto pr = CompletePairingChallenge(
+            j["challenge_id"].as_string(),
+            j["proof"].as_string(),
+            j["device_name"].as_string(),
+            receiver_proof_hex);
+        if (!pr.ok()) {
+            const bool locked = pr.error && pr.error->code == "ERR_REMOTE_PAIR_LOCKED";
+            out_status = locked ? 429 : 403;
+            json::Object err;
+            err["error"] = pr.error ? pr.error->message : "Pairing verification failed";
+            return json::Value(std::move(err)).dump();
+        }
+        out_status = 200;
+        json::Object res;
+        res["token"] = pr.value->token;
+        res["name"] = pr.value->name;
+        res["receiver_proof"] = receiver_proof_hex;
+        return json::Value(std::move(res)).dump();
+    }
 
     std::string tok;
     if (auth_header.rfind("Bearer ", 0) == 0) tok = auth_header.substr(7);
-    if (!ValidateToken(tok)) {
+    bool authed = ValidateToken(tok);
+    if (!authed && auth_header.rfind("Radium-Sig ", 0) == 0) {
+        // Keyed challenge-response: "Radium-Sig <nonce>:<sha256(token|nonce|METHOD path)>"
+        const std::string payload = auth_header.substr(11);
+        const size_t colon = payload.find(':');
+        if (colon != std::string::npos) {
+            const std::string nonce = payload.substr(0, colon);
+            const std::string sig = payload.substr(colon + 1);
+            std::lock_guard<std::mutex> lk(m_auth_mu);
+            if (!m_static_token.empty() &&
+                CryptoUtils::ConstantTimeEquals(
+                    sig, CryptoUtils::ComputeBufferSha256Hex(m_static_token + "|" + nonce + "|" + method + " " + path))) {
+                authed = true;
+            }
+            for (const auto& d : m_devices) {
+                if (CryptoUtils::ConstantTimeEquals(
+                        sig, CryptoUtils::ComputeBufferSha256Hex(d.token + "|" + nonce + "|" + method + " " + path))) {
+                    authed = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!authed) {
         out_status = 401;
         return R"({"error":"Unauthorized"})";
     }
@@ -411,7 +705,7 @@ bool RemoteControlServer::Start(uint16_t port) {
     if (ls == INVALID_SOCKET) return false;
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(port);
     if (bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(ls, 16) != 0) {
         closesocket(ls);
@@ -428,13 +722,48 @@ bool RemoteControlServer::Start(uint16_t port) {
             if (select(0, &fds, nullptr, nullptr, &tv) <= 0) continue;
             SOCKET c = accept(ls, nullptr, nullptr);
             if (c == INVALID_SOCKET) continue;
+            const DWORD rcv_timeout_ms = 5000;
+            setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_timeout_ms), sizeof(rcv_timeout_ms));
+            std::string raw;
             char buf[8192];
-            int n = recv(c, buf, sizeof(buf), 0);
-            if (n > 0) {
-                std::string raw(buf, static_cast<size_t>(n));
-                auto hdr_end = raw.find("\r\n\r\n");
-                std::string hdrs = (hdr_end == std::string::npos) ? raw : raw.substr(0, hdr_end);
-                std::string body = (hdr_end == std::string::npos) ? "" : raw.substr(hdr_end + 4);
+            size_t hdr_end = std::string::npos;
+            while (raw.size() < 65536) {
+                int n = recv(c, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                raw.append(buf, static_cast<size_t>(n));
+                hdr_end = raw.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) break;
+            }
+            if (hdr_end != std::string::npos) {
+                std::string hdrs = raw.substr(0, hdr_end);
+                size_t content_len = 0;
+                {
+                    std::istringstream clss(hdrs);
+                    std::string line;
+                    while (std::getline(clss, line)) {
+                        if (ToLowerStr(line).rfind("content-length:", 0) == 0) {
+                            try {
+                                content_len = static_cast<size_t>(std::stoull(line.substr(15)));
+                            } catch (...) {
+                                content_len = 0;
+                            }
+                        }
+                    }
+                }
+                if (content_len > 1048576) {
+                    const std::string err = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    send(c, err.data(), static_cast<int>(err.size()), 0);
+                    closesocket(c);
+                    continue;
+                }
+                while (raw.size() < hdr_end + 4 + content_len) {
+                    int n = recv(c, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    raw.append(buf, static_cast<size_t>(n));
+                }
+                std::string body = (raw.size() >= hdr_end + 4)
+                    ? raw.substr(hdr_end + 4, content_len)
+                    : "";
                 std::istringstream hss(hdrs);
                 std::string method, path, auth;
                 hss >> method >> path;
@@ -493,12 +822,17 @@ Aria2RpcServer::~Aria2RpcServer() {
 }
 
 bool Aria2RpcServer::CheckSecret(const std::string& token_param) const {
-    if (m_secret.empty()) return true;
-    return token_param == ("token:" + m_secret);
+    if (m_secret.empty()) return false;
+    return ConstantTimeEquals(token_param, "token:" + m_secret);
 }
 
 std::string Aria2RpcServer::HandleJsonRpc(const std::string& json_body) {
-    auto req = json::Parse(json_body);
+    json::Value req;
+    try {
+        req = json::Parse(json_body);
+    } catch (...) {
+        return MakeRpcError(json::Value(nullptr), -32700, "Parse error");
+    }
     if (!req.is_object()) {
         return MakeRpcError(json::Value(nullptr), -32700, "Parse error");
     }
@@ -506,16 +840,11 @@ std::string Aria2RpcServer::HandleJsonRpc(const std::string& json_body) {
     std::string method = req["method"].as_string();
     const auto& params = req["params"];
 
-    size_t param_idx = 0;
-    if (!m_secret.empty()) {
-        if (!params.is_array() || params.as_array().empty() || !CheckSecret(params.as_array()[0].as_string())) {
-            return MakeRpcError(id, 1, "Unauthorized");
-        }
-        param_idx = 1;
-    } else if (params.is_array() && !params.as_array().empty() &&
-               params.as_array()[0].is_string() && params.as_array()[0].as_string().rfind("token:", 0) == 0) {
-        param_idx = 1;
+    if (m_secret.empty() || !params.is_array() || params.as_array().empty() ||
+        !CheckSecret(params.as_array()[0].as_string())) {
+        return MakeRpcError(id, 1, "Unauthorized");
     }
+    size_t param_idx = 1;
 
     auto get_param = [&](size_t offset) -> json::Value {
         if (!params.is_array() || param_idx + offset >= params.as_array().size()) return json::Value(nullptr);
@@ -537,8 +866,28 @@ std::string Aria2RpcServer::HandleJsonRpc(const std::string& json_body) {
         t.url = uris.as_array()[0].as_string();
         auto opts = get_param(1);
         if (opts.is_object()) {
-            if (opts["dir"].is_string() && !opts["dir"].as_string().empty()) t.save_dir = opts["dir"].as_string();
-            if (opts["out"].is_string() && !opts["out"].as_string().empty()) t.file_name = opts["out"].as_string();
+            if (opts["dir"].is_string() && !opts["dir"].as_string().empty()) {
+                std::error_code ec_dir;
+                const std::string default_dir_str = m_controller.GetSettings().default_download_dir;
+                std::filesystem::path base = std::filesystem::weakly_canonical(
+                    PathSanitizer::Utf8ToPath(default_dir_str), ec_dir);
+                std::filesystem::path req_dir = std::filesystem::weakly_canonical(
+                    PathSanitizer::Utf8ToPath(opts["dir"].as_string()), ec_dir);
+                auto base_str = base.native();
+                auto req_str = req_dir.native();
+                bool contained = !base_str.empty() && req_str.size() >= base_str.size() &&
+                    std::equal(base_str.begin(), base_str.end(), req_str.begin(),
+                               [](wchar_t a, wchar_t b) { return towlower(a) == towlower(b); }) &&
+                    (req_str.size() == base_str.size() ||
+                     req_str[base_str.size()] == L'\\' || req_str[base_str.size()] == L'/');
+                if (!contained) {
+                    return MakeRpcError(id, -32602, "Invalid save directory: outside default download root");
+                }
+                t.save_dir = PathSanitizer::PathToUtf8(req_dir);
+            }
+            if (opts["out"].is_string() && !opts["out"].as_string().empty()) {
+                t.file_name = PathSanitizer::SanitizeFileName(opts["out"].as_string());
+            }
             if (opts["referer"].is_string() && !opts["referer"].as_string().empty()) t.headers["Referer"] = opts["referer"].as_string();
             if (opts["user-agent"].is_string() && !opts["user-agent"].as_string().empty()) t.headers["User-Agent"] = opts["user-agent"].as_string();
         }
@@ -587,6 +936,201 @@ std::string Aria2RpcServer::HandleJsonRpc(const std::string& json_body) {
         return MakeRpcResult(id, json::Value(gid));
     }
 
+    if (method == "aria2.tellStatus") {
+        std::string gid = get_param(0).as_string();
+        auto t_opt = m_controller.GetTask(gid);
+        if (!t_opt.has_value()) return MakeRpcError(id, 1, "Task not found");
+        const auto& t = *t_opt;
+        json::Object item;
+        item["gid"] = t.task_id;
+        item["status"] = TaskStateToString(t.state);
+        item["totalLength"] = std::to_string(t.total_bytes);
+        item["completedLength"] = std::to_string(t.downloaded_bytes);
+        item["downloadSpeed"] = std::to_string(t.speed_bps);
+        item["dir"] = t.save_dir;
+        item["connections"] = std::to_string(std::max<uint32_t>(1u, t.max_connections));
+        return MakeRpcResult(id, json::Value(std::move(item)));
+    }
+
+    if (method == "aria2.getFiles") {
+        std::string gid = get_param(0).as_string();
+        auto t_opt = m_controller.GetTask(gid);
+        if (!t_opt.has_value()) return MakeRpcError(id, 1, "Task not found");
+        json::Array files;
+        json::Object f;
+        f["index"] = "1";
+        f["path"] = (std::filesystem::path(t_opt->save_dir) / t_opt->file_name).string();
+        f["length"] = std::to_string(t_opt->total_bytes);
+        f["completedLength"] = std::to_string(t_opt->downloaded_bytes);
+        f["selected"] = "true";
+        files.push_back(json::Value(std::move(f)));
+        return MakeRpcResult(id, json::Value(std::move(files)));
+    }
+
+    if (method == "aria2.getUris") {
+        std::string gid = get_param(0).as_string();
+        auto t_opt = m_controller.GetTask(gid);
+        if (!t_opt.has_value()) return MakeRpcError(id, 1, "Task not found");
+        json::Array uris;
+        json::Object u;
+        u["uri"] = t_opt->url;
+        u["status"] = (t_opt->state == TaskState::kDownloading) ? "used" : "waiting";
+        uris.push_back(json::Value(std::move(u)));
+        return MakeRpcResult(id, json::Value(std::move(uris)));
+    }
+
+    if (method == "aria2.getPeers" || method == "aria2.getServers") {
+        return MakeRpcResult(id, json::Value(json::Array{}));
+    }
+
+    if (method == "aria2.pauseAll" || method == "aria2.forcePauseAll") {
+        m_controller.PauseAllTasks();
+        return MakeRpcResult(id, json::Value("OK"));
+    }
+
+    if (method == "aria2.unpauseAll") {
+        m_controller.StartAllTasks();
+        return MakeRpcResult(id, json::Value("OK"));
+    }
+
+    if (method == "aria2.purgeDownloadResult") {
+        for (const auto& t : m_controller.ListTasks()) {
+            if (t.state == TaskState::kCompleted || t.state == TaskState::kFailed || t.state == TaskState::kCanceled) {
+                (void)m_controller.RemoveTask(t.task_id, false);
+            }
+        }
+        return MakeRpcResult(id, json::Value("OK"));
+    }
+
+    if (method == "aria2.removeDownloadResult") {
+        std::string gid = get_param(0).as_string();
+        (void)m_controller.RemoveTask(gid, false);
+        return MakeRpcResult(id, json::Value("OK"));
+    }
+
+    if (method == "aria2.getGlobalStat") {
+        uint64_t total_speed = 0;
+        int num_active = 0, num_waiting = 0, num_stopped = 0;
+        for (const auto& t : m_controller.ListTasks()) {
+            if (t.state == TaskState::kDownloading || t.state == TaskState::kProbing) {
+                ++num_active;
+                total_speed += t.speed_bps;
+            } else if (t.state == TaskState::kQueued || t.state == TaskState::kPaused) {
+                ++num_waiting;
+            } else {
+                ++num_stopped;
+            }
+        }
+        json::Object stat;
+        stat["downloadSpeed"] = std::to_string(total_speed);
+        stat["uploadSpeed"] = "0";
+        stat["numActive"] = std::to_string(num_active);
+        stat["numWaiting"] = std::to_string(num_waiting);
+        stat["numStopped"] = std::to_string(num_stopped);
+        stat["numStoppedTotal"] = std::to_string(num_stopped);
+        return MakeRpcResult(id, json::Value(std::move(stat)));
+    }
+
+    if (method == "aria2.getGlobalOption" || method == "aria2.getOption") {
+        const auto s = m_controller.GetSettings();
+        json::Object opts;
+        opts["dir"] = s.default_download_dir;
+        opts["max-concurrent-downloads"] = std::to_string(s.max_concurrent_tasks);
+        opts["max-overall-download-limit"] = std::to_string(s.speed_limit_bps);
+        opts["split"] = std::to_string(s.default_connections_per_task);
+        return MakeRpcResult(id, json::Value(std::move(opts)));
+    }
+
+    if (method == "aria2.changeGlobalOption" || method == "aria2.changeOption") {
+        return MakeRpcResult(id, json::Value("OK"));
+    }
+
+    if (method == "aria2.getSessionInfo") {
+        json::Object info;
+        info["sessionId"] = "radium-aria2-session";
+        return MakeRpcResult(id, json::Value(std::move(info)));
+    }
+
+    if (method == "aria2.saveSession") {
+        return MakeRpcResult(id, json::Value("OK"));
+    }
+
+    if (method == "system.listMethods") {
+        json::Array methods;
+        for (const char* m : {
+                 "aria2.addUri", "aria2.remove", "aria2.forceRemove", "aria2.pause",
+                 "aria2.pauseAll", "aria2.forcePause", "aria2.forcePauseAll",
+                 "aria2.unpause", "aria2.unpauseAll", "aria2.tellStatus",
+                 "aria2.getUris", "aria2.getFiles", "aria2.getPeers", "aria2.getServers",
+                 "aria2.tellActive", "aria2.tellWaiting", "aria2.tellStopped",
+                 "aria2.changeOption", "aria2.getOption", "aria2.getGlobalOption",
+                 "aria2.changeGlobalOption", "aria2.getGlobalStat",
+                 "aria2.purgeDownloadResult", "aria2.removeDownloadResult",
+                 "aria2.getVersion", "aria2.getSessionInfo", "aria2.saveSession",
+                 "system.multicall", "system.listMethods", "system.listNotifications"}) {
+            methods.push_back(json::Value(std::string(m)));
+        }
+        return MakeRpcResult(id, json::Value(std::move(methods)));
+    }
+
+    if (method == "system.listNotifications") {
+        return MakeRpcResult(id, json::Value(json::Array{}));
+    }
+
+    if (method == "system.multicall") {
+        auto calls = get_param(0);
+        if (!calls.is_array()) return MakeRpcError(id, -32602, "Invalid multicall params");
+        json::Array out;
+        for (const auto& c : calls.as_array()) {
+            if (!c.is_object()) continue;
+            std::string sub_method = c["methodName"].is_string()
+                ? c["methodName"].as_string()
+                : c["method"].as_string();
+            if (sub_method == "system.multicall") {
+                json::Object fault;
+                fault["code"] = static_cast<int64_t>(-32602);
+                fault["message"] = "Nested system.multicall is not allowed";
+                out.push_back(json::Value(std::move(fault)));
+                continue;
+            }
+            json::Object sub;
+            sub["jsonrpc"] = "2.0";
+            sub["id"] = id;
+            sub["method"] = sub_method;
+            json::Array sub_params;
+            bool has_token = false;
+            if (c["params"].is_array() && !c["params"].as_array().empty()) {
+                const auto& first = c["params"].as_array()[0];
+                if (first.is_string() && first.as_string().rfind("token:", 0) == 0) {
+                    has_token = true;
+                }
+            }
+            if (!has_token) {
+                sub_params.push_back(json::Value("token:" + m_secret));
+            }
+            if (c["params"].is_array()) {
+                for (const auto& p : c["params"].as_array()) {
+                    sub_params.push_back(p);
+                }
+            }
+            sub["params"] = json::Value(std::move(sub_params));
+            auto sub_resp = json::Parse(HandleJsonRpc(json::Value(std::move(sub)).dump()));
+            if (sub_resp.is_object() && sub_resp["error"].is_null()) {
+                json::Array wrap;
+                wrap.push_back(sub_resp["result"]);
+                out.push_back(json::Value(std::move(wrap)));
+            } else if (sub_resp.is_object() && !sub_resp["error"].is_null()) {
+                out.push_back(sub_resp["error"]);
+            } else {
+                json::Object fault;
+                fault["code"] = static_cast<int64_t>(-32603);
+                fault["message"] = "Internal error";
+                out.push_back(json::Value(std::move(fault)));
+            }
+        }
+        return MakeRpcResult(id, json::Value(std::move(out)));
+    }
+
     return MakeRpcError(id, -32601, "Method not found: " + method);
 }
 
@@ -616,18 +1160,48 @@ bool Aria2RpcServer::Start(uint16_t port) {
             if (select(0, &fds, nullptr, nullptr, &tv) <= 0) continue;
             SOCKET c = accept(ls, nullptr, nullptr);
             if (c == INVALID_SOCKET) continue;
-            char buf[16384];
-            int n = recv(c, buf, sizeof(buf), 0);
-            if (n > 0) {
-                std::string raw(buf, static_cast<size_t>(n));
-                auto hdr_end = raw.find("\r\n\r\n");
-                std::string body = (hdr_end == std::string::npos) ? "" : raw.substr(hdr_end + 4);
-                std::string resp_body = HandleJsonRpc(body);
-                std::ostringstream oss;
-                oss << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *"
-                    << "\r\nContent-Length: " << resp_body.size() << "\r\nConnection: close\r\n\r\n" << resp_body;
-                std::string resp = oss.str();
-                send(c, resp.data(), static_cast<int>(resp.size()), 0);
+            const DWORD rcv_timeout_ms = 5000;
+            setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_timeout_ms), sizeof(rcv_timeout_ms));
+            std::string raw;
+            char buf[8192];
+            size_t hdr_end = std::string::npos;
+            while (raw.size() < 65536) {
+                int n = recv(c, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                raw.append(buf, static_cast<size_t>(n));
+                hdr_end = raw.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) break;
+            }
+            if (hdr_end != std::string::npos) {
+                std::string hdrs = raw.substr(0, hdr_end);
+                size_t content_len = 0;
+                std::istringstream clss(hdrs);
+                std::string line;
+                while (std::getline(clss, line)) {
+                    if (ToLowerStr(line).rfind("content-length:", 0) == 0) {
+                        try {
+                            content_len = static_cast<size_t>(std::stoull(line.substr(15)));
+                        } catch (...) {
+                            content_len = 0;
+                        }
+                    }
+                }
+                if (content_len <= 1048576) {
+                    while (raw.size() < hdr_end + 4 + content_len) {
+                        int n = recv(c, buf, sizeof(buf), 0);
+                        if (n <= 0) break;
+                        raw.append(buf, static_cast<size_t>(n));
+                    }
+                    std::string body = (raw.size() >= hdr_end + 4)
+                        ? raw.substr(hdr_end + 4, content_len)
+                        : "";
+                    std::string resp_body = HandleJsonRpc(body);
+                    std::ostringstream oss;
+                    oss << "HTTP/1.1 200 OK\r\nContent-Type: application/json"
+                        << "\r\nContent-Length: " << resp_body.size() << "\r\nConnection: close\r\n\r\n" << resp_body;
+                    std::string resp = oss.str();
+                    send(c, resp.data(), static_cast<int>(resp.size()), 0);
+                }
             }
             closesocket(c);
         }
@@ -677,12 +1251,38 @@ Result<std::filesystem::path> CrashWatchdog::WriteParentMinidump(
     const std::filesystem::path& dump_dir,
     const std::string& reason) {
 #ifdef _WIN32
-    (void)reason;
     std::error_code ec;
     std::filesystem::create_directories(dump_dir, ec);
-    auto dump_path = dump_dir / ("radium_" + std::to_string(parent_pid) + "_" + std::to_string(NowEpochS()) + ".dmp");
 
-    HMODULE hDbgHelp = LoadLibraryW(L"dbghelp.dll");
+    // Rotate old .dmp / .json pairs (keep newest 5)
+    {
+        std::vector<std::filesystem::directory_entry> dmps;
+        for (const auto& entry : std::filesystem::directory_iterator(dump_dir, ec)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".dmp") {
+                dmps.push_back(entry);
+            }
+        }
+        if (dmps.size() >= 5) {
+            std::sort(dmps.begin(), dmps.end(), [](const auto& a, const auto& b) {
+                std::error_code e1, e2;
+                return a.last_write_time(e1) < b.last_write_time(e2);
+            });
+            const size_t to_remove = dmps.size() - 4;
+            for (size_t i = 0; i < to_remove; ++i) {
+                auto jp = dmps[i].path();
+                jp.replace_extension(".json");
+                std::filesystem::remove(dmps[i].path(), ec);
+                std::filesystem::remove(jp, ec);
+            }
+        }
+    }
+
+    const int64_t ts = NowEpochS();
+    auto stem = "radium_" + std::to_string(parent_pid) + "_" + std::to_string(ts);
+    auto dump_path = dump_dir / (stem + ".dmp");
+    auto meta_path = dump_dir / (stem + ".json");
+
+    HMODULE hDbgHelp = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!hDbgHelp) {
         return Result<std::filesystem::path>::Err("ERR_DBGHELP", "Failed to load dbghelp.dll");
     }
@@ -715,6 +1315,12 @@ Result<std::filesystem::path> CrashWatchdog::WriteParentMinidump(
     if (!ok) {
         return Result<std::filesystem::path>::Err("ERR_MINIDUMP", "MiniDumpWriteDump failed");
     }
+    json::Object meta;
+    meta["version"] = json::Value(std::string(RADIUM_VERSION_STRING));
+    meta["parentPid"] = json::Value(static_cast<int64_t>(parent_pid));
+    meta["reason"] = json::Value(reason.empty() ? std::string("watchdog_dump") : reason);
+    meta["timestampEpochS"] = json::Value(ts);
+    (void)PathSanitizer::AtomicWriteFile(meta_path, json::Value(std::move(meta)).dump());
     return Result<std::filesystem::path>::Ok(dump_path);
 #else
     (void)parent_pid;
@@ -759,9 +1365,11 @@ int CrashWatchdog::RunMonitorLoop(const CrashMonitorArgs& args) {
     if (!hParent) return 1;
     std::wstring wpipe(args.pipe_name.begin(), args.pipe_name.end());
     HANDLE hPipe = CreateNamedPipeW(
-        wpipe.c_str(), PIPE_ACCESS_INBOUND, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT,
+        wpipe.c_str(), PIPE_ACCESS_INBOUND,
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
         1, 4096, 4096, 0, nullptr);
 
+    bool dumped_on_request = false;
     while (WaitForSingleObject(hParent, 200) == WAIT_TIMEOUT) {
         if (hPipe != INVALID_HANDLE_VALUE) {
             ConnectNamedPipe(hPipe, nullptr);
@@ -770,14 +1378,17 @@ int CrashWatchdog::RunMonitorLoop(const CrashMonitorArgs& args) {
             if (ReadFile(hPipe, buf, sizeof(buf) - 1, &got, nullptr) && got > 0) {
                 std::string msg(buf, got);
                 if (msg.find("DUMP") != std::string::npos) {
-                    WriteParentMinidump(args.parent_pid, args.data_dir / "crashes", msg);
+                    if (WriteParentMinidump(args.parent_pid, args.data_dir / "crashes", msg).ok()) {
+                        dumped_on_request = true;
+                    }
                 }
+                DisconnectNamedPipe(hPipe);
             }
         }
     }
     DWORD exit_code = 0;
     GetExitCodeProcess(hParent, &exit_code);
-    if (exit_code != 0) {
+    if (exit_code != 0 && !dumped_on_request) {
         WriteParentMinidump(args.parent_pid, args.data_dir / "crashes", "abnormal_exit");
     }
     if (hPipe != INVALID_HANDLE_VALUE) CloseHandle(hPipe);

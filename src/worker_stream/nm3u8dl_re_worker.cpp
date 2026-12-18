@@ -462,7 +462,9 @@ bool FetchBytes(
     std::string& out_resolved_url,
     bool allow_loopback = false,
     bool is_manifest_input = false,
-    uint32_t timeout_ms = 30000) {
+    uint32_t timeout_ms = 30000,
+    int* out_status = nullptr,
+    int* out_retry_after_sec = nullptr) {
 
     std::error_code ec;
     std::filesystem::path p(url_or_path);
@@ -476,6 +478,8 @@ bool FetchBytes(
 
     out_bytes.clear();
     std::atomic<bool> cancel{false};
+    bool has_cl = false;
+    uint64_t expected_cl = 0;
     auto res = radium::brisk::HttpClient::PerformGet(
         url_or_path,
         headers,
@@ -486,13 +490,19 @@ bool FetchBytes(
         cancel,
         [&](const radium::brisk::HttpResponseMeta& meta) -> bool {
             out_resolved_url = meta.final_url;
+            if (out_status) *out_status = meta.status_code;
+            if (out_retry_after_sec) *out_retry_after_sec = meta.retry_after_sec;
+            has_cl = meta.has_content_length;
+            expected_cl = meta.content_length;
             return true;
         },
         [&](const uint8_t* data, size_t len) -> bool {
             out_bytes.insert(out_bytes.end(), data, data + len);
             return true;
         });
-    return res.ok();
+    if (!res.ok()) return false;
+    if (has_cl && out_bytes.size() != expected_cl) return false;
+    return true;
 }
 
 bool FetchBytesWithRetry(
@@ -506,14 +516,25 @@ bool FetchBytesWithRetry(
     bool is_manifest_input = false,
     const std::atomic<bool>* cancel_flag = nullptr) {
 
+    int last_status = 0;
+    int last_retry_after_sec = 0;
     for (uint32_t attempt = 0; attempt <= retry_count; ++attempt) {
         if (cancel_flag && cancel_flag->load()) return false;
         if (attempt > 0) {
             uint32_t backoff = std::min<uint32_t>(3000, 200 * (1 << (attempt - 1)));
+            if ((last_status == 429 || last_status == 503) && last_retry_after_sec > 0) {
+                backoff = static_cast<uint32_t>(std::min<int>(last_retry_after_sec, 60)) * 1000u;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(backoff));
         }
-        if (FetchBytes(url_or_path, headers, out_bytes, out_resolved_url, allow_loopback, is_manifest_input, timeout_ms)) {
+        last_status = 0;
+        last_retry_after_sec = 0;
+        if (FetchBytes(url_or_path, headers, out_bytes, out_resolved_url, allow_loopback, is_manifest_input, timeout_ms,
+                       &last_status, &last_retry_after_sec)) {
             return true;
+        }
+        if (last_status == 401 || last_status == 403 || last_status == 404 || last_status == 410) {
+            return false;
         }
     }
     return false;
@@ -644,17 +665,213 @@ double ParseIso8601DurationSec(const std::string& str) {
     return total_sec;
 }
 
-std::string ExtractXmlAttr(const std::string& tag_text, const std::string& attr_name) {
-    std::regex re(attr_name + R"re(=\s*"([^"]*)")re");
-    std::smatch m;
-    if (std::regex_search(tag_text, m, re)) {
-        return m[1].str();
+std::string_view XmlLocalName(std::string_view name) {
+    auto colon = name.rfind(':');
+    return (colon == std::string_view::npos) ? name : name.substr(colon + 1);
+}
+
+std::string UnescapeXmlEntities(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (size_t i = 0; i < sv.size(); ++i) {
+        if (sv[i] == '&') {
+            auto semi = sv.find(';', i + 1);
+            if (semi != std::string_view::npos && semi - i <= 12) {
+                std::string_view ent = sv.substr(i + 1, semi - i - 1);
+                if (ent == "amp") { out.push_back('&'); i = semi; continue; }
+                if (ent == "lt") { out.push_back('<'); i = semi; continue; }
+                if (ent == "gt") { out.push_back('>'); i = semi; continue; }
+                if (ent == "quot") { out.push_back('"'); i = semi; continue; }
+                if (ent == "apos") { out.push_back('\''); i = semi; continue; }
+                if (!ent.empty() && ent[0] == '#') {
+                    unsigned long cp = 0;
+                    try {
+                        if (ent.size() > 1 && (ent[1] == 'x' || ent[1] == 'X')) {
+                            cp = std::stoul(std::string(ent.substr(2)), nullptr, 16);
+                        } else {
+                            cp = std::stoul(std::string(ent.substr(1)), nullptr, 10);
+                        }
+                        if (cp > 0 && cp < 0x80) {
+                            out.push_back(static_cast<char>(cp));
+                            i = semi;
+                            continue;
+                        }
+                    } catch (...) {}
+                }
+            }
+        }
+        out.push_back(sv[i]);
     }
-    return "";
+    return out;
+}
+
+struct XmlNode {
+    std::string tag;
+    std::map<std::string, std::string> attrs;
+    std::string text;
+    std::vector<std::unique_ptr<XmlNode>> children;
+
+    std::string GetAttr(std::string_view name) const {
+        auto it = attrs.find(std::string(name));
+        return (it != attrs.end()) ? it->second : std::string{};
+    }
+
+    const XmlNode* FindChild(std::string_view local_tag) const {
+        for (const auto& c : children) {
+            if (c->tag == local_tag) return c.get();
+        }
+        return nullptr;
+    }
+};
+
+std::unique_ptr<XmlNode> ParseXmlDom(std::string_view xml) {
+    auto root = std::make_unique<XmlNode>();
+    root->tag = "__root__";
+    std::vector<XmlNode*> stack;
+    stack.push_back(root.get());
+
+    const size_t n = xml.size();
+    size_t i = 0;
+    while (i < n) {
+        size_t lt = xml.find('<', i);
+        if (lt == std::string_view::npos) {
+            if (i < n && !stack.empty()) {
+                stack.back()->text += UnescapeXmlEntities(xml.substr(i));
+            }
+            break;
+        }
+        if (lt > i && !stack.empty()) {
+            stack.back()->text += UnescapeXmlEntities(xml.substr(i, lt - i));
+        }
+
+        // XML Comment: <!-- ... -->
+        if (xml.substr(lt, 4) == "<!--") {
+            size_t end = xml.find("-->", lt + 4);
+            i = (end == std::string_view::npos) ? n : (end + 3);
+            continue;
+        }
+        // CDATA: <![CDATA[ ... ]]>
+        if (xml.substr(lt, 9) == "<![CDATA[") {
+            size_t end = xml.find("]]>", lt + 9);
+            if (end == std::string_view::npos) break;
+            if (!stack.empty()) {
+                stack.back()->text.append(xml.substr(lt + 9, end - (lt + 9)));
+            }
+            i = end + 3;
+            continue;
+        }
+        // Processing instruction <? ... ?> or declaration <! ... >
+        if (lt + 1 < n && (xml[lt + 1] == '?' || xml[lt + 1] == '!')) {
+            size_t end = (xml[lt + 1] == '?') ? xml.find("?>", lt + 2) : xml.find('>', lt + 2);
+            i = (end == std::string_view::npos) ? n : (end + (xml[lt + 1] == '?' ? 2 : 1));
+            continue;
+        }
+
+        // Closing tag: </name>
+        if (lt + 1 < n && xml[lt + 1] == '/') {
+            size_t gt = xml.find('>', lt + 2);
+            if (gt == std::string_view::npos) break;
+            std::string_view raw_name = xml.substr(lt + 2, gt - (lt + 2));
+            while (!raw_name.empty() && std::isspace(static_cast<unsigned char>(raw_name.back()))) {
+                raw_name.remove_suffix(1);
+            }
+            while (!raw_name.empty() && std::isspace(static_cast<unsigned char>(raw_name.front()))) {
+                raw_name.remove_prefix(1);
+            }
+            std::string_view local = XmlLocalName(raw_name);
+            for (size_t k = stack.size(); k > 1; --k) {
+                if (stack[k - 1]->tag == local) {
+                    stack.resize(k - 1);
+                    break;
+                }
+            }
+            i = gt + 1;
+            continue;
+        }
+
+        // Opening or self-closing tag: <tag attr="val" ... /?>
+        size_t pos = lt + 1;
+        while (pos < n && std::isspace(static_cast<unsigned char>(xml[pos]))) ++pos;
+        size_t name_start = pos;
+        while (pos < n && !std::isspace(static_cast<unsigned char>(xml[pos])) &&
+               xml[pos] != '>' && xml[pos] != '/') {
+            ++pos;
+        }
+        if (pos == name_start) {
+            i = lt + 1;
+            continue;
+        }
+        auto node = std::make_unique<XmlNode>();
+        node->tag = std::string(XmlLocalName(xml.substr(name_start, pos - name_start)));
+
+        bool self_closing = false;
+        while (pos < n) {
+            while (pos < n && std::isspace(static_cast<unsigned char>(xml[pos]))) ++pos;
+            if (pos >= n) break;
+            if (xml[pos] == '/') {
+                self_closing = true;
+                ++pos;
+                while (pos < n && xml[pos] != '>') ++pos;
+                if (pos < n) ++pos;
+                break;
+            }
+            if (xml[pos] == '>') {
+                ++pos;
+                break;
+            }
+            size_t attr_start = pos;
+            while (pos < n && !std::isspace(static_cast<unsigned char>(xml[pos])) &&
+                   xml[pos] != '=' && xml[pos] != '>' && xml[pos] != '/') {
+                ++pos;
+            }
+            std::string_view raw_attr = xml.substr(attr_start, pos - attr_start);
+            while (pos < n && std::isspace(static_cast<unsigned char>(xml[pos]))) ++pos;
+            std::string attr_val;
+            if (pos < n && xml[pos] == '=') {
+                ++pos;
+                while (pos < n && std::isspace(static_cast<unsigned char>(xml[pos]))) ++pos;
+                if (pos < n && (xml[pos] == '"' || xml[pos] == '\'')) {
+                    char q = xml[pos++];
+                    size_t val_start = pos;
+                    while (pos < n && xml[pos] != q) ++pos;
+                    attr_val = UnescapeXmlEntities(xml.substr(val_start, pos - val_start));
+                    if (pos < n) ++pos;
+                }
+            }
+            if (!raw_attr.empty()) {
+                node->attrs[std::string(XmlLocalName(raw_attr))] = std::move(attr_val);
+            }
+        }
+        i = pos;
+
+        XmlNode* raw_ptr = node.get();
+        if (!stack.empty()) {
+            stack.back()->children.push_back(std::move(node));
+            if (!self_closing && stack.size() < 128) {
+                stack.push_back(raw_ptr);
+            }
+        }
+    }
+    return root;
+}
+
+template <typename Fn>
+void WalkXmlDom(const XmlNode* node, Fn&& fn) {
+    if (!node) return;
+    fn(*node);
+    for (const auto& c : node->children) {
+        WalkXmlDom(c.get(), fn);
+    }
 }
 
 std::string ExpandDashTemplate(std::string tmpl, const std::string& rep_id, uint64_t number, uint64_t bandwidth, uint64_t time_val = 0) {
+    static constexpr const char kDollarSentinel[] = "\x01RADIUM_DOLLAR\x01";
     size_t pos = 0;
+    while ((pos = tmpl.find("$$", pos)) != std::string::npos) {
+        tmpl.replace(pos, 2, kDollarSentinel);
+        pos += sizeof(kDollarSentinel) - 1;
+    }
+    pos = 0;
     while ((pos = tmpl.find("$RepresentationID$", pos)) != std::string::npos) {
         tmpl.replace(pos, 18, rep_id);
         pos += rep_id.size();
@@ -685,6 +902,11 @@ std::string ExpandDashTemplate(std::string tmpl, const std::string& rep_id, uint
         std::ostringstream ss;
         ss << std::setw(width) << std::setfill('0') << time_val;
         tmpl.replace(m.position(), m.length(), ss.str());
+    }
+    pos = 0;
+    while ((pos = tmpl.find(kDollarSentinel, pos)) != std::string::npos) {
+        tmpl.replace(pos, sizeof(kDollarSentinel) - 1, "$");
+        pos += 1;
     }
     return tmpl;
 }
@@ -1068,10 +1290,19 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
                     auto attrs = ParseM3u8Attributes(ln.substr(ln.find(':') + 1));
                     std::string m = ToUpper(attrs["METHOD"]);
                     std::replace(m.begin(), m.end(), '-', '_');
-                    if (m == "SAMPLE_AES_CTR" || m == "SAMPLE_AES" || m == "CENC") {
+                    std::string kf = ToLower(attrs["KEYFORMAT"]);
+                    std::string uri_low = ToLower(attrs["URI"]);
+                    const bool drm_kf = (!kf.empty() && kf != "identity");
+                    const bool drm_uri = (uri_low.find("skd://") != std::string::npos ||
+                                          uri_low.find("playready") != std::string::npos ||
+                                          uri_low.find("widevine") != std::string::npos);
+                    if (m == "SAMPLE_AES_CTR" || m == "SAMPLE_AES" || m == "CENC" || drm_kf || drm_uri) {
                         meta.drm_protected = true;
-                        meta.drm_system = m;
+                        meta.drm_system = !m.empty() ? m : "DRM";
                     }
+                } else if (ln.rfind("#EXT-X-FAXS-CM:", 0) == 0) {
+                    meta.drm_protected = true;
+                    meta.drm_system = "FAXS";
                 } else if (ln.rfind("#EXT-X-MEDIA:", 0) == 0) {
                     auto attrs = ParseM3u8Attributes(ln.substr(13));
                     std::string mtype = ToUpper(attrs.count("TYPE") ? attrs["TYPE"] : "AUDIO");
@@ -1144,59 +1375,88 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
         return true;
     }
 
-    // 2. MPEG-DASH (<MPD)
-    if (text.find("<MPD") != std::string::npos) {
-        if (text.find("ContentProtection") != std::string::npos) {
-            meta.drm_protected = true;
-            std::string scheme = ExtractXmlAttr(text, "schemeIdUri");
-            meta.drm_system = scheme.empty() ? "CENC" : scheme;
-        }
-        meta.is_live = (ToLower(ExtractXmlAttr(text, "type")) == "dynamic");
+    // 2. MPEG-DASH (<MPD) via XML DOM parser
+    auto dom_root = ParseXmlDom(text);
+    const XmlNode* mpd_node = dom_root->FindChild("MPD");
+    if (mpd_node) {
+        WalkXmlDom(mpd_node, [&](const XmlNode& node) {
+            if (node.tag == "ContentProtection" && !meta.drm_protected) {
+                meta.drm_protected = true;
+                std::string scheme = node.GetAttr("schemeIdUri");
+                meta.drm_system = scheme.empty() ? "CENC" : scheme;
+            }
+        });
+        meta.is_live = (ToLower(mpd_node->GetAttr("type")) == "dynamic");
 
-        std::string mpd_duration_str = ExtractXmlAttr(text, "mediaPresentationDuration");
+        std::string mpd_duration_str = mpd_node->GetAttr("mediaPresentationDuration");
         double mpd_duration_sec = ParseIso8601DurationSec(mpd_duration_str);
+        std::string mpd_base = base_url;
+        if (const XmlNode* mb = mpd_node->FindChild("BaseURL"); mb && !Trim(mb->text).empty()) {
+            mpd_base = ResolveUrl(mpd_base, Trim(mb->text));
+        }
 
-        static const std::regex kAdaptRe(R"(<AdaptationSet\b([^>]*)>([\s\S]*?)</AdaptationSet>)");
-        static const std::regex kRepRe(R"(<Representation\b([^>]*)>([\s\S]*?)</Representation>)");
-        static const std::regex kBaseUrlRe(R"(<BaseURL>([^<]+)</BaseURL>)");
-        static const std::regex kSegTmplRe(R"(<SegmentTemplate\b([^>]*)(?:/>|>([\s\S]*?)</SegmentTemplate>))");
-        static const std::regex kSTagRe(R"(<S\b([^>]*)/?>)");
+        std::vector<const XmlNode*> periods;
+        for (const auto& ch : mpd_node->children) {
+            if (ch->tag == "Period") {
+                periods.push_back(ch.get());
+            }
+        }
+        if (periods.empty()) {
+            periods.push_back(mpd_node);
+        }
 
         uint32_t vid_idx = 0, aud_idx = 0, sub_idx = 0;
-        auto abegin = std::sregex_iterator(text.begin(), text.end(), kAdaptRe);
-        auto aend = std::sregex_iterator();
-        for (auto ait = abegin; ait != aend; ++ait) {
-            std::string adapt_attrs = (*ait)[1].str();
-            std::string adapt_body = (*ait)[2].str();
-            std::string mime = ExtractXmlAttr(adapt_attrs, "mimeType");
-            std::string content_type = ExtractXmlAttr(adapt_attrs, "contentType");
-            std::string lang = ExtractXmlAttr(adapt_attrs, "lang");
-            if (lang.empty()) lang = "und";
+        // Process Period(s) with 4-level BaseURL stacking: MPD -> Period -> AdaptationSet -> Representation (dash.rs:665)
+        const XmlNode* active_period = periods.front();
+        double period_duration_sec = ParseIso8601DurationSec(active_period->GetAttr("duration"));
+        if (period_duration_sec <= 0.0) {
+            period_duration_sec = mpd_duration_sec;
+        }
+        std::string period_base = mpd_base;
+        if (active_period != mpd_node) {
+            if (const XmlNode* pb = active_period->FindChild("BaseURL"); pb && !Trim(pb->text).empty()) {
+                period_base = ResolveUrl(period_base, Trim(pb->text));
+            }
+        }
 
-            std::string adapt_tmpl_attrs;
-            std::string adapt_tmpl_body;
-            std::smatch tm_match;
-            if (std::regex_search(adapt_body, tm_match, kSegTmplRe)) {
-                adapt_tmpl_attrs = tm_match[1].str();
-                if (tm_match.size() > 2) adapt_tmpl_body = tm_match[2].str();
+        std::vector<const XmlNode*> adapt_sets;
+        WalkXmlDom(active_period, [&](const XmlNode& node) {
+            if (node.tag == "AdaptationSet") {
+                adapt_sets.push_back(&node);
+            }
+        });
+
+        for (const XmlNode* adapt : adapt_sets) {
+            std::string mime = adapt->GetAttr("mimeType");
+            std::string content_type = adapt->GetAttr("contentType");
+            std::string lang = adapt->GetAttr("lang");
+            if (lang.empty()) lang = "und";
+            std::string adapt_codecs = adapt->GetAttr("codecs");
+            const XmlNode* adapt_tmpl = adapt->FindChild("SegmentTemplate");
+            const XmlNode* adapt_base_url = adapt->FindChild("BaseURL");
+            std::string adapt_base = period_base;
+            if (adapt_base_url && !Trim(adapt_base_url->text).empty()) {
+                adapt_base = ResolveUrl(adapt_base, Trim(adapt_base_url->text));
             }
 
-            auto rbegin = std::sregex_iterator(adapt_body.begin(), adapt_body.end(), kRepRe);
-            auto rend = std::sregex_iterator();
-            for (auto rit = rbegin; rit != rend; ++rit) {
-                std::string rep_attrs = (*rit)[1].str();
-                std::string rep_body = (*rit)[2].str();
-                std::string rep_id = ExtractXmlAttr(rep_attrs, "id");
+            for (const auto& rep_uptr : adapt->children) {
+                if (rep_uptr->tag != "Representation") continue;
+                const XmlNode* rep = rep_uptr.get();
+
+                std::string rep_id = rep->GetAttr("id");
                 if (rep_id.empty()) rep_id = "0";
-                std::string rep_mime = ExtractXmlAttr(rep_attrs, "mimeType");
+                std::string rep_mime = rep->GetAttr("mimeType");
                 if (rep_mime.empty()) rep_mime = mime;
-                std::string codecs = ExtractXmlAttr(rep_attrs, "codecs");
-                if (codecs.empty()) codecs = ExtractXmlAttr(adapt_attrs, "codecs");
+                std::string codecs = rep->GetAttr("codecs");
+                if (codecs.empty()) codecs = adapt_codecs;
                 if (codecs.empty()) codecs = "avc1";
                 uint64_t bw = 1000000;
-                try { bw = std::stoull(ExtractXmlAttr(rep_attrs, "bandwidth")); } catch (...) {}
-                std::string width = ExtractXmlAttr(rep_attrs, "width");
-                std::string height = ExtractXmlAttr(rep_attrs, "height");
+                try {
+                    std::string bw_s = rep->GetAttr("bandwidth");
+                    if (!bw_s.empty()) bw = std::stoull(bw_s);
+                } catch (...) {}
+                std::string width = rep->GetAttr("width");
+                std::string height = rep->GetAttr("height");
                 std::string res = (!width.empty() && !height.empty()) ? (width + "x" + height) : "";
                 std::string mime_low = rep_mime;
                 for (char& ch : mime_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -1236,29 +1496,28 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
                 tr.encryption_method = meta.drm_protected ? "CENC" : "NONE";
                 tr.playlist_url = base_url;
 
-                std::string tmpl_attrs = adapt_tmpl_attrs;
-                std::string tmpl_body = adapt_tmpl_body;
-                std::smatch rtm;
-                if (std::regex_search(rep_body, rtm, kSegTmplRe)) {
-                    tmpl_attrs = rtm[1].str();
-                    if (rtm.size() > 2) tmpl_body = rtm[2].str();
+                const XmlNode* seg_tmpl = rep->FindChild("SegmentTemplate");
+                if (!seg_tmpl) seg_tmpl = adapt_tmpl;
+                std::string rep_base = adapt_base;
+                if (const XmlNode* rep_bu = rep->FindChild("BaseURL"); rep_bu && !Trim(rep_bu->text).empty()) {
+                    rep_base = ResolveUrl(rep_base, Trim(rep_bu->text));
                 }
 
-                std::smatch bm;
-                if (!tmpl_attrs.empty()) {
-                    std::string init_pat = ExtractXmlAttr(tmpl_attrs, "initialization");
-                    std::string media_pat = ExtractXmlAttr(tmpl_attrs, "media");
+                constexpr size_t kMaxDashSegments = 100000;
+                if (seg_tmpl) {
+                    std::string init_pat = seg_tmpl->GetAttr("initialization");
+                    std::string media_pat = seg_tmpl->GetAttr("media");
                     int start_num = 1;
                     int count = 0;
                     try {
-                        std::string sn = ExtractXmlAttr(tmpl_attrs, "startNumber");
+                        std::string sn = seg_tmpl->GetAttr("startNumber");
                         if (!sn.empty()) start_num = std::stoi(sn);
-                        std::string sc = ExtractXmlAttr(tmpl_attrs, "segmentCount");
+                        std::string sc = seg_tmpl->GetAttr("segmentCount");
                         if (!sc.empty()) count = std::stoi(sc);
                     } catch (...) {}
 
                     uint64_t timescale = 1;
-                    std::string ts_str = ExtractXmlAttr(tmpl_attrs, "timescale");
+                    std::string ts_str = seg_tmpl->GetAttr("timescale");
                     if (!ts_str.empty()) {
                         try { timescale = std::stoull(ts_str); } catch (...) {}
                     }
@@ -1271,38 +1530,64 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
                     };
                     std::vector<TimelineEntry> timeline_segments;
 
-                    if (!tmpl_body.empty()) {
-                        uint64_t current_time = 0;
-                        uint64_t cur_num = static_cast<uint64_t>(start_num);
-                        for (auto sit = std::sregex_iterator(tmpl_body.begin(), tmpl_body.end(), kSTagRe); sit != std::sregex_iterator(); ++sit) {
-                            std::string s_attrs = (*sit)[1].str();
-                            std::string t_str = ExtractXmlAttr(s_attrs, "t");
-                            if (!t_str.empty()) {
-                                try { current_time = std::stoull(t_str); } catch (...) {}
+                    const XmlNode* timeline = seg_tmpl->FindChild("SegmentTimeline");
+                    const XmlNode* s_parent = timeline ? timeline : seg_tmpl;
+                    uint64_t current_time = 0;
+                    uint64_t cur_num = static_cast<uint64_t>(start_num);
+                    for (size_t s_idx = 0; s_idx < s_parent->children.size(); ++s_idx) {
+                        const auto& s_uptr = s_parent->children[s_idx];
+                        if (s_uptr->tag != "S") continue;
+                        std::string t_str = s_uptr->GetAttr("t");
+                        if (!t_str.empty()) {
+                            try { current_time = std::stoull(t_str); } catch (...) {}
+                        }
+                        uint64_t d = 0;
+                        std::string d_str = s_uptr->GetAttr("d");
+                        if (!d_str.empty()) {
+                            try { d = std::stoull(d_str); } catch (...) {}
+                        }
+                        int r = 0;
+                        std::string r_str = s_uptr->GetAttr("r");
+                        if (!r_str.empty()) {
+                            try { r = std::stoi(r_str); } catch (...) {}
+                        }
+                        int repeat_count = 0;
+                        if (r >= 0) {
+                            repeat_count = r;
+                        } else if (r == -1 && d > 0) {
+                            uint64_t next_t = 0;
+                            for (size_t nxt = s_idx + 1; nxt < s_parent->children.size(); ++nxt) {
+                                if (s_parent->children[nxt]->tag == "S") {
+                                    std::string nt_str = s_parent->children[nxt]->GetAttr("t");
+                                    if (!nt_str.empty()) {
+                                        try { next_t = std::stoull(nt_str); } catch (...) {}
+                                    }
+                                    break;
+                                }
                             }
-                            uint64_t d = 0;
-                            std::string d_str = ExtractXmlAttr(s_attrs, "d");
-                            if (!d_str.empty()) {
-                                try { d = std::stoull(d_str); } catch (...) {}
+                            if (next_t > current_time) {
+                                const uint64_t est = (next_t - current_time + d - 1ULL) / d;
+                                repeat_count = (est > 0) ? static_cast<int>(est - 1ULL) : 0;
+                            } else if (period_duration_sec > 0.0) {
+                                const double total_ticks = period_duration_sec * static_cast<double>(timescale);
+                                if (total_ticks > static_cast<double>(current_time)) {
+                                    const double rem_ticks = total_ticks - static_cast<double>(current_time);
+                                    const int est = static_cast<int>(std::ceil(rem_ticks / static_cast<double>(d)));
+                                    repeat_count = (est > 0) ? (est - 1) : 0;
+                                }
                             }
-                            int r = 0;
-                            std::string r_str = ExtractXmlAttr(s_attrs, "r");
-                            if (!r_str.empty()) {
-                                try { r = std::stoi(r_str); } catch (...) {}
-                            }
-                            int repeat_count = (r >= 0) ? r : 0;
-                            double dur_sec = (d > 0) ? (static_cast<double>(d) / static_cast<double>(timescale)) : 2.0;
+                        }
+                        double dur_sec = (d > 0) ? (static_cast<double>(d) / static_cast<double>(timescale)) : 2.0;
 
-                            for (int k = 0; k <= repeat_count; ++k) {
-                                timeline_segments.push_back({cur_num++, current_time, dur_sec});
-                                current_time += d;
-                            }
+                        for (int k = 0; k <= repeat_count && timeline_segments.size() < kMaxDashSegments; ++k) {
+                            timeline_segments.push_back({cur_num++, current_time, dur_sec});
+                            current_time += d;
                         }
                     }
 
                     if (!init_pat.empty()) {
                         uint64_t init_time = timeline_segments.empty() ? 0 : timeline_segments.front().time;
-                        tr.init_url = ResolveUrl(base_url, ExpandDashTemplate(init_pat, rep_id, start_num, bw, init_time));
+                        tr.init_url = ResolveUrl(rep_base, ExpandDashTemplate(init_pat, rep_id, start_num, bw, init_time));
                     }
 
                     if (!timeline_segments.empty()) {
@@ -1311,7 +1596,7 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
                             std::string m_rel = ExpandDashTemplate(media_pat, rep_id, ts.number, bw, ts.time);
                             SegmentItem seg;
                             seg.index = static_cast<uint32_t>(tr.segments.size());
-                            seg.url = ResolveUrl(base_url, m_rel);
+                            seg.url = ResolveUrl(rep_base, m_rel);
                             seg.duration = ts.duration_sec;
                             seg.encrypted = meta.drm_protected;
                             seg.method = meta.drm_protected ? "CENC" : "NONE";
@@ -1322,27 +1607,20 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
                             tr.duration_sec = total_dur;
                         }
                     } else {
-                        if (count <= 0) {
-                            uint64_t seg_dur = 0;
-                            std::string dur_str = ExtractXmlAttr(tmpl_attrs, "duration");
-                            if (!dur_str.empty()) {
-                                try { seg_dur = std::stoull(dur_str); } catch (...) {}
-                            }
-
-                            if (mpd_duration_sec > 0.0 && seg_dur > 0) {
-                                double seg_duration_sec = static_cast<double>(seg_dur) / static_cast<double>(timescale);
-                                if (seg_duration_sec > 0.0) {
-                                    count = static_cast<int>(std::ceil(mpd_duration_sec / seg_duration_sec));
-                                }
-                            }
-                        }
-                        if (count <= 0) count = 3;
-
                         uint64_t seg_dur = 0;
-                        std::string dur_str = ExtractXmlAttr(tmpl_attrs, "duration");
+                        std::string dur_str = seg_tmpl->GetAttr("duration");
                         if (!dur_str.empty()) {
                             try { seg_dur = std::stoull(dur_str); } catch (...) {}
                         }
+                        if (count <= 0 && mpd_duration_sec > 0.0 && seg_dur > 0) {
+                            double seg_duration_sec = static_cast<double>(seg_dur) / static_cast<double>(timescale);
+                            if (seg_duration_sec > 0.0) {
+                                count = static_cast<int>(std::ceil(mpd_duration_sec / seg_duration_sec));
+                            }
+                        }
+                        if (count <= 0) count = 3;
+                        if (static_cast<size_t>(count) > kMaxDashSegments) count = static_cast<int>(kMaxDashSegments);
+
                         double seg_duration_sec = (seg_dur > 0) ? (static_cast<double>(seg_dur) / static_cast<double>(timescale)) : 2.0;
 
                         for (int n = start_num; n < start_num + count; ++n) {
@@ -1350,7 +1628,7 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
                             std::string m_rel = ExpandDashTemplate(media_pat, rep_id, n, bw, seg_time);
                             SegmentItem seg;
                             seg.index = static_cast<uint32_t>(tr.segments.size());
-                            seg.url = ResolveUrl(base_url, m_rel);
+                            seg.url = ResolveUrl(rep_base, m_rel);
                             seg.duration = seg_duration_sec;
                             seg.encrypted = meta.drm_protected;
                             seg.method = meta.drm_protected ? "CENC" : "NONE";
@@ -1360,16 +1638,22 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
                             tr.duration_sec = tr.segments.size() * seg_duration_sec;
                         }
                     }
-                } else if (std::regex_search(rep_body, bm, kBaseUrlRe)) {
-                    SegmentItem seg;
-                    seg.index = 0;
-                    seg.url = ResolveUrl(base_url, Trim(bm[1].str()));
-                    seg.duration = 4.0;
-                    seg.encrypted = meta.drm_protected;
-                    seg.method = meta.drm_protected ? "CENC" : "NONE";
-                    tr.segments.push_back(std::move(seg));
+                } else {
+                    if (!rep_base.empty() && rep_base != base_url) {
+                        SegmentItem seg;
+                        seg.index = 0;
+                        seg.url = rep_base;
+                        seg.duration = 4.0;
+                        seg.encrypted = meta.drm_protected;
+                        seg.method = meta.drm_protected ? "CENC" : "NONE";
+                        tr.segments.push_back(std::move(seg));
+                    }
                 }
-                tr.duration_sec = (mpd_duration_sec > 0.0) ? mpd_duration_sec : (tr.segments.size() * 2.0);
+                if (mpd_duration_sec > 0.0) {
+                    tr.duration_sec = mpd_duration_sec;
+                } else if (tr.duration_sec <= 0.0) {
+                    tr.duration_sec = tr.segments.size() * 2.0;
+                }
                 meta.tracks.push_back(std::move(tr));
             }
         }
@@ -1801,16 +2085,48 @@ bool DownloadAndAssembleTrack(
                         }
 
                         std::vector<uint8_t> decrypted;
-                        if (!DecryptAes128Cbc(raw, key_bytes, iv_bytes, decrypted)) {
+                        if ((raw.size() % 16) != 0 || !DecryptAes128Cbc(raw, key_bytes, iv_bytes, decrypted)) {
                             failed.store(true);
                             break;
                         }
                         raw = std::move(decrypted);
+                    } else if (!raw.empty() && raw[0] == 0x47 && (raw.size() % 188) != 0) {
+                        // Truncated MPEG-TS segment (pieces.rs short_without_length)
+                        failed.store(true);
+                        break;
                     }
 
-                    std::ofstream ofs(seg_path, std::ios::binary);
-                    ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
-                    ofs.close();
+                    std::filesystem::path seg_part_path = seg_path;
+                    seg_part_path += ".part";
+                    {
+                        std::ofstream ofs(seg_part_path, std::ios::binary | std::ios::trunc);
+                        if (!ofs) {
+                            failed.store(true);
+                            break;
+                        }
+                        if (!raw.empty()) {
+                            ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+                        }
+                        ofs.flush();
+                        if (!ofs.good()) {
+                            failed.store(true);
+                            break;
+                        }
+                    }
+#ifdef _WIN32
+                    if (!MoveFileExW(seg_part_path.wstring().c_str(), seg_path.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                        std::filesystem::remove(seg_part_path, ec);
+                        failed.store(true);
+                        break;
+                    }
+#else
+                    std::filesystem::rename(seg_part_path, seg_path, ec);
+                    if (ec) {
+                        std::filesystem::remove(seg_part_path, ec);
+                        failed.store(true);
+                        break;
+                    }
+#endif
                     seg_sz = raw.size();
                 }
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "brisk_engine/segment_scheduler.hpp"
+#include "brisk_engine/segment_partitioner.hpp"
 #include "common/logger.hpp"
 
 #include <algorithm>
@@ -193,6 +194,7 @@ std::shared_ptr<LiveSegment> SegmentScheduler::AcquireNextOrStealSegment(bool al
                 seg->receiving.store(false);
                 seg->assigned_at = std::chrono::steady_clock::now();
                 seg->owner_generation.fetch_add(1, std::memory_order_acq_rel);
+                RefreshActiveWorkerCountApprox();
                 return seg;
             } else {
                 seg->completed.store(true);
@@ -200,8 +202,8 @@ std::shared_ptr<LiveSegment> SegmentScheduler::AcquireNextOrStealSegment(bool al
         }
     }
 
-    // 1b. TTFB Preemption (MDM planner.rs port): if an active segment has not received
-    //     any bytes after m_preempt_after_ms, a free worker takes it over.
+    // 1b. TTFB Preemption: if an active segment has not received any bytes after m_preempt_after_ms,
+    //     a free worker takes it over.
     if (m_preempt_after_ms > 0) {
         const auto now_tp = std::chrono::steady_clock::now();
         for (auto& seg : m_segments) {
@@ -209,9 +211,16 @@ std::shared_ptr<LiveSegment> SegmentScheduler::AcquireNextOrStealSegment(bool al
                 seg->assigned_at.time_since_epoch().count() > 0) {
                 const auto waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - seg->assigned_at).count();
                 if (waited_ms >= m_preempt_after_ms && seg->current_offset.load() <= seg->end_offset.load()) {
-                    seg->assigned_at = now_tp;
-                    seg->owner_generation.fetch_add(1, std::memory_order_acq_rel);
-                    return seg;
+                    SchedulerTimedLock write_lock(seg->write_mu, "segment_write", "preempt");
+                    if (!seg->completed.load() && seg->active_worker.load() && !seg->receiving.load() &&
+                        seg->current_offset.load() <= seg->end_offset.load()) {
+                        seg->ClearRequestEndHint();
+                        seg->split_pending.store(false, std::memory_order_release);
+                        seg->assigned_at = now_tp;
+                        seg->owner_generation.fetch_add(1, std::memory_order_acq_rel);
+                        seg->SignalPreemptCancel();
+                        return seg;
+                    }
                 }
             }
         }
@@ -246,6 +255,15 @@ std::shared_ptr<LiveSegment> SegmentScheduler::AcquireNextOrStealSegment(bool al
     uint64_t floor_bytes = (active_count + 1 < m_max_connections) ? 65536ULL : 131072ULL;
     uint64_t min_separation = (std::max<uint64_t>)(m_min_split_bytes, floor_bytes);
 
+    auto worth_splitting = [&](const std::shared_ptr<LiveSegment>& seg, uint64_t rem) -> bool {
+        if (active_count == 0) return true;
+        const uint64_t spd = seg->last_speed_bps.load(std::memory_order_relaxed);
+        if (spd == 0) return true;
+        const uint64_t left_ms = (rem * 1000ULL) / spd;
+        const uint64_t min_worth_ms = static_cast<uint64_t>(std::max<int64_t>(40, m_preempt_after_ms * 2));
+        return left_ms >= min_worth_ms;
+    };
+
     // Pass 1: candidate segments without split_pending
     for (auto& seg : m_segments) {
         if (seg->completed.load() || seg->split_pending.load()) continue;
@@ -253,7 +271,7 @@ std::shared_ptr<LiveSegment> SegmentScheduler::AcquireNextOrStealSegment(bool al
         uint64_t end = seg->end_offset.load();
         if (end > curr) {
             uint64_t rem = end - curr + 1;
-            if (rem >= 2 * min_separation && rem > max_remaining) {
+            if (rem >= 2 * min_separation && rem > max_remaining && worth_splitting(seg, rem)) {
                 max_remaining = rem;
                 best_victim = seg;
             }
@@ -278,7 +296,7 @@ std::shared_ptr<LiveSegment> SegmentScheduler::AcquireNextOrStealSegment(bool al
         uint64_t end = seg->end_offset.load();
         if (end > curr) {
             uint64_t rem = end - curr + 1;
-            if (rem >= pending_threshold && rem > max_remaining) {
+            if (rem >= pending_threshold && rem > max_remaining && worth_splitting(seg, rem)) {
                 max_remaining = rem;
                 best_victim = seg;
             }
@@ -344,6 +362,7 @@ std::shared_ptr<LiveSegment> SegmentScheduler::AcquireNextOrStealSegment(bool al
     stolen->assigned_at = std::chrono::steady_clock::now();
     stolen->owner_generation.store(1, std::memory_order_relaxed);
     m_segments.push_back(stolen);
+    RefreshActiveWorkerCountApprox();
     if (RangeTraceEnabled()) {
         const auto event_tick_us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -381,6 +400,8 @@ bool SegmentScheduler::RollbackUnstartedStolenSegment(uint32_t segment_id) {
             pred->end_offset.store(end);
             pred->split_pending.store(false);
             m_segments.erase(it);
+            RefreshActiveWorkerCountApprox();
+            m_cv.notify_all();
             return true;
         }
     }
@@ -541,14 +562,17 @@ bool SegmentScheduler::AllWrittenAndCompleted() const {
 }
 
 size_t SegmentScheduler::ActiveWorkerCount() const {
-    SchedulerTimedLock lock(m_mutex, "scheduler_state", "ActiveWorkerCount");
-    size_t count = 0;
+    return m_active_workers_approx.load(std::memory_order_relaxed);
+}
+
+void SegmentScheduler::RefreshActiveWorkerCountApprox() noexcept {
+    uint32_t count = 0;
     for (const auto& s : m_segments) {
         if (s->active_worker.load(std::memory_order_relaxed) && !s->completed.load(std::memory_order_relaxed)) {
             ++count;
         }
     }
-    return count;
+    m_active_workers_approx.store(count, std::memory_order_relaxed);
 }
 
 bool SegmentScheduler::HasIncompleteUnassignedSegment() const {
@@ -598,7 +622,17 @@ bool SegmentScheduler::CanSplitAnySegment() const {
 }
 
 void SegmentScheduler::NotifyAll() {
+    std::lock_guard<std::mutex> lock(m_mutex);
     m_cv.notify_all();
+}
+
+void SegmentScheduler::CancelAllActiveSegments() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const auto& s : m_segments) {
+        if (s) {
+            s->SignalPreemptCancel();
+        }
+    }
 }
 
 void SegmentScheduler::WaitForCompletionOrTick(int timeout_ms, const std::function<bool()>& stop_pred) const {
@@ -727,6 +761,90 @@ uint32_t SegmentScheduler::IncrementConsecutiveFailures() {
 uint32_t SegmentScheduler::GetConsecutiveFailures() const {
     SchedulerTimedLock lock(m_mutex, "scheduler_state", "GetConsecutiveFailures");
     return m_consecutive_failures;
+}
+
+void SegmentScheduler::SpreadOpenSegments(uint32_t target_connections) {
+    SchedulerTimedLock lock(m_mutex, "scheduler_state", "SpreadOpenSegments");
+    if (m_total_bytes == 0 || m_segments.empty()) {
+        return;
+    }
+
+    // Only redistribute open segments when at most one worker is actively downloading,
+    // avoiding mid-transfer churn once multiple connections are already running.
+    size_t active_cnt = 0;
+    std::vector<partition::OpenRangeInput> open_ranges;
+    open_ranges.reserve(m_segments.size());
+    for (size_t i = 0; i < m_segments.size(); ++i) {
+        const auto& s = m_segments[i];
+        if (!s->completed.load()) {
+            if (s->active_worker.load()) {
+                ++active_cnt;
+            }
+            const uint64_t c = s->current_offset.load();
+            const uint64_t e = s->end_offset.load();
+            if (c <= e) {
+                open_ranges.push_back(partition::OpenRangeInput{i, c, e});
+            }
+        }
+    }
+    if (active_cnt > 1 || open_ranges.empty()) {
+        return;
+    }
+
+    // Compute proportional 4096-byte-aligned splits via clean-room SegmentPartitioner.
+    const uint32_t target = std::clamp(target_connections, 1u, m_max_connections);
+    auto splits = partition::ComputeProportionalSplits(open_ranges, target, m_min_split_bytes, 4096ULL);
+    if (splits.empty()) {
+        return;
+    }
+
+    std::vector<const partition::RangeSplitResult*> split_by_idx(m_segments.size(), nullptr);
+    for (const auto& sp : splits) {
+        if (sp.source_index < split_by_idx.size()) {
+            split_by_idx[sp.source_index] = &sp;
+        }
+    }
+
+    // Rebuild the segment list while preserving the original segment_id and write_mu
+    // synchronization for each split source segment, then append new child segments.
+    std::vector<std::shared_ptr<LiveSegment>> rebuilt;
+    rebuilt.reserve(m_segments.size() + target);
+    for (size_t i = 0; i < m_segments.size(); ++i) {
+        const auto& s = m_segments[i];
+        const auto* sp = split_by_idx[i];
+        if (!sp) {
+            rebuilt.push_back(s);
+            continue;
+        }
+        {
+            SchedulerTimedLock write_lock(s->write_mu, "segment_write", "spread");
+            s->end_offset.store(sp->new_source_end_offset, std::memory_order_release);
+        }
+        rebuilt.push_back(s);
+        for (const auto& [seg_start, seg_end] : sp->child_ranges) {
+            if (seg_start <= seg_end) {
+                rebuilt.push_back(std::make_shared<LiveSegment>(
+                    m_next_segment_id++, seg_start, seg_start, seg_end, false));
+            }
+        }
+    }
+    m_segments = std::move(rebuilt);
+}
+
+std::vector<Segment> SegmentScheduler::SegmentsForDamagedRanges(
+    uint64_t total_bytes,
+    std::vector<std::pair<uint64_t, uint64_t>> bad_ranges,
+    uint64_t overlap_bytes) {
+    // Delegate interval clamping, coalescing, and overlap-prefix partitioning to
+    // clean-room partition::BuildRepairSegments.
+    if (total_bytes == 0 || bad_ranges.empty()) {
+        return {};
+    }
+    auto segments = partition::BuildRepairSegments(total_bytes, bad_ranges, overlap_bytes);
+    if (!segments.empty() && !ValidateSegmentPartition(segments, total_bytes)) {
+        return {};
+    }
+    return segments;
 }
 
 } // namespace radium::brisk

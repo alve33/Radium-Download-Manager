@@ -4,6 +4,7 @@
 #include "common/logger.hpp"
 #include "common/path_sanitizer.hpp"
 #include "engine_stream/nm3u8dl_re_adapter.hpp"
+#include "security/binary_verifier.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -22,11 +23,20 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "ws2_32.lib")
 #else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
 #include <openssl/evp.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 namespace radium::engine_stream {
@@ -204,6 +214,9 @@ std::string ComputeAuthFingerprint(const std::map<std::string, std::string>& hea
 void ConsolidateAdaptiveFormats(ExtractionMetadata& meta) {
     std::sort(meta.raw_audio_streams.begin(), meta.raw_audio_streams.end(),
               [](const ExtractedFormat& a, const ExtractedFormat& b) {
+                  const uint8_t sr_a = VideoExtractionManager::SoundRank(a.acodec);
+                  const uint8_t sr_b = VideoExtractionManager::SoundRank(b.acodec);
+                  if (sr_a != sr_b) return sr_a > sr_b;
                   if (a.abr_kbps != b.abr_kbps) return a.abr_kbps > b.abr_kbps;
                   return a.tbr_kbps > b.tbr_kbps;
               });
@@ -251,6 +264,9 @@ void ConsolidateAdaptiveFormats(ExtractionMetadata& meta) {
                   if (a.has_video != b.has_video) return a.has_video > b.has_video;
                   if (a.height != b.height) return a.height > b.height;
                   if (static_cast<int>(a.fps) != static_cast<int>(b.fps)) return a.fps > b.fps;
+                  const uint8_t pr_a = VideoExtractionManager::PictureRank(a.vcodec);
+                  const uint8_t pr_b = VideoExtractionManager::PictureRank(b.vcodec);
+                  if (pr_a != pr_b) return pr_a > pr_b;
                   bool a_mp4 = (a.container == "mp4");
                   bool b_mp4 = (b.container == "mp4");
                   if (a_mp4 != b_mp4) return a_mp4 > b_mp4;
@@ -1666,12 +1682,43 @@ Result<ExtractionMetadata> VideoExtractionManager::ParseHlsMasterPlaylist(
         }
     }
 
-    for (const auto& l : lines) {
-        if (l.rfind("#EXT-X-SESSION-KEY:", 0) == 0) {
-            return Result<ExtractionMetadata>::Err("ERR_STREAM_DRM_PROTECTED", "DRM session key in HLS master");
+    auto is_drm_hls_key_line = [](const std::string& line) -> bool {
+        std::string low = line;
+        std::transform(low.begin(), low.end(), low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (low.rfind("#ext-x-faxs-cm:", 0) == 0) return true;
+        if (low.find("method=sample-aes") != std::string::npos) return true;
+        if (low.find("skd://") != std::string::npos ||
+            low.find("com.apple.streamingkeydelivery") != std::string::npos ||
+            low.find("com.microsoft.playready") != std::string::npos ||
+            low.find("com.widevine") != std::string::npos ||
+            low.find("urn:uuid:") != std::string::npos) {
+            return true;
         }
-        if (l.rfind("#EXT-X-KEY:", 0) == 0 && l.find("METHOD=NONE") == std::string::npos) {
-            return Result<ExtractionMetadata>::Err("ERR_STREAM_DRM_PROTECTED", "Encrypted HLS playlist");
+        auto kf_pos = low.find("keyformat=");
+        if (kf_pos != std::string::npos) {
+            std::string val = low.substr(kf_pos + 10);
+            if (!val.empty() && val.front() == '"') {
+                auto end_q = val.find('"', 1);
+                val = (end_q != std::string::npos) ? val.substr(1, end_q - 1) : val.substr(1);
+            } else {
+                auto comma = val.find(',');
+                if (comma != std::string::npos) val = val.substr(0, comma);
+            }
+            if (!val.empty() && val != "identity") {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (const auto& l : lines) {
+        if (l.rfind("#EXT-X-SESSION-KEY:", 0) == 0 ||
+            l.rfind("#EXT-X-KEY:", 0) == 0 ||
+            l.rfind("#EXT-X-FAXS-CM:", 0) == 0) {
+            if (l.rfind("#EXT-X-SESSION-KEY:", 0) == 0 || is_drm_hls_key_line(l)) {
+                return Result<ExtractionMetadata>::Err("ERR_STREAM_DRM_PROTECTED", "DRM-protected HLS playlist");
+            }
         }
     }
 
@@ -1913,7 +1960,7 @@ Result<ExtractionMetadata> RunYtDlpMetadataProbe(const ExtractionRequest& req) {
     std::string normalized_url = VideoExtractionManager::NormalizeExtractorUrl(req.url);
     auto site_headers = VideoExtractionManager::BuildSiteHeaders(normalized_url, req.page_url, req.headers);
 
-    // Fast in-process HLS master playlist probe (MDM manifest.rs port): avoids yt-dlp subprocess lag for VOD .m3u8
+    // Fast in-process HLS master playlist probe: avoids yt-dlp subprocess lag for VOD .m3u8
     {
         std::string low_url = ToLowerAscii(normalized_url);
         auto qpos = low_url.find('?');
@@ -1974,6 +2021,10 @@ Result<ExtractionMetadata> RunYtDlpMetadataProbe(const ExtractionRequest& req) {
         return Result<ExtractionMetadata>::Err(
             "ERR_YTDLP_NOT_FOUND",
             "yt-dlp.exe extractor engine was not found in tools/ directory.");
+    }
+    if (auto verify_res = radium::security::BinaryVerifier::VerifyBeforeLaunch(ytdlp_bin, PathSanitizer::GetExecutableDir());
+        !verify_res.ok()) {
+        return Result<ExtractionMetadata>::Err(verify_res.error->code, verify_res.error->message);
     }
 
     std::filesystem::path temp_cookie_path;
@@ -2460,40 +2511,95 @@ void VideoExtractionManager::ClearCache() {
 }
 
 // ============================================================================
-// VideoPartSpec (MDM part.rs port)
+// VideoPartSpec
 // ============================================================================
 
-std::optional<uint32_t> VideoPartSpec::ParseTimeSeconds(std::string_view s) {
+namespace {
+
+constexpr std::string_view TrimPartWhitespace(std::string_view s) noexcept {
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    return s;
+}
+
+std::optional<uint64_t> ParseUnsignedPartDigits(std::string_view s) noexcept {
+    if (s.empty()) return std::nullopt;
+    uint64_t value = 0;
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    for (char ch : s) {
+        if (ch < '0' || ch > '9') return std::nullopt;
+        const uint64_t digit = static_cast<uint64_t>(ch - '0');
+        if (value > (kMax - digit) / 10) return std::nullopt;
+        value = value * 10 + digit;
+    }
+    return value;
+}
+
+std::string FormatTwoDigitUnit(uint32_t v) {
+    return (v < 10) ? ("0" + std::to_string(v)) : std::to_string(v);
+}
+
+std::string FormatDurationPart(uint32_t total_sec) {
+    const uint32_t hours = total_sec / 3600;
+    const uint32_t minutes = (total_sec % 3600) / 60;
+    const uint32_t seconds = total_sec % 60;
+    if (hours > 0) {
+        return std::to_string(hours) + "h" + FormatTwoDigitUnit(minutes) + "m" + FormatTwoDigitUnit(seconds) + "s";
+    }
+    if (minutes > 0) {
+        return std::to_string(minutes) + "m" + FormatTwoDigitUnit(seconds) + "s";
+    }
+    return std::to_string(seconds) + "s";
+}
+
+bool StartsWithHttpSchemeSv(std::string_view url) noexcept {
+    auto ieq = [](std::string_view a, std::string_view b) noexcept {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                std::tolower(static_cast<unsigned char>(b[i]))) return false;
+        }
+        return true;
+    };
+    return (url.size() >= 7 && ieq(url.substr(0, 7), "http://")) ||
+           (url.size() >= 8 && ieq(url.substr(0, 8), "https://"));
+}
+
+} // namespace
+
+std::optional<uint32_t> VideoPartSpec::ParseTimeSeconds(std::string_view s) {
+    s = TrimPartWhitespace(s);
     if (s.empty()) return std::nullopt;
 
-    std::vector<uint64_t> nums;
+    uint64_t parts[3] = {0, 0, 0};
+    size_t part_count = 0;
     size_t pos = 0;
-    while (pos <= s.size()) {
-        auto colon = s.find(':', pos);
-        std::string_view part = (colon == std::string_view::npos) ? s.substr(pos) : s.substr(pos, colon - pos);
-        if (part.empty() || part.size() > 9) return std::nullopt;
-        uint64_t val = 0;
-        for (char c : part) {
-            if (!std::isdigit(static_cast<unsigned char>(c))) return std::nullopt;
-            val = val * 10 + static_cast<uint64_t>(c - '0');
-        }
-        nums.push_back(val);
+    while (true) {
+        if (part_count >= 3) return std::nullopt;
+        const size_t colon = s.find(':', pos);
+        const std::string_view token = (colon == std::string_view::npos)
+            ? s.substr(pos) : s.substr(pos, colon - pos);
+        const auto parsed = ParseUnsignedPartDigits(token);
+        if (!parsed.has_value()) return std::nullopt;
+        parts[part_count++] = *parsed;
         if (colon == std::string_view::npos) break;
         pos = colon + 1;
-        if (nums.size() >= 3) return std::nullopt;
     }
-    if (nums.empty() || nums.size() > 3) return std::nullopt;
-    for (size_t i = 1; i < nums.size(); ++i) {
-        if (nums[i] >= 60) return std::nullopt;
+
+    constexpr uint64_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+    uint64_t total = 0;
+    if (part_count == 1) {
+        total = parts[0];
+    } else if (part_count == 2) {
+        if (parts[1] >= 60 || parts[0] > (kMaxU32 - parts[1]) / 60) return std::nullopt;
+        total = parts[0] * 60 + parts[1];
+    } else {
+        if (parts[1] >= 60 || parts[2] >= 60) return std::nullopt;
+        const uint64_t mm_ss = parts[1] * 60 + parts[2];
+        if (parts[0] > (kMaxU32 - mm_ss) / 3600) return std::nullopt;
+        total = parts[0] * 3600 + mm_ss;
     }
-    uint64_t secs = 0;
-    for (uint64_t n : nums) {
-        secs = secs * 60 + n;
-    }
-    if (secs > UINT32_MAX) return std::nullopt;
-    return static_cast<uint32_t>(secs);
+    return (total <= kMaxU32) ? std::optional<uint32_t>(static_cast<uint32_t>(total)) : std::nullopt;
 }
 
 Result<VideoPartSpec> VideoPartSpec::Validate(
@@ -2501,21 +2607,24 @@ Result<VideoPartSpec> VideoPartSpec::Validate(
     std::string_view to_str,
     bool exact,
     std::optional<double> duration_sec) {
-    auto f = ParseTimeSeconds(from_str);
-    auto t = ParseTimeSeconds(to_str);
-    if (!f || !t) {
+    const auto f = ParseTimeSeconds(from_str);
+    const auto t = ParseTimeSeconds(to_str);
+    if (!f.has_value() || !t.has_value()) {
         return Result<VideoPartSpec>::Err("ERR_PART_TIME", "Invalid time format (use h:mm:ss, m:ss, or seconds)");
     }
     if (*t <= *f) {
         return Result<VideoPartSpec>::Err("ERR_PART_BACKWARDS", "End time must be after start time");
     }
-    if (duration_sec && *duration_sec >= 1.0) {
-        uint32_t end_s = static_cast<uint32_t>(std::ceil(*duration_sec));
-        if (*t > end_s) {
-            return Result<VideoPartSpec>::Err("ERR_PART_PAST_END", "End time exceeds video duration");
-        }
-        if (*f == 0 && *t == end_s) {
-            return Result<VideoPartSpec>::Err("ERR_PART_WHOLE", "Range covers the entire video");
+    if (duration_sec.has_value() && std::isfinite(*duration_sec) && *duration_sec >= 1.0) {
+        const double ceil_d = std::ceil(*duration_sec);
+        if (ceil_d <= static_cast<double>(std::numeric_limits<uint32_t>::max())) {
+            const auto end_s = static_cast<uint32_t>(ceil_d);
+            if (*t > end_s) {
+                return Result<VideoPartSpec>::Err("ERR_PART_PAST_END", "End time exceeds video duration");
+            }
+            if (*f == 0 && *t == end_s) {
+                return Result<VideoPartSpec>::Err("ERR_PART_WHOLE", "Range covers the entire video");
+            }
         }
     }
     return Result<VideoPartSpec>::Ok(VideoPartSpec{*f, *t, exact});
@@ -2525,56 +2634,46 @@ std::string VideoPartSpec::SectionsArg() const {
     return "*" + std::to_string(from_sec) + "-" + std::to_string(to_sec);
 }
 
-static std::string FormatPartUnit(uint32_t secs) {
-    uint32_t h = secs / 3600;
-    uint32_t m = (secs / 60) % 60;
-    uint32_t s = secs % 60;
-    char buf[48];
-    if (h > 0) {
-        std::snprintf(buf, sizeof(buf), "%uh%02um%02us", h, m, s);
-    } else if (m > 0) {
-        std::snprintf(buf, sizeof(buf), "%um%02us", m, s);
-    } else {
-        std::snprintf(buf, sizeof(buf), "%us", s);
-    }
-    return std::string(buf);
-}
-
 std::string VideoPartSpec::FormatTag() const {
-    return FormatPartUnit(from_sec) + "-" + FormatPartUnit(to_sec);
+    return FormatDurationPart(from_sec) + "-" + FormatDurationPart(to_sec);
 }
 
 std::string VideoPartSpec::FormatPartFilename(const std::string& base_name, const VideoPartSpec& part) {
-    std::string tag = "(" + part.FormatTag() + ")";
-    auto dot = base_name.rfind('.');
-    if (dot != std::string::npos && dot > 0 && base_name.size() - dot <= 6) {
-        std::string stem = base_name.substr(0, dot);
-        std::string ext = base_name.substr(dot);
-        if (stem.find(tag) != std::string::npos) return base_name;
-        return stem + " " + tag + ext;
-    }
+    const std::string tag = " (" + part.FormatTag() + ")";
     if (base_name.find(tag) != std::string::npos) return base_name;
-    return base_name + " " + tag;
+    const size_t dot = base_name.rfind('.');
+    const size_t last_sep = base_name.find_last_of("/\\");
+    if (dot != std::string::npos && dot > 0 &&
+        (last_sep == std::string::npos || dot > last_sep) &&
+        (base_name.size() - dot) <= 6) {
+        return base_name.substr(0, dot) + tag + base_name.substr(dot);
+    }
+    return base_name + tag;
 }
 
 // ============================================================================
-// GalleryDownloader (MDM gallery.rs port)
+// GalleryDownloader
 // ============================================================================
 
 std::vector<GalleryItem> GalleryDownloader::ParsePrepareOutput(const std::string& stdout_text) {
     std::vector<GalleryItem> items;
-    std::istringstream iss(stdout_text);
-    std::string line;
-    while (std::getline(iss, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty()) continue;
-        auto tab = line.find('\t');
-        if (tab == std::string::npos) continue;
-        std::string url = line.substr(0, tab);
-        std::string path = line.substr(tab + 1);
-        if ((url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) && !path.empty() && path != "None") {
-            items.push_back(GalleryItem{std::move(url), std::move(path)});
+    size_t line_start = 0;
+    while (line_start <= stdout_text.size()) {
+        const size_t newline = stdout_text.find('\n', line_start);
+        std::string_view line = (newline == std::string::npos)
+            ? std::string_view(stdout_text).substr(line_start)
+            : std::string_view(stdout_text).substr(line_start, newline - line_start);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        const size_t tab = line.find('\t');
+        if (tab != std::string_view::npos) {
+            const std::string_view url = TrimPartWhitespace(line.substr(0, tab));
+            const std::string_view rel_path = TrimPartWhitespace(line.substr(tab + 1));
+            if (StartsWithHttpSchemeSv(url) && !rel_path.empty() && rel_path != "None") {
+                items.push_back(GalleryItem{std::string(url), std::string(rel_path)});
+            }
         }
+        if (newline == std::string::npos) break;
+        line_start = newline + 1;
     }
     return items;
 }
@@ -2588,6 +2687,10 @@ Result<std::vector<GalleryItem>> GalleryDownloader::ExtractGalleryItems(
     std::filesystem::path gdl = PathSanitizer::FindWorkerBinary("gallery-dl", PathSanitizer::GetExecutableDir());
     if (gdl.empty() || !std::filesystem::exists(gdl, ec)) {
         return Result<std::vector<GalleryItem>>::Err("ERR_GALLERYDL_NOT_FOUND", "gallery-dl binary not found in tools/ or PATH");
+    }
+    if (auto verify_res = radium::security::BinaryVerifier::VerifyBeforeLaunch(gdl, PathSanitizer::GetExecutableDir());
+        !verify_res.ok()) {
+        return Result<std::vector<GalleryItem>>::Err(verify_res.error->code, verify_res.error->message);
     }
 
 #ifdef _WIN32
@@ -3072,6 +3175,192 @@ std::string BilibiliHelper::ConvertDanmakuToAss(const std::vector<DanmakuItem>& 
             << clean << "\n";
     }
     return oss.str();
+}
+
+uint8_t VideoExtractionManager::PictureRank(std::string_view vcodec) noexcept {
+    if (vcodec.empty()) return 1;
+    std::string c(vcodec);
+    std::transform(c.begin(), c.end(), c.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (c == "none") return 0;
+    auto starts = [&](std::initializer_list<const char*> prefixes) {
+        for (const char* p : prefixes) {
+            if (c.rfind(p, 0) == 0) return true;
+        }
+        return false;
+    };
+    if (starts({"av01", "av1"})) return 10;
+    if (starts({"vp9.2", "vp09.02", "vp9.02", "vp09.2"})) return 9;
+    if (starts({"vp9", "vp09"})) return 8;
+    if (starts({"h265", "x265", "hv", "hev"})) return 7;
+    if (starts({"h264", "x264", "avc"})) return 6;
+    if (starts({"vp8", "vp08"})) return 5;
+    if (starts({"mp4v", "h263"})) return 4;
+    if (starts({"theora"})) return 3;
+    return 2;
+}
+
+uint8_t VideoExtractionManager::SoundRank(std::string_view acodec) noexcept {
+    if (acodec.empty()) return 1;
+    std::string c(acodec);
+    std::transform(c.begin(), c.end(), c.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (c == "none") return 0;
+    auto starts = [&](std::initializer_list<const char*> prefixes) {
+        for (const char* p : prefixes) {
+            if (c.rfind(p, 0) == 0) return true;
+        }
+        return false;
+    };
+    if (starts({"flac", "alac"})) return 13;
+    if (starts({"wav", "aiff"})) return 12;
+    if (starts({"opus"})) return 11;
+    if (starts({"vorbis", "ogg"})) return 10;
+    if (starts({"aac"})) return 9;
+    if (starts({"m4", "mp4"})) return 8;
+    if (starts({"mp3"})) return 7;
+    if (starts({"ac4", "ac-4"})) return 6;
+    if (starts({"ec3", "eac3", "ec-3", "eac-3", "e-ac-3", "e-ac3"})) return 5;
+    if (starts({"ac3", "ac-3"})) return 4;
+    if (starts({"dts"})) return 3;
+    return 2;
+}
+
+std::string VideoExtractionManager::CodecDisplayName(std::string_view vcodec) {
+    if (vcodec.empty()) return {};
+    std::string c(vcodec);
+    while (!c.empty() && std::isspace(static_cast<unsigned char>(c.front()))) c.erase(c.begin());
+    while (!c.empty() && std::isspace(static_cast<unsigned char>(c.back()))) c.pop_back();
+    std::transform(c.begin(), c.end(), c.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (c.rfind("dvh", 0) == 0) return "H.265";
+    if (c.rfind("dav1", 0) == 0) return "AV1";
+    if (c.rfind("dva", 0) == 0) return "H.264";
+    switch (PictureRank(c)) {
+        case 10: return "AV1";
+        case 8:
+        case 9: return "VP9";
+        case 7: return "H.265";
+        case 6: return "H.264";
+        case 5: return "VP8";
+        case 4: return (c.rfind("mp4v", 0) == 0) ? "MPEG-4" : "H.263";
+        case 3: return "Theora";
+        default: return {};
+    }
+}
+
+VideoExtractionManager::BgutilPotStatus VideoExtractionManager::DetectBgutilPotProvider() {
+    BgutilPotStatus st;
+    // 1. Probe local bgutil POT provider on 127.0.0.1:4416 with 150ms connect timeout
+#ifdef _WIN32
+    WSADATA wsa{};
+    const bool wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s != INVALID_SOCKET) {
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(4416);
+        int rc = ::connect(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+        if (rc == 0) {
+            st.server_reachable = true;
+        } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(s, &wfds);
+            timeval tv{0, 150000};
+            if (::select(0, nullptr, &wfds, nullptr, &tv) > 0) {
+                int so_err = 0;
+                int len = sizeof(so_err);
+                if (::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &len) == 0 && so_err == 0) {
+                    st.server_reachable = true;
+                }
+            }
+        }
+        closesocket(s);
+    }
+    if (wsa_ok) WSACleanup();
+#else
+    int s = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (s >= 0) {
+        int fl = ::fcntl(s, F_GETFL, 0);
+        ::fcntl(s, F_SETFL, fl | O_NONBLOCK);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(4416);
+        int rc = ::connect(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+        if (rc == 0) {
+            st.server_reachable = true;
+        } else if (errno == EINPROGRESS) {
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(s, &wfds);
+            timeval tv{0, 150000};
+            if (::select(s + 1, nullptr, &wfds, nullptr, &tv) > 0) {
+                int so_err = 0;
+                socklen_t len = sizeof(so_err);
+                if (::getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &len) == 0 && so_err == 0) {
+                    st.server_reachable = true;
+                }
+            }
+        }
+        ::close(s);
+    }
+#endif
+
+    // 2. Check standalone bgutil executables
+    const auto exe_dir = PathSanitizer::GetExecutableDir();
+    std::error_code ec;
+    for (const char* name : {"bgutil-pot", "bgutil-pot-server", "bgutil"}) {
+        auto p = PathSanitizer::FindWorkerBinary(name, exe_dir);
+        if (std::filesystem::exists(p, ec)) {
+            st.executable_path = std::move(p);
+            break;
+        }
+    }
+
+    // 3. Check standard yt-dlp plugin directories (bgutil.rs:50-90)
+    std::vector<std::filesystem::path> plugin_dirs;
+#ifdef _WIN32
+    if (const wchar_t* appdata = _wgetenv(L"APPDATA")) {
+        plugin_dirs.push_back(std::filesystem::path(appdata) / L"yt-dlp" / L"plugins");
+        plugin_dirs.push_back(std::filesystem::path(appdata) / L"yt-dlp-plugins");
+    }
+    if (const wchar_t* userprof = _wgetenv(L"USERPROFILE")) {
+        plugin_dirs.push_back(std::filesystem::path(userprof) / L"yt-dlp-plugins");
+        plugin_dirs.push_back(std::filesystem::path(userprof) / L".yt-dlp" / L"plugins");
+    }
+#else
+    if (const char* home = std::getenv("HOME")) {
+        plugin_dirs.push_back(std::filesystem::path(home) / ".config/yt-dlp/plugins");
+        plugin_dirs.push_back(std::filesystem::path(home) / ".yt-dlp/plugins");
+    }
+#endif
+    for (const auto& dir : plugin_dirs) {
+        if (!std::filesystem::is_directory(dir, ec)) continue;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            std::string fn = PathSanitizer::PathToUtf8(entry.path().filename());
+            std::transform(fn.begin(), fn.end(), fn.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            if (fn.find("bgutil") != std::string::npos || fn.find("pot-provider") != std::string::npos) {
+                st.plugin_path = entry.path();
+                break;
+            }
+        }
+        if (!st.plugin_path.empty()) break;
+    }
+    return st;
+}
+
+std::optional<VideoExtractionManager::JsRuntimeInfo> VideoExtractionManager::FindBestJsRuntime(
+    const std::filesystem::path& exe_dir) {
+    std::error_code ec;
+    for (const char* rt_name : {"deno", "node", "bun", "qjs"}) {
+        auto p = PathSanitizer::FindWorkerBinary(rt_name, exe_dir);
+        if (std::filesystem::exists(p, ec)) {
+            return JsRuntimeInfo{rt_name, std::move(p)};
+        }
+    }
+    return std::nullopt;
 }
 
 } // namespace radium::engine_stream

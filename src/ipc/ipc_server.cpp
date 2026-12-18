@@ -15,6 +15,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <sddl.h>
+#include <bcrypt.h>
 #else
 #include <poll.h>
 #include <sys/socket.h>
@@ -155,16 +156,51 @@ Result<void> IpcServer::Start() {
     sa.bInheritHandle = FALSE;
 
     std::string user_sid = GetCurrentUserSidString();
-    std::wstring sddl;
-    if (!user_sid.empty()) {
-        std::wstring wSid(user_sid.begin(), user_sid.end());
-        sddl = L"D:(A;;GA;;;" + wSid + L")(A;;GA;;;BA)";
-    } else {
-        sddl = L"D:(A;;GA;;;OW)(A;;GA;;;BA)";
+    if (user_sid.empty()) {
+        return Result<void>::Err("ERR_IPC_NO_SID", "Cannot resolve current Windows user SID; failing closed");
     }
+    std::wstring wSid(user_sid.begin(), user_sid.end());
+    std::wstring sddl = L"D:(A;;GA;;;" + wSid + L")(A;;GA;;;BA)";
     if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.c_str(), SDDL_REVISION_1, &pSD, nullptr)) {
         sa.lpSecurityDescriptor = pSD;
+    } else {
+        return Result<void>::Err("ERR_IPC_DACL", "Failed to build user-SID security descriptor");
+    }
+
+    // Generate 256-bit CSPRNG session token & write user-SID-only ipc.token
+    {
+        uint8_t raw_tok[32]{};
+        if (BCryptGenRandom(nullptr, raw_tok, sizeof(raw_tok), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+            if (pSD) LocalFree(pSD);
+            return Result<void>::Err("ERR_IPC_RNG", "CSPRNG failed while generating IPC session token");
+        }
+        static constexpr char kHex[] = "0123456789abcdef";
+        m_session_token.clear();
+        m_session_token.reserve(64);
+        for (uint8_t b : raw_tok) {
+            m_session_token.push_back(kHex[(b >> 4) & 0xF]);
+            m_session_token.push_back(kHex[b & 0xF]);
+        }
+        if (m_socket_path == DefaultSocketPath()) {
+            m_require_session_token.store(true);
+            m_token_file_path = DefaultTokenFilePath();
+            std::error_code ec_tok;
+            std::filesystem::create_directories(m_token_file_path.parent_path(), ec_tok);
+            HANDLE hTok = CreateFileW(
+                m_token_file_path.wstring().c_str(),
+                GENERIC_WRITE,
+                0,
+                &sa,
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr);
+            if (hTok != INVALID_HANDLE_VALUE) {
+                DWORD wr = 0;
+                WriteFile(hTok, m_session_token.data(), static_cast<DWORD>(m_session_token.size()), &wr, nullptr);
+                CloseHandle(hTok);
+            }
+        }
     }
 
     HANDLE hFirst = CreateNamedPipeW(
@@ -183,7 +219,7 @@ Result<void> IpcServer::Start() {
         return Result<void>::Err("ERR_IPC_PIPE_CLAIM", "Failed to claim first pipe instance for " + m_socket_path + " (error=" + std::to_string(err) + ")");
     }
 
-    m_first_pipe_handle = hFirst;
+    m_first_pipe_handle.store(hFirst, std::memory_order_release);
     m_running.store(true);
     m_accept_thread = std::thread(&IpcServer::AcceptLoop, this);
     return Result<void>::Ok();
@@ -221,9 +257,9 @@ Result<void> IpcServer::Start() {
 void IpcServer::Stop() {
     if (!m_running.exchange(false)) return;
 #ifdef _WIN32
-    if (m_first_pipe_handle != INVALID_HANDLE_VALUE) {
-        CloseHandle(m_first_pipe_handle);
-        m_first_pipe_handle = INVALID_HANDLE_VALUE;
+    HANDLE hFirst = m_first_pipe_handle.exchange(INVALID_HANDLE_VALUE, std::memory_order_acq_rel);
+    if (hFirst != INVALID_HANDLE_VALUE) {
+        CloseHandle(hFirst);
     }
     if (m_accept_thread.joinable()) {
         CancelSynchronousIo(m_accept_thread.native_handle());
@@ -251,6 +287,11 @@ void IpcServer::Stop() {
     }
     m_client_threads.clear();
     m_active_pipe_handles.clear();
+    if (!m_token_file_path.empty()) {
+        std::error_code ec_rm;
+        std::filesystem::remove(m_token_file_path, ec_rm);
+        m_token_file_path.clear();
+    }
 #else
     if (m_listen_fd >= 0) {
         ::shutdown(m_listen_fd, SHUT_RDWR);
@@ -302,20 +343,19 @@ void IpcServer::AcceptLoop() {
     sa.bInheritHandle = FALSE;
 
     std::string user_sid = GetCurrentUserSidString();
-    std::wstring sddl;
-    if (!user_sid.empty()) {
-        std::wstring wSid(user_sid.begin(), user_sid.end());
-        sddl = L"D:(A;;GA;;;" + wSid + L")(A;;GA;;;BA)";
-    } else {
-        sddl = L"D:(A;;GA;;;OW)(A;;GA;;;BA)";
+    if (user_sid.empty()) {
+        return;
     }
+    std::wstring wSid(user_sid.begin(), user_sid.end());
+    std::wstring sddl = L"D:(A;;GA;;;" + wSid + L")(A;;GA;;;BA)";
     if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.c_str(), SDDL_REVISION_1, &pSD, nullptr)) {
         sa.lpSecurityDescriptor = pSD;
+    } else {
+        return;
     }
 
-    HANDLE hPipe = m_first_pipe_handle;
-    m_first_pipe_handle = INVALID_HANDLE_VALUE;
+    HANDLE hPipe = m_first_pipe_handle.exchange(INVALID_HANDLE_VALUE, std::memory_order_acq_rel);
 
     while (m_running.load()) {
         if (hPipe == INVALID_HANDLE_VALUE) {
@@ -478,9 +518,46 @@ void IpcServer::HandleClientConnection(int client_fd) {
 #endif
 }
 
+std::filesystem::path IpcServer::DefaultTokenFilePath() {
+#ifdef _WIN32
+    if (const char* local_app = std::getenv("LOCALAPPDATA")) {
+        return std::filesystem::path(local_app) / "Radium" / "ipc.token";
+    }
+#endif
+    std::error_code ec;
+    return std::filesystem::temp_directory_path(ec) / "radium_ipc.token";
+}
+
+namespace {
+bool LooksLikeHttpRequest(std::string_view sv) noexcept {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+    static constexpr const char* kVerbs[] = {
+        "GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "CONNECT ", "TRACE ", "PATCH "
+    };
+    for (const char* v : kVerbs) {
+        if (sv.rfind(v, 0) == 0) return true;
+    }
+    return false;
+}
+
+bool ConstantTimeEquals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size() || a.empty()) return false;
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<uint8_t>(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+} // namespace
+
 std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
     if (raw_json.empty() || raw_json.size() > 1048576) {
         return MakeRpcError(nullptr, -32600, "Message size out of bounds").dump();
+    }
+    if (LooksLikeHttpRequest(raw_json)) {
+        return MakeRpcError(nullptr, -32600, "ERR_IPC_HTTP_CSRF_REJECTED").dump();
     }
 
     json::Value req;
@@ -492,6 +569,16 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
 
     if (!req.is_object() || req["jsonrpc"].as_string() != "2.0") {
         return MakeRpcError(req["id"], -32600, "Invalid JSON-RPC 2.0 envelope").dump();
+    }
+
+    if (m_require_session_token.load(std::memory_order_acquire) && !m_session_token.empty()) {
+        std::string provided = req["authToken"].as_string();
+        if (provided.empty() && req["params"].is_object()) {
+            provided = req["params"]["authToken"].as_string();
+        }
+        if (!ConstantTimeEquals(provided, m_session_token)) {
+            return MakeRpcError(req["id"], -32001, "ERR_IPC_UNAUTHORIZED").dump();
+        }
     }
 
     json::Value id = req["id"];

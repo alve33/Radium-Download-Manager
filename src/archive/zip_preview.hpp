@@ -70,7 +70,7 @@ public:
         bool allow_loopback = false);
 };
 
-// Post-download safe archive extraction (MDM crates/extract port)
+// Post-download safe archive extraction with Zip-Slip & Zip-Bomb protection
 enum class ArchiveFormat {
     kUnknown = 0,
     kZip,

@@ -52,6 +52,10 @@ struct HttpResponseMeta {
     std::string content_type;
     int retry_after_sec{0};
     bool is_chunked{false};
+    std::string server_digest_algo; // "sha-512", "sha-256", "sha-1", "md5"
+    std::string server_digest_hex;  // Lowercase hex from Repr-Digest / Digest / Content-MD5 / x-goog-hash
+    bool body_transformed{false};   // verify.rs::transformed (Content-Encoding, x-oss-meta-encode, Warning: 214)
+    bool goog_stored_encoded{false};
     std::map<std::string, std::string> raw_headers;
 };
 
@@ -107,7 +111,8 @@ struct HttpNetworkOptions {
     std::string post_body;                            // Optional POST body
     std::string post_content_type;                    // Optional POST Content-Type
     std::vector<IdentityPreset> identity_presets;     // Per-host TLS/UA impersonation presets
-    bool enable_bot_check_fallback{true};             // Retry 403/412 bot challenges with browser impersonation
+    bool enable_bot_check_fallback{true};             // Retry 403/412/bot-challenge with browser impersonation
+    bool force_tls_impersonation{false};              // Force in-process TLS/HTTP2 browser impersonation
     // Optional redacted stage timings for callers that need request latency diagnostics.
     std::function<void(std::string_view, int64_t)> on_timing;
 };
@@ -118,6 +123,14 @@ public:
 
     static Result<ParsedUrl> ParseUrl(std::string_view url);
     static std::string ResolveRedirectTarget(const ParsedUrl& base, const std::string& loc);
+
+    // Parses RFC 8484 / application/dns-json Answer records into Happy-Eyeballs-ordered public IPs.
+    static std::vector<std::string> ParseDohJsonAnswerIps(std::string_view json_body);
+    // Resolves a hostname via DNS-over-HTTPS (HTTPS + non-SSRF endpoint enforced).
+    static Result<std::vector<std::string>> ResolveHostViaDoH(
+        const std::string& host,
+        const std::string& doh_url,
+        int timeout_ms = 5000);
 
     // Validates whether an IPv4 address (host byte order) belongs to private, loopback,
     // link-local, carrier-grade NAT, multicast, reserved, or broadcast ranges.
@@ -178,6 +191,23 @@ public:
 
     // Determines if an HTTP response status indicates an expired link or session (XDM / RFC 7235)
     static bool IsLinkExpiredStatus(int status_code, std::string_view www_authenticate = "");
+
+    // Returns true if the response looks like a WAF/bot-protection challenge (403/412/CF/Akamai/DataDome).
+    static bool IsBotChallengeResponse(const HttpResponseMeta& meta);
+
+    // Executes an HTTP/HTTPS request using the in-process TLS/HTTP2 browser impersonation engine (libcurl+OpenSSL+nghttp2).
+    static Result<HttpResponseMeta> PerformImpersonatedGet(
+        const std::string& url,
+        const std::map<std::string, std::string>& headers,
+        const std::string& profile,
+        std::optional<uint64_t> range_start,
+        std::optional<uint64_t> range_end,
+        int timeout_ms,
+        bool allow_loopback_redirect,
+        std::atomic<bool>& cancel_flag,
+        HeaderCallback on_headers,
+        std::function<bool(const uint8_t* data, size_t len)> on_chunk,
+        const HttpNetworkOptions& net_opts = {});
 };
 
 // Parses RFC 9110 / RFC 7233 Content-Range header value (e.g. "bytes 0-1023/2048")

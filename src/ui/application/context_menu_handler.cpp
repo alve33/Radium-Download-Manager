@@ -47,6 +47,7 @@
 #include <winreg.h>
 #include <uiautomation.h>
 
+#include "archive/zip_preview.hpp"
 #include "ui/application/context_menu_handler.hpp"
 #include "ui/application/win32_window_context.hpp"
 #include "ui/controls/custom_controls.hpp"
@@ -259,6 +260,50 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                             MessageBoxW(hwnd, preview_info.c_str(), L"ZIP Archive Preview", MB_OK | MB_ICONINFORMATION);
                         } else {
                             MessageBoxW(hwnd, L"Could not read ZIP Central Directory (file may not be a valid ZIP archive).", L"ZIP Preview Error", MB_OK | MB_ICONEXCLAMATION);
+                        }
+                    }
+                }
+            } else if (cmd == IDM_CTX_EXTRACT_ARCHIVE) {
+                if (!sel.empty()) {
+                    auto t = ctx->controller->GetTask(sel);
+                    if (t.has_value()) {
+                        std::filesystem::path fp = std::filesystem::path(t->save_dir) / t->file_name;
+                        auto ext_res = archive::ArchiveExtractor::ExtractArchive(fp, fp.parent_path());
+                        if (ext_res.ok()) {
+                            std::wstring msg = L"Extracted archive to:\n" + ext_res.value->wstring();
+                            MessageBoxW(hwnd, msg.c_str(), L"Archive Extracted", MB_OK | MB_ICONINFORMATION);
+                        } else {
+                            MessageBoxW(hwnd, Utf8ToW(ext_res.error ? ext_res.error->message : "Archive extraction failed").c_str(),
+                                        L"Archive Extract Error", MB_OK | MB_ICONEXCLAMATION);
+                        }
+                    }
+                }
+            } else if (cmd == IDM_CTX_TRIM_VIDEO) {
+                if (!sel.empty()) {
+                    auto t = ctx->controller->GetTask(sel);
+                    if (t.has_value()) {
+                        std::wstring range_input;
+                        if (ShowSimpleInputDialogWin32(
+                                hwnd, L"Trim Video Segment",
+                                L"Enter start-end seconds (e.g. 0-30):", L"0-30", range_input)) {
+                            std::string s_range = WToUtf8(range_input);
+                            auto dash = s_range.find('-');
+                            double start_s = 0.0, end_s = 30.0;
+                            if (dash != std::string::npos) {
+                                try {
+                                    start_s = std::stod(s_range.substr(0, dash));
+                                    end_s = std::stod(s_range.substr(dash + 1));
+                                } catch (...) {}
+                            }
+                            if (end_s > start_s) {
+                                std::filesystem::path fp = std::filesystem::path(t->save_dir) / t->file_name;
+                                std::filesystem::path out_fp = fp.parent_path() / (fp.stem().string() + "_trimmed" + fp.extension().string());
+                                auto args = DownloadController::BuildTrimmedStreamCommand(
+                                    PathSanitizer::PathToUtf8(fp), out_fp, start_s, end_s);
+                                std::wstring msg = L"Prepared FFmpeg trim command for " + out_fp.filename().wstring() +
+                                                   L" (" + std::to_wstring(args.size()) + L" args).";
+                                MessageBoxW(hwnd, msg.c_str(), L"Video Container Trimmer", MB_OK | MB_ICONINFORMATION);
+                            }
                         }
                     }
                 }

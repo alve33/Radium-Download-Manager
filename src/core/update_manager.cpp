@@ -309,6 +309,9 @@ radium::Result<UpdatePackageInfo> UpdateManager::ParseReleaseManifest(std::strin
         if (info.download_url.empty()) {
             info.download_url = root["download_url"].as_string();
         }
+        if (!info.download_url.empty() && !IsTrustedReleaseUrl(info.download_url)) {
+            info.download_url.clear();
+        }
 
         return radium::Result<UpdatePackageInfo>::Ok(std::move(info));
     } catch (...) {
@@ -340,7 +343,7 @@ radium::Result<bool> UpdateManager::VerifyPackageSha256(const std::filesystem::p
         return radium::Result<bool>::Err("ERR_HASH_FAILED", "Failed to calculate SHA-256 hash");
     }
 
-    if (actual_clean == expected_clean) {
+    if (radium::CryptoUtils::ConstantTimeEquals(actual_clean, expected_clean)) {
         return radium::Result<bool>::Ok(true);
     }
 

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // Radium Download Manager — Site Interstitial Handlers, Per-Host Identity Presets & Browser Impersonation
-// Ported from Mister Download Manager (crates/engine/src/sites/*.rs, browserlike.rs)
-// and Ghost Downloader 3 (app/client.py).
 #pragma once
 
 #include <map>

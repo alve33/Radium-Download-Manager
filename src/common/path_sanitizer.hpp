@@ -81,6 +81,14 @@ public:
 
     // Normalizes file paths for robust case-insensitive comparison on Windows and case-sensitive on POSIX.
     static bool PathsEquivalent(const std::filesystem::path& p1, const std::filesystem::path& p2);
+
+    // Writes content atomically via temp file + replace/sync.
+    static Result<void> AtomicWriteFile(const std::filesystem::path& target, std::string_view content);
+
+    // Checks each path component between base_dir and candidate_path for symlinks / Windows reparse points.
+    static bool HasReparsePointOrSymlinkComponent(
+        const std::filesystem::path& base_dir,
+        const std::filesystem::path& candidate_path);
 };
 
 } // namespace radium

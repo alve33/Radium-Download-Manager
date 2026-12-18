@@ -1,0 +1,82 @@
+[
+  {
+    "trial": 0,
+    "launch_to_server_request_ms": 271.29409999906784,
+    "events_ms": {
+      "Download task created": 0.0,
+      "Scheduler dispatches task": 0.034,
+      "First HTTP request dispatched": 2.013,
+      "Response headers received": 28.623,
+      "Storage allocation begins": 32.459,
+      "Storage allocation completed": 34.219,
+      "First data bytes received": 34.571,
+      "First bytes queued to writer": 34.651,
+      "Download completed": 155.237
+    },
+    "sha256_verified": true
+  },
+  {
+    "trial": 1,
+    "launch_to_server_request_ms": 103.34819999843603,
+    "events_ms": {
+      "Download task created": 0.0,
+      "Scheduler dispatches task": 0.018,
+      "First HTTP request dispatched": 1.937,
+      "Response headers received": 25.879,
+      "Storage allocation begins": 31.026,
+      "Storage allocation completed": 33.529,
+      "First data bytes received": 34.023,
+      "First bytes queued to writer": 34.151,
+      "Download completed": 155.718
+    },
+    "sha256_verified": true
+  },
+  {
+    "trial": 2,
+    "launch_to_server_request_ms": 100.60230000090087,
+    "events_ms": {
+      "Download task created": 0.0,
+      "Scheduler dispatches task": 0.128,
+      "First HTTP request dispatched": 2.326,
+      "Response headers received": 27.361,
+      "Storage allocation begins": 32.75,
+      "Storage allocation completed": 34.857,
+      "First data bytes received": 35.404,
+      "First bytes queued to writer": 35.538,
+      "Download completed": 158.224
+    },
+    "sha256_verified": true
+  },
+  {
+    "trial": 3,
+    "launch_to_server_request_ms": 96.10999999858905,
+    "events_ms": {
+      "Download task created": 0.0,
+      "Scheduler dispatches task": 0.032,
+      "First HTTP request dispatched": 1.793,
+      "Response headers received": 24.465,
+      "Storage allocation begins": 28.148,
+      "Storage allocation completed": 30.209,
+      "First data bytes received": 30.718,
+      "First bytes queued to writer": 30.815,
+      "Download completed": 155.133
+    },
+    "sha256_verified": true
+  },
+  {
+    "trial": 4,
+    "launch_to_server_request_ms": 98.75680000550346,
+    "events_ms": {
+      "Download task created": 0.0,
+      "Scheduler dispatches task": 0.02,
+      "First HTTP request dispatched": 1.73,
+      "Response headers received": 28.444,
+      "Storage allocation begins": 33.373,
+      "Storage allocation completed": 35.372,
+      "First data bytes received": 35.7,
+      "First bytes queued to writer": 35.806,
+      "Download completed": 156.437
+    },
+    "sha256_verified": true
+  }
+]

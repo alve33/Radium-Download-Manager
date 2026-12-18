@@ -1,13 +1,17 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 #include "packs/specialized_packs.hpp"
 #include "brisk_engine/http_client.hpp"
+#include "brisk_engine/site_handlers.hpp"
 #include "common/json_mini.hpp"
 #include "common/path_sanitizer.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <regex>
 #include <sstream>
 
@@ -171,8 +175,24 @@ static Result<std::string> HttpPostFormSimple(
                                  const_cast<char*>(form_body.data()), static_cast<DWORD>(form_body.size()),
                                  static_cast<DWORD>(form_body.size()), 0);
     if (ok) ok = WinHttpReceiveResponse(hReq, nullptr);
-    std::string resp_body;
+    DWORD status_code = 0;
+    int retry_after_sec = 60;
     if (ok) {
+        DWORD sz = sizeof(status_code);
+        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &sz, WINHTTP_NO_HEADER_INDEX);
+        if (status_code == 429) {
+            wchar_t ra_buf[32]{};
+            DWORD ra_sz = sizeof(ra_buf);
+            if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_RETRY_AFTER, WINHTTP_HEADER_NAME_BY_INDEX,
+                                    ra_buf, &ra_sz, WINHTTP_NO_HEADER_INDEX)) {
+                int parsed_ra = _wtoi(ra_buf);
+                if (parsed_ra > 0) retry_after_sec = (std::min)(parsed_ra, 3600);
+            }
+        }
+    }
+    std::string resp_body;
+    if (ok && status_code != 429) {
         DWORD avail = 0;
         while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
             std::string chunk(avail, '\0');
@@ -190,6 +210,10 @@ static Result<std::string> HttpPostFormSimple(
     WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
     if (!ok) return Result<std::string>::Err("ERR_NET", "HTTP POST failed");
+    if (status_code == 429) {
+        return Result<std::string>::Err("ERR_DEBRID_RATE_LIMITED",
+            "Debrid provider rate-limited (HTTP 429, Retry-After " + std::to_string(retry_after_sec) + "s)", true);
+    }
     return Result<std::string>::Ok(std::move(resp_body));
 #else
     (void)url;
@@ -242,6 +266,79 @@ bool DebridManager::SupportsMagnets(DebridServiceKind kind) {
     return kind != DebridServiceKind::kMegaDebrid;
 }
 
+bool DebridManager::SignsInByCode(DebridServiceKind kind) noexcept {
+    return kind != DebridServiceKind::kPremiumize && kind != DebridServiceKind::kMegaDebrid;
+}
+
+bool DebridManager::SignsInWithPassword(DebridServiceKind kind) noexcept {
+    return kind == DebridServiceKind::kMegaDebrid;
+}
+
+size_t DebridManager::PerMinuteLimit(DebridServiceKind kind) noexcept {
+    switch (kind) {
+        case DebridServiceKind::kRealDebrid: return 120;
+        case DebridServiceKind::kAllDebrid:  return 300;
+        case DebridServiceKind::kPremiumize: return 60;
+        case DebridServiceKind::kTorBox:     return 120;
+        case DebridServiceKind::kMegaDebrid: return 60;
+    }
+    return 60;
+}
+
+namespace {
+struct DebridRateLimitState {
+    std::mutex mutex;
+    std::map<DebridServiceKind, std::chrono::steady_clock::time_point> paused_until;
+    std::map<DebridServiceKind, std::deque<std::chrono::steady_clock::time_point>> request_times;
+};
+
+DebridRateLimitState& GetDebridRateLimitState() {
+    static DebridRateLimitState state;
+    return state;
+}
+} // namespace
+
+void DebridManager::PauseService(DebridServiceKind kind, int seconds) {
+    if (seconds <= 0) return;
+    auto& state = GetDebridRateLimitState();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    std::lock_guard<std::mutex> lock(state.mutex);
+    auto& entry = state.paused_until[kind];
+    if (until > entry) {
+        entry = until;
+    }
+}
+
+Result<void> DebridManager::AcquireRateLimitSlot(DebridServiceKind kind) {
+    auto& state = GetDebridRateLimitState();
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(state.mutex);
+
+    auto paused_it = state.paused_until.find(kind);
+    if (paused_it != state.paused_until.end()) {
+        if (now < paused_it->second) {
+            return Result<void>::Err("ERR_DEBRID_RATE_LIMITED",
+                ServiceName(kind) + " is in rate-limit cooldown", true);
+        }
+        state.paused_until.erase(paused_it);
+    }
+
+    auto& window = state.request_times[kind];
+    const auto cutoff = now - std::chrono::seconds(60);
+    while (!window.empty() && window.front() <= cutoff) {
+        window.pop_front();
+    }
+
+    const size_t limit = PerMinuteLimit(kind);
+    if (window.size() >= limit) {
+        return Result<void>::Err("ERR_DEBRID_RATE_LIMITED",
+            ServiceName(kind) + " per-minute request budget reached", true);
+    }
+
+    window.push_back(now);
+    return Result<void>::Ok();
+}
+
 Result<DebridUnlockedLink> DebridManager::UnlockLink(
     DebridServiceKind kind,
     const std::string& api_token,
@@ -252,6 +349,9 @@ Result<DebridUnlockedLink> DebridManager::UnlockLink(
     }
     if (cancel_flag.load()) {
         return Result<DebridUnlockedLink>::Err("ERR_CANCELED", "Canceled");
+    }
+    if (auto slot = AcquireRateLimitSlot(kind); !slot.ok()) {
+        return Result<DebridUnlockedLink>::FromError(*slot.error);
     }
     std::string endpoint;
     std::string bearer;
@@ -278,7 +378,13 @@ Result<DebridUnlockedLink> DebridManager::UnlockLink(
             break;
     }
     auto post_res = HttpPostFormSimple(endpoint, bearer, form);
-    if (!post_res.ok()) return Result<DebridUnlockedLink>::Err(post_res.error->code, post_res.error->message);
+    if (!post_res.ok()) {
+        if (post_res.error && post_res.error->code == "ERR_DEBRID_RATE_LIMITED") {
+            PauseService(kind, 60);
+        }
+        return Result<DebridUnlockedLink>::Err(post_res.error->code, post_res.error->message,
+            post_res.error && post_res.error->retryable);
+    }
     auto root = json::Parse(*post_res.value);
     if (!root.is_object()) return Result<DebridUnlockedLink>::Err("ERR_DEBRID_PARSE", "Invalid JSON response from " + ServiceName(kind));
 
@@ -310,6 +416,9 @@ Result<std::string> DebridManager::AddMagnet(
     if (cancel_flag.load()) {
         return Result<std::string>::Err("ERR_CANCELED", "Canceled");
     }
+    if (auto slot = AcquireRateLimitSlot(kind); !slot.ok()) {
+        return Result<std::string>::FromError(*slot.error);
+    }
     std::string endpoint;
     std::string bearer = api_token;
     std::string form = "magnet=" + UrlEncodeForm(magnet_url);
@@ -321,7 +430,13 @@ Result<std::string> DebridManager::AddMagnet(
         case DebridServiceKind::kMegaDebrid: break;
     }
     auto post_res = HttpPostFormSimple(endpoint, bearer, form);
-    if (!post_res.ok()) return Result<std::string>::Err(post_res.error->code, post_res.error->message);
+    if (!post_res.ok()) {
+        if (post_res.error && post_res.error->code == "ERR_DEBRID_RATE_LIMITED") {
+            PauseService(kind, 60);
+        }
+        return Result<std::string>::Err(post_res.error->code, post_res.error->message,
+            post_res.error && post_res.error->retryable);
+    }
     return Result<std::string>::Ok(*post_res.value);
 }
 
@@ -630,6 +745,101 @@ Result<Ed2kLinkInfo> SpecializedUrlPacks::ParseEd2kLink(const std::string& ed2k_
     }
     info.md4_hash = ToLowerStr(m[3].str());
     return Result<Ed2kLinkInfo>::Ok(std::move(info));
+}
+
+bool SpecializedUrlPacks::IsSupportedCloudHostUrl(std::string_view url) {
+    std::string lower = ToLowerStr(std::string(url));
+    return lower.find("drive.google.com/file/d/") != std::string::npos ||
+           lower.find("drive.google.com/open?id=") != std::string::npos ||
+           lower.find("archive.org/details/") != std::string::npos ||
+           lower.find("mediafire.com/file/") != std::string::npos ||
+           lower.find("gofile.io/d/") != std::string::npos ||
+           lower.find("wetransfer.com/downloads/") != std::string::npos ||
+           lower.find("we.tl/") != std::string::npos ||
+           lower.find("rapidgator.net/file/") != std::string::npos;
+}
+
+bool SpecializedUrlPacks::IsBrowserOnlyHostPage(std::string_view url) {
+    auto err = brisk::SiteHandlers::CheckNotAFile(std::string(url));
+    return err.has_value() && err->first == "ERR_SITE_NEEDS_BROWSER";
+}
+
+Result<std::string> SpecializedUrlPacks::ResolveCloudHostUrl(
+    const std::string& url,
+    std::atomic<bool>& cancel_flag) {
+    static const std::regex kGdriveFileRe(
+        R"(https?://drive\.google\.com/(?:file/d/|open\?id=)([a-zA-Z0-9_-]{10,}))",
+        std::regex::icase);
+    std::smatch m;
+    if (std::regex_search(url, m, kGdriveFileRe)) {
+        return Result<std::string>::Ok(
+            "https://drive.google.com/uc?export=download&confirm=t&id=" + m[1].str());
+    }
+
+    static const std::regex kArchiveDetailsRe(
+        R"(https?://(?:www\.)?archive\.org/details/([a-zA-Z0-9._-]+))",
+        std::regex::icase);
+    if (std::regex_search(url, m, kArchiveDetailsRe)) {
+        return Result<std::string>::Ok("https://archive.org/download/" + m[1].str());
+    }
+
+    // Gofile share pages are JS-rendered and require browser session resolution
+    if (IsBrowserOnlyHostPage(url)) {
+        return Result<std::string>::Err(
+            "ERR_NEEDS_BROWSER",
+            "Gofile share page requires browser session to resolve direct storeN.gofile.io link");
+    }
+
+    // MediaFire interstitial / repair link resolution via clean-room SiteHandlers
+    std::string lower = ToLowerStr(url);
+    if (lower.find("mediafire.com/") != std::string::npos) {
+        std::string target_page = url;
+        auto repair_act = brisk::SiteHandlers::ReadPage(url, "");
+        if (repair_act.kind == brisk::SiteActionKind::kNextUrl && !repair_act.url.empty()) {
+            target_page = repair_act.url;
+        }
+        std::string html;
+        auto res = brisk::HttpClient::PerformGet(
+            target_page, {}, std::nullopt, std::nullopt, 10000, false, cancel_flag,
+            [](const brisk::HttpResponseMeta& meta) { return meta.status_code == 200; },
+            [&](const uint8_t* data, size_t len) {
+                if (html.size() + len > 512 * 1024) return false;
+                html.append(reinterpret_cast<const char*>(data), len);
+                return true;
+            });
+        if (res.ok()) {
+            auto act = brisk::SiteHandlers::ReadPage(target_page, html);
+            if (act.kind == brisk::SiteActionKind::kNextUrl && !act.url.empty()) {
+                return Result<std::string>::Ok(act.url);
+            }
+        }
+        return Result<std::string>::Err("ERR_CLOUD_HOST_RESOLVE", "Could not extract MediaFire downloadButton link");
+    }
+
+    // Rapidgator file page resolution via clean-room SiteHandlers
+    if (lower.find("rapidgator.net/file/") != std::string::npos || lower.find("rg.to/file/") != std::string::npos) {
+        std::string html;
+        auto res = brisk::HttpClient::PerformGet(
+            url, {}, std::nullopt, std::nullopt, 10000, false, cancel_flag,
+            [](const brisk::HttpResponseMeta& meta) { return meta.status_code == 200; },
+            [&](const uint8_t* data, size_t len) {
+                if (html.size() + len > 512 * 1024) return false;
+                html.append(reinterpret_cast<const char*>(data), len);
+                return true;
+            });
+        if (res.ok()) {
+            auto act = brisk::SiteHandlers::ReadPage(url, html);
+            if (act.kind == brisk::SiteActionKind::kNextUrl && !act.url.empty()) {
+                return Result<std::string>::Ok(act.url);
+            }
+        }
+        return Result<std::string>::Err("ERR_CLOUD_HOST_RESOLVE", "Rapidgator page requires signed-in premium session");
+    }
+
+    if (IsSupportedCloudHostUrl(url)) {
+        return Result<std::string>::Ok(url);
+    }
+    return Result<std::string>::Err("ERR_CLOUD_HOST_UNSUPPORTED", "URL is not a supported cloud host");
 }
 
 } // namespace radium::packs

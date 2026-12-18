@@ -2,6 +2,7 @@
 // Radium Download Manager — Site Interstitial Handlers, Per-Host Identity Presets & Browser Impersonation
 #include "brisk_engine/site_handlers.hpp"
 #include "brisk_engine/http_client.hpp"
+#include "brisk_engine/site_extraction_rules.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -357,366 +358,68 @@ bool IsArchiveHost(const ParsedUrl& pu) {
 
 } // namespace
 
+namespace {
+
+sites::SiteExtractionEngine::UrlParseFn MakeSiteUrlParser() {
+    return [](const std::string& raw) -> std::optional<sites::UrlParts> {
+        auto pr = HttpClient::ParseUrl(raw);
+        if (!pr.ok()) return std::nullopt;
+        sites::UrlParts out;
+        out.scheme = pr.value->scheme;
+        out.host = pr.value->host;
+        out.port = pr.value->port;
+        out.path_and_query = pr.value->path_and_query;
+        return out;
+    };
+}
+
+sites::SiteExtractionEngine::ResolveRedirectFn MakeSiteRedirectResolver() {
+    return [](const sites::UrlParts& base, const std::string& rel) -> std::string {
+        ParsedUrl pu;
+        pu.scheme = base.scheme;
+        pu.host = base.host;
+        pu.port = base.port;
+        pu.path_and_query = base.path_and_query;
+        return HttpClient::ResolveRedirectTarget(pu, rel);
+    };
+}
+
+} // namespace
+
 std::optional<std::pair<std::string, std::string>> SiteHandlers::CheckNotAFile(const std::string& url) {
-    auto pr = HttpClient::ParseUrl(url);
-    if (!pr.ok()) return std::nullopt;
-    const ParsedUrl& pu = *pr.value;
-    auto segs = SplitPathSegments(ExtractPathOnly(pu.path_and_query));
-    auto qpairs = ParseQueryPairs(ExtractQueryOnly(pu.path_and_query));
-
-    // Google Drive folders
-    if (EqualsIgnoreCase(pu.host, kDriveHost)) {
-        if (segs.size() >= 3 && segs[0] == "drive") {
-            size_t idx = 1;
-            if (idx + 1 < segs.size() && segs[idx] == "u" && IsDigits(segs[idx + 1])) idx += 2;
-            if (idx < segs.size() && segs[idx] == "mobile") ++idx;
-            if (idx + 1 < segs.size() && segs[idx] == "folders" && IsDriveId(segs[idx + 1])) {
-                return std::make_pair("ERR_SITE_FOLDER", "This is a Google Drive folder, not a file");
-            }
-        }
-        if (segs.size() == 1 && (segs[0] == "folderview" || segs[0] == "embeddedfolderview")) {
-            if (auto id = QueryFirst(qpairs, "id"); id && IsDriveId(*id)) {
-                return std::make_pair("ERR_SITE_FOLDER", "This is a Google Drive folder, not a file");
-            }
-        }
-    }
-
-    // gofile.io/d/<id>
-    if ((pu.scheme == "http" || pu.scheme == "https") &&
-        (EqualsIgnoreCase(pu.host, "gofile.io") || EqualsIgnoreCase(pu.host, "www.gofile.io"))) {
-        if (segs.size() >= 2 && segs[0] == "d" && !segs[1].empty()) {
-            return std::make_pair("ERR_SITE_NEEDS_BROWSER",
-                "This gofile link is a web page, not the file: open it in your browser and download from there");
-        }
-    }
-
-    return std::nullopt;
+    return sites::SiteExtractionEngine::CheckNonFileUrl(url, MakeSiteUrlParser());
 }
 
 std::optional<std::string> SiteHandlers::RewriteUrl(const std::string& url) {
-    auto pr = HttpClient::ParseUrl(url);
-    if (!pr.ok()) return std::nullopt;
-    const ParsedUrl& pu = *pr.value;
-    auto segs = SplitPathSegments(ExtractPathOnly(pu.path_and_query));
-    auto qpairs = ParseQueryPairs(ExtractQueryOnly(pu.path_and_query));
-
-    if (IsDriveHost(pu)) {
-        std::optional<std::string> res_key = QueryFirst(qpairs, "resourcekey");
-        std::optional<std::string> auth_user = QueryFirst(qpairs, "authuser");
-
-        // Docs / Sheets / Slides / Drawings
-        if (EqualsIgnoreCase(pu.host, kDocsHost) && segs.size() >= 3) {
-            std::string doc_kind = segs[0];
-            std::string format;
-            if (doc_kind == "document") format = "docx";
-            else if (doc_kind == "spreadsheets") format = "xlsx";
-            else if (doc_kind == "presentation") format = "pptx";
-            else if (doc_kind == "drawings") format = "png";
-            if (!format.empty()) {
-                size_t idx = 1;
-                if (idx + 1 < segs.size() && segs[idx] == "u" && IsDigits(segs[idx + 1])) idx += 2;
-                if (idx + 1 < segs.size() && segs[idx] == "d" && IsDriveId(segs[idx + 1])) {
-                    std::string id = segs[idx + 1];
-                    bool is_viewer = (idx + 2 == segs.size()) ||
-                        (idx + 3 == segs.size() && (segs[idx + 2] == "edit" || segs[idx + 2] == "view" ||
-                         segs[idx + 2] == "htmlview" || segs[idx + 2] == "preview" ||
-                         segs[idx + 2] == "copy" || segs[idx + 2] == "mobilebasic"));
-                    if (is_viewer) {
-                        std::vector<std::pair<std::string, std::string>> out_pairs;
-                        std::string path;
-                        if (doc_kind == "drawings") {
-                            path = "/drawings/d/" + id + "/export/png";
-                        } else {
-                            path = "/" + doc_kind + "/d/" + id + "/export";
-                            out_pairs.emplace_back("format", format);
-                        }
-                        if (res_key) out_pairs.emplace_back("resourcekey", *res_key);
-                        return BuildUrl(pu, kDocsHost, path, out_pairs);
-                    }
-                }
-            }
-        }
-
-        // File viewer /file/d/<id>/...
-        std::optional<std::string> file_id;
-        if ((EqualsIgnoreCase(pu.host, kDriveHost) || EqualsIgnoreCase(pu.host, kDocsHost)) &&
-            segs.size() >= 3 && segs[0] == "file") {
-            size_t idx = 1;
-            if (idx + 1 < segs.size() && segs[idx] == "u" && IsDigits(segs[idx + 1])) {
-                if (!auth_user) auth_user = segs[idx + 1];
-                idx += 2;
-            }
-            if (idx + 1 < segs.size() && segs[idx] == "d" && IsDriveId(segs[idx + 1])) {
-                bool ok = (idx + 2 == segs.size()) ||
-                          (idx + 3 == segs.size() && (segs[idx + 2] == "view" || segs[idx + 2] == "edit" || segs[idx + 2] == "preview"));
-                if (ok) file_id = segs[idx + 1];
-            }
-        } else if (segs.size() == 1 && (segs[0] == "uc" || segs[0] == "open" || segs[0] == "download")) {
-            bool already_confirmed = EqualsIgnoreCase(pu.host, kDriveUserContent) && QueryFirst(qpairs, "confirm").has_value();
-            if (!already_confirmed) {
-                if (auto id = QueryFirst(qpairs, "id"); id && IsDriveId(*id)) {
-                    file_id = id;
-                }
-            }
-        }
-        if (file_id) {
-            std::vector<std::pair<std::string, std::string>> out_pairs = {
-                {"id", *file_id},
-                {"export", "download"},
-                {"confirm", "t"}
-            };
-            if (res_key) out_pairs.emplace_back("resourcekey", *res_key);
-            if (auth_user) out_pairs.emplace_back("authuser", *auth_user);
-            std::string rewritten = BuildUrl(pu, kDriveUserContent, "/download", out_pairs);
-            if (rewritten != url) return rewritten;
-        }
-    }
-
-    // LuluStream watch/player -> /d/<code>
-    if (IsLuluHost(pu)) {
-        if (segs.size() == 1 && IsLuluCode(segs[0])) {
-            return BuildUrl(pu, pu.host, "/d/" + segs[0], {});
-        }
-        if (segs.size() == 2 && segs[0] == "e" && IsLuluCode(segs[1])) {
-            return BuildUrl(pu, pu.host, "/d/" + segs[1], {});
-        }
-    }
-
-    return std::nullopt;
+    return sites::SiteExtractionEngine::RewriteDirectUrl(url, MakeSiteUrlParser());
 }
 
 SitePageAction SiteHandlers::ReadPage(const std::string& at_url, const std::string& html_body) {
+    auto extracted = sites::SiteExtractionEngine::InspectInterstitialHtml(
+        at_url, html_body, MakeSiteUrlParser(), MakeSiteRedirectResolver());
     SitePageAction out;
-    auto pr = HttpClient::ParseUrl(at_url);
-    if (!pr.ok()) return out;
-    const ParsedUrl& pu = *pr.value;
-    auto segs = SplitPathSegments(ExtractPathOnly(pu.path_and_query));
-    auto qpairs = ParseQueryPairs(ExtractQueryOnly(pu.path_and_query));
-
-    // 1. Google Drive
-    if (IsDriveHost(pu)) {
-        auto forms = FindHtmlTags(html_body, "form");
-        for (const auto& [start, tag] : forms) {
-            auto fid = ExtractHtmlAttr(tag, "id");
-            if (!fid || HtmlDecode(*fid) != "download-form") continue;
-            auto action = ExtractHtmlAttr(tag, "action");
-            std::string action_url = action ? HttpClient::ResolveRedirectTarget(pu, HtmlDecode(*action)) : at_url;
-            auto ap = HttpClient::ParseUrl(action_url);
-            if (!ap.ok() || !IsDriveHost(*ap.value)) continue;
-
-            size_t body_start = start + tag.size();
-            std::string lower = ToLowerStr(html_body);
-            size_t body_end = lower.find("</form", body_start);
-            if (body_end == std::string::npos) body_end = html_body.size();
-
-            auto pairs = ParseQueryPairs(ExtractQueryOnly(ap.value->path_and_query));
-            for (const auto& [_, inp] : FindHtmlTags(html_body.substr(body_start, body_end - body_start), "input")) {
-                auto name = ExtractHtmlAttr(inp, "name");
-                if (!name || name->empty()) continue;
-                std::string k = HtmlDecode(*name);
-                std::string v = HtmlDecode(ExtractHtmlAttr(inp, "value").value_or(""));
-                bool replaced = false;
-                for (auto& p : pairs) {
-                    if (p.first == k) { p.second = v; replaced = true; break; }
-                }
-                if (!replaced) pairs.emplace_back(k, v);
-            }
-            out.kind = SiteActionKind::kNextUrl;
-            out.url = BuildUrl(*ap.value, ap.value->host, ExtractPathOnly(ap.value->path_and_query), pairs);
-            return out;
-        }
-
-        for (const auto& [_, atag] : FindHtmlTags(html_body, "a")) {
-            auto href = ExtractHtmlAttr(atag, "href");
-            if (!href) continue;
-            std::string resolved = HttpClient::ResolveRedirectTarget(pu, HtmlDecode(*href));
-            if (resolved.find("/uc?") != std::string::npos && resolved.find("confirm=") != std::string::npos) {
-                out.kind = SiteActionKind::kNextUrl;
-                out.url = resolved;
-                return out;
-            }
-        }
-
-        if (auto err_msg = ExtractTextOfClass(html_body, "uc-error-subcaption")
-                               .value_or(ExtractTextOfClass(html_body, "uc-error-caption").value_or(""));
-            !err_msg.empty()) {
-            out.kind = SiteActionKind::kRefused;
-            out.refusal_code = "ERR_SITE_DRIVE_REFUSED";
-            out.refusal_message = "Google Drive won't give this file now: " + err_msg;
-            return out;
-        }
-        return out;
-    }
-
-    // 2. MediaFire
-    if (IsMediaFireHost(pu) && !IsMediaFireFileHost(pu)) {
-        if (ExtractPathOnly(pu.path_and_query) == "/download_repair.php") {
-            if (auto qkey = QueryFirst(qpairs, "qkey"); qkey && IsMediaFireKey(*qkey)) {
-                out.kind = SiteActionKind::kNextUrl;
-                out.url = BuildUrl(pu, "www.mediafire.com", "/file/" + *qkey, {});
-                return out;
-            }
-            return out;
-        }
-        for (const auto& [_, atag] : FindHtmlTags(html_body, "a")) {
-            auto aid = ExtractHtmlAttr(atag, "id");
-            if (!aid || HtmlDecode(*aid) != "downloadButton") continue;
-            auto href = ExtractHtmlAttr(atag, "href");
-            if (!href) continue;
-            std::string resolved = HttpClient::ResolveRedirectTarget(pu, HtmlDecode(*href));
-            auto rp = HttpClient::ParseUrl(resolved);
-            if (rp.ok() && MediaFireFileKey(*rp.value).has_value()) {
-                out.kind = SiteActionKind::kNextUrl;
-                out.url = resolved;
-                return out;
-            }
-        }
-        return out;
-    }
-
-    // 3. Rapidgator
-    if (IsRapidgatorHost(pu)) {
-        for (const auto& [_, atag] : FindHtmlTags(html_body, "a")) {
-            auto href = ExtractHtmlAttr(atag, "href");
-            if (!href) continue;
-            std::string resolved = HttpClient::ResolveRedirectTarget(pu, HtmlDecode(*href));
-            auto rp = HttpClient::ParseUrl(resolved);
-            if (rp.ok() && IsRapidgatorFileLink(*rp.value)) {
-                out.kind = SiteActionKind::kNextUrl;
-                out.url = resolved;
-                return out;
-            }
-        }
-        return out;
-    }
-
-    // 4. LuluStream
-    if (IsLuluHost(pu)) {
-        if (segs.size() == 2 && segs[0] == "d" && IsLuluCode(segs[1])) {
-            const std::string& code = segs[1];
-            static constexpr char kModes[] = {'o', 'h', 'n', 'l'};
-            for (char mode : kModes) {
-                std::string suffix = "/d/" + code + "_" + std::string(1, mode);
-                for (const auto& [_, atag] : FindHtmlTags(html_body, "a")) {
-                    auto href = ExtractHtmlAttr(atag, "href");
-                    if (!href) continue;
-                    std::string resolved = HttpClient::ResolveRedirectTarget(pu, HtmlDecode(*href));
-                    if (resolved.find(suffix) != std::string::npos) {
-                        out.kind = SiteActionKind::kNextUrl;
-                        out.url = resolved;
-                        return out;
-                    }
-                }
-            }
-        } else if (segs.size() == 2 && segs[0] == "d") {
-            auto cm = ParseLuluCodeMode(segs[1]);
-            if (cm) {
-                const std::string& code = cm->first;
-                char mode = cm->second;
-                if (html_body.find("data-sitekey") != std::string::npos) {
-                    out.kind = SiteActionKind::kRefused;
-                    out.refusal_code = "ERR_SITE_NEEDS_BROWSER";
-                    out.refusal_message = "This LuluStream link requires browser CAPTCHA verification";
-                    return out;
-                }
-                std::string lower = ToLowerStr(html_body);
-                for (const auto& [start, ftag] : FindHtmlTags(html_body, "form")) {
-                    size_t body_start = start + ftag.size();
-                    size_t body_end = lower.find("</form", body_start);
-                    if (body_end == std::string::npos) body_end = html_body.size();
-                    std::string fbody = html_body.substr(body_start, body_end - body_start);
-                    std::vector<std::pair<std::string, std::string>> fields;
-                    bool has_op = false;
-                    for (const auto& [_, inp] : FindHtmlTags(fbody, "input")) {
-                        auto name = ExtractHtmlAttr(inp, "name");
-                        if (!name || name->empty()) continue;
-                        std::string k = HtmlDecode(*name);
-                        std::string v = HtmlDecode(ExtractHtmlAttr(inp, "value").value_or(""));
-                        if (k == "op" && v == "download_orig") has_op = true;
-                        fields.emplace_back(k, v);
-                    }
-                    if (has_op) {
-                        auto action = ExtractHtmlAttr(ftag, "action");
-                        std::string action_url = (action && !action->empty())
-                            ? HttpClient::ResolveRedirectTarget(pu, HtmlDecode(*action))
-                            : at_url;
-                        std::ostringstream enc;
-                        for (size_t i = 0; i < fields.size(); ++i) {
-                            if (i > 0) enc << "&";
-                            enc << UrlEncode(fields[i].first) << "=" << UrlEncode(fields[i].second);
-                        }
-                        out.kind = SiteActionKind::kFormPost;
-                        out.url = action_url;
-                        out.form_body = enc.str();
-                        return out;
-                    }
-                }
-                std::string folder = ToLowerStr(code + "_" + std::string(1, mode));
-                for (const auto& [_, atag] : FindHtmlTags(html_body, "a")) {
-                    auto href = ExtractHtmlAttr(atag, "href");
-                    if (!href) continue;
-                    std::string resolved = HttpClient::ResolveRedirectTarget(pu, HtmlDecode(*href));
-                    if (ToLowerStr(resolved).find(folder) != std::string::npos) {
-                        auto rp = HttpClient::ParseUrl(resolved);
-                        if (rp.ok() && !IsLuluHost(*rp.value)) {
-                            out.kind = SiteActionKind::kNextUrl;
-                            out.url = resolved;
-                            return out;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    out.kind = static_cast<SiteActionKind>(static_cast<int>(extracted.kind));
+    out.url = std::move(extracted.url);
+    out.form_body = std::move(extracted.form_body);
+    out.refusal_code = std::move(extracted.refusal_code);
+    out.refusal_message = std::move(extracted.refusal_message);
     return out;
 }
 
 bool SiteHandlers::SameParty(const std::string& url_a, const std::string& url_b) {
-    auto pa = HttpClient::ParseUrl(url_a);
-    auto pb = HttpClient::ParseUrl(url_b);
-    if (!pa.ok() || !pb.ok()) return false;
-    if (pa.value->port != pb.value->port) return false;
-
-    if (IsDriveHost(*pa.value) && IsDriveHost(*pb.value)) return true;
-    if (IsArchiveHost(*pa.value) && IsArchiveHost(*pb.value)) return true;
-    if (UnderDomain(pa.value->host, "rapidgator.net") && UnderDomain(pb.value->host, "rapidgator.net")) return true;
-    if (IsLuluHost(*pa.value) && IsLuluHost(*pb.value)) return true;
-    return false;
+    return sites::SiteExtractionEngine::IsSameSiteParty(url_a, url_b, MakeSiteUrlParser());
 }
 
 std::optional<std::string> SiteHandlers::SiteUserAgent(const std::string& url) {
-    auto pr = HttpClient::ParseUrl(url);
-    if (!pr.ok()) return std::nullopt;
-    if (IsDriveHost(*pr.value)) {
-        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
-    }
-    return std::nullopt;
+    return sites::SiteExtractionEngine::GetRequiredUserAgent(url, MakeSiteUrlParser());
 }
 
 bool SiteHandlers::ExpectsFile(const std::string& url) {
-    auto pr = HttpClient::ParseUrl(url);
-    if (!pr.ok()) return false;
-    const ParsedUrl& pu = *pr.value;
-    if (IsDriveHost(pu)) return !CheckNotAFile(url).has_value();
-    if (IsMediaFireHost(pu)) {
-        if (IsMediaFireFileHost(pu)) return true;
-        auto segs = SplitPathSegments(ExtractPathOnly(pu.path_and_query));
-        std::string path = ExtractPathOnly(pu.path_and_query);
-        return path == "/download_repair.php" ||
-               (!segs.empty() && (segs[0] == "file" || segs[0] == "file_premium" || segs[0] == "download"));
-    }
-    if (IsRapidgatorFileLink(pu)) return true;
-    return false;
+    return sites::SiteExtractionEngine::IsExpectedFileUrl(url, MakeSiteUrlParser());
 }
 
 std::optional<std::pair<std::string, std::string>> SiteHandlers::FormRefused(const std::string& url) {
-    auto pr = HttpClient::ParseUrl(url);
-    if (!pr.ok()) return std::nullopt;
-    if (IsLuluHost(*pr.value)) {
-        return std::make_pair("ERR_SITE_NOT_TAKEN", "LuluStream didn't give the file this time: try again in a moment");
-    }
-    return std::nullopt;
+    return sites::SiteExtractionEngine::GetFormRefusalError(url, MakeSiteUrlParser());
 }
 
 std::optional<IdentityPreset> SiteHandlers::MatchIdentityPreset(

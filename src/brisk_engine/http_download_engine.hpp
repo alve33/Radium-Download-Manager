@@ -21,30 +21,53 @@
 #include <unordered_map>
 #include <vector>
 
+#include "application/interfaces.hpp"
+#include "brisk_engine/host_concurrency_policy.hpp"
+#include "brisk_engine/segment_planner.hpp"
 #include "brisk_engine/segment_scheduler.hpp"
 #include "brisk_engine/http_client.hpp"
 #include "common/types.hpp"
 
 namespace radium::brisk {
 
-// Learned per-host connection caps (MDM hosts.rs port): after 2 refusals while other
+// Learned per-host connection caps: after repeated refusals while other
 // workers are receiving, caps concurrency for 10 minutes to avoid wasted retries / bans.
 class HostLimits {
 public:
     static HostLimits& Global();
 
+    /// Returns the learned concurrency ceiling for `host`, if active and not expired.
     std::optional<uint32_t> GetCap(const std::string& host);
+
+    /// Records a transient connection refusal while `working` transfers are active;
+    /// returns the enforced cap once the refusal threshold is reached.
     std::optional<uint32_t> RecordRefusal(const std::string& host, uint32_t working);
+
+    /// Updates the peak observed concurrent active transfers for `host`.
     void RecordWorking(const std::string& host, uint32_t working);
 
 private:
-    struct Learned {
-        uint32_t cap{1};
-        uint32_t seen{0};
-        std::chrono::steady_clock::time_point at{};
-    };
-    std::mutex m_mu;
-    std::unordered_map<std::string, Learned> m_hosts;
+    policy::EndpointConcurrencyLimiter m_policy;
+};
+
+// Cross-download per-server receiving connection tracker.
+class OwnConnection {
+public:
+    explicit OwnConnection(const std::string& server);
+    ~OwnConnection();
+    OwnConnection(const OwnConnection&) = delete;
+    OwnConnection& operator=(const OwnConnection&) = delete;
+    OwnConnection(OwnConnection&& other) noexcept;
+    OwnConnection& operator=(OwnConnection&&) = delete;
+
+    /// Returns the current number of active transfers to `server` across all tasks.
+    static uint32_t OpenCount(const std::string& server);
+
+    /// Blocks until an active transfer to `server` finishes or `timeout_ms` elapses.
+    static bool WaitForEnd(const std::string& server, int timeout_ms);
+
+private:
+    std::optional<policy::ActiveEndpointRegistry::TransferLease> m_lease;
 };
 
 struct EngineProgress {
@@ -60,6 +83,7 @@ struct EngineProgress {
     std::string last_modified;
     std::string status_detail;
     std::vector<Segment> segments;
+    std::vector<Segment> durable_segments;
 };
 
 struct EngineConfig {
@@ -139,6 +163,30 @@ public:
         const SpeculativeHooks* speculative_hooks = nullptr,
         std::atomic<int>* task_priority = nullptr,
         std::atomic<uint64_t>* priority_speed_limit_bps = nullptr);
+
+    // Re-fetches only damaged byte intervals (e.g. corrupt ZIP blocks) via Range requests.
+    Result<size_t> RepairDamagedZipRanges(
+        const std::string& url,
+        const std::filesystem::path& target_path,
+        uint64_t total_bytes,
+        const std::vector<std::pair<uint64_t, uint64_t>>& damaged_ranges);
+
+private:
+    EngineConfig m_cfg;
+};
+
+// Concrete application::IDownloadEngine adapter backed by HttpDownloadEngine & HttpClient
+class HttpDownloadEngineAdapter final : public application::IDownloadEngine {
+public:
+    explicit HttpDownloadEngineAdapter(EngineConfig cfg = {})
+        : m_cfg(std::move(cfg)) {}
+
+    std::string_view Name() const noexcept override { return "BriskHttpDownloadEngine"; }
+    Result<application::DownloadMetadata> Inspect(const application::DownloadRequest& request) override;
+    Result<void> Start(const application::DownloadId&) override { return Result<void>::Ok(); }
+    Result<void> Pause(const application::DownloadId&) override { return Result<void>::Ok(); }
+    Result<void> Resume(const application::DownloadId&) override { return Result<void>::Ok(); }
+    Result<void> Cancel(const application::DownloadId&) override { return Result<void>::Ok(); }
 
 private:
     EngineConfig m_cfg;

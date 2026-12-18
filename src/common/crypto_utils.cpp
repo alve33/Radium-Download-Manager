@@ -184,16 +184,110 @@ Result<std::string> CryptoUtils::ComputeFileSha256Hex(const std::filesystem::pat
 #endif
 }
 
+Result<std::string> CryptoUtils::ComputeFileSha512Hex(const std::filesystem::path& file_path) {
+    std::ifstream ifs(file_path, std::ios::binary);
+    if (!ifs) {
+        return Result<std::string>::Err("ERR_STORAGE_READ", "Cannot open file for SHA-512: " + file_path.string());
+    }
+#ifdef _WIN32
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    unsigned char hash[64]{};
+    BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA512_ALGORITHM, nullptr, 0);
+    BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0);
+    std::vector<char> buf(65536);
+    while (ifs) {
+        ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        std::streamsize got = ifs.gcount();
+        if (got > 0) {
+            BCryptHashData(hHash, reinterpret_cast<PUCHAR>(buf.data()), static_cast<ULONG>(got), 0);
+        }
+    }
+    BCryptFinishHash(hHash, hash, sizeof(hash), 0);
+    BCryptDestroyHash(hHash);
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    return Result<std::string>::Ok(BytesToHex(hash, 64));
+#else
+    return Result<std::string>::Err("ERR_UNSUPPORTED", "SHA-512 file hash Windows-only");
+#endif
+}
+
+Result<std::string> CryptoUtils::ComputeFileSha1Hex(const std::filesystem::path& file_path) {
+    std::ifstream ifs(file_path, std::ios::binary);
+    if (!ifs) {
+        return Result<std::string>::Err("ERR_STORAGE_READ", "Cannot open file for SHA-1: " + file_path.string());
+    }
+#ifdef _WIN32
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    unsigned char hash[20]{};
+    BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA1_ALGORITHM, nullptr, 0);
+    BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0);
+    std::vector<char> buf(65536);
+    while (ifs) {
+        ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        std::streamsize got = ifs.gcount();
+        if (got > 0) {
+            BCryptHashData(hHash, reinterpret_cast<PUCHAR>(buf.data()), static_cast<ULONG>(got), 0);
+        }
+    }
+    BCryptFinishHash(hHash, hash, sizeof(hash), 0);
+    BCryptDestroyHash(hHash);
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    return Result<std::string>::Ok(BytesToHex(hash, 20));
+#else
+    return Result<std::string>::Err("ERR_UNSUPPORTED", "SHA-1 file hash Windows-only");
+#endif
+}
+
+namespace {
+uint32_t Crc32Update(uint32_t crc, const uint8_t* data, size_t len) {
+    crc = ~crc;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= static_cast<uint32_t>(data[i]);
+        for (int b = 0; b < 8; ++b) {
+            const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u));
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+} // namespace
+
+std::string CryptoUtils::ComputeBufferCrc32Hex(std::string_view data) {
+    uint32_t crc = Crc32Update(0u, reinterpret_cast<const uint8_t*>(data.data()), data.size());
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "%08x", crc);
+    return std::string(buf);
+}
+
+Result<std::string> CryptoUtils::ComputeFileCrc32Hex(const std::filesystem::path& file_path) {
+    std::ifstream ifs(file_path, std::ios::binary);
+    if (!ifs) {
+        return Result<std::string>::Err("ERR_STORAGE_READ", "Cannot open file for CRC32: " + file_path.string());
+    }
+    uint32_t crc = 0u;
+    std::vector<char> buf(65536);
+    while (ifs) {
+        ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        std::streamsize got = ifs.gcount();
+        if (got > 0) {
+            crc = Crc32Update(crc, reinterpret_cast<const uint8_t*>(buf.data()), static_cast<size_t>(got));
+        }
+    }
+    char out[16]{};
+    std::snprintf(out, sizeof(out), "%08x", crc);
+    return Result<std::string>::Ok(std::string(out));
+}
+
 Result<std::vector<uint8_t>> CryptoUtils::ProtectSecret(std::string_view plaintext) {
     if (plaintext.empty()) return Result<std::vector<uint8_t>>::Ok({});
 #ifdef _WIN32
     DATA_BLOB in_blob{static_cast<DWORD>(plaintext.size()), reinterpret_cast<BYTE*>(const_cast<char*>(plaintext.data()))};
     DATA_BLOB out_blob{};
-    // First attempt user DPAPI protection. If headless CI or service account without loaded profile fails, fall back to CRYPTPROTECT_LOCAL_MACHINE.
+    // Strict user-only DPAPI protection (no CRYPTPROTECT_LOCAL_MACHINE fallback)
     if (!CryptProtectData(&in_blob, L"Radium_Credential", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
-        if (!CryptProtectData(&in_blob, L"Radium_Credential", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE, &out_blob)) {
-            return Result<std::vector<uint8_t>>::Err("ERR_CRYPTO_DPAPI", "CryptProtectData failed");
-        }
+        return Result<std::vector<uint8_t>>::Err("ERR_CRYPTO_DPAPI", "CryptProtectData failed");
     }
     std::vector<uint8_t> res(out_blob.pbData, out_blob.pbData + out_blob.cbData);
     LocalFree(out_blob.pbData);
@@ -326,6 +420,15 @@ std::vector<uint8_t> CryptoUtils::Base64Decode(std::string_view data) {
         }
     }
     return out;
+}
+
+bool CryptoUtils::ConstantTimeEquals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff = static_cast<uint8_t>(diff | (static_cast<uint8_t>(a[i]) ^ static_cast<uint8_t>(b[i])));
+    }
+    return diff == 0;
 }
 
 } // namespace radium

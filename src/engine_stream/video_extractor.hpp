@@ -213,6 +213,29 @@ public:
         const std::string& raw_error,
         int http_status = 0);
 
+    // Codec ranking & normalization
+    static uint8_t PictureRank(std::string_view vcodec) noexcept;
+    static uint8_t SoundRank(std::string_view acodec) noexcept;
+    static std::string CodecDisplayName(std::string_view vcodec);
+
+    // bgutil YouTube Proof-of-Origin Token (POT) detection
+    struct BgutilPotStatus {
+        bool server_reachable{false};
+        std::filesystem::path executable_path;
+        std::filesystem::path plugin_path;
+        bool available() const noexcept {
+            return server_reachable || !executable_path.empty() || !plugin_path.empty();
+        }
+    };
+    static BgutilPotStatus DetectBgutilPotProvider();
+
+    // Multi-runtime JS probe (deno > node > bun > qjs)
+    struct JsRuntimeInfo {
+        std::string name;
+        std::filesystem::path path;
+    };
+    static std::optional<JsRuntimeInfo> FindBestJsRuntime(const std::filesystem::path& exe_dir);
+
     // Cache management
     void InvalidateCacheForUrl(const std::string& url);
     void ClearCache();
@@ -232,7 +255,7 @@ private:
     std::map<std::string, CacheEntry> m_cache;
 };
 
-// Video part cutting (MDM part.rs port)
+// Video part cutting
 struct VideoPartSpec {
     uint32_t from_sec = 0;
     uint32_t to_sec = 0;
@@ -249,7 +272,7 @@ struct VideoPartSpec {
     static std::string FormatPartFilename(const std::string& base_name, const VideoPartSpec& part);
 };
 
-// gallery-dl image gallery pipeline (MDM gallery.rs port)
+// gallery-dl image gallery pipeline
 struct GalleryItem {
     std::string url;
     std::string relative_path;

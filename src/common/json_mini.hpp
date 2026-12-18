@@ -175,8 +175,12 @@ public:
     }
 
 private:
+    static constexpr size_t kMaxDepth = 64;
+    static constexpr size_t kMaxValues = 100000;
     std::string_view m_src;
     size_t m_pos{0};
+    size_t m_depth{0};
+    size_t m_value_count{0};
 
     void SkipWs() {
         while (m_pos < m_src.size() && std::isspace(static_cast<unsigned char>(m_src[m_pos]))) {
@@ -196,6 +200,7 @@ private:
     }
 
     Value ParseValue() {
+        if (++m_value_count > kMaxValues) throw std::runtime_error("JSON value count exceeded");
         SkipWs();
         char c = Peek();
         if (c == '{') return ParseObject();
@@ -208,6 +213,8 @@ private:
     }
 
     Value ParseObject() {
+        if (++m_depth > kMaxDepth) throw std::runtime_error("JSON nesting depth exceeded");
+        struct DepthGuard { size_t& d; ~DepthGuard() { --d; } } dg{m_depth};
         Get(); // '{'
         SkipWs();
         Object obj;
@@ -232,6 +239,8 @@ private:
     }
 
     Value ParseArray() {
+        if (++m_depth > kMaxDepth) throw std::runtime_error("JSON nesting depth exceeded");
+        struct DepthGuard { size_t& d; ~DepthGuard() { --d; } } dg{m_depth};
         Get(); // '['
         SkipWs();
         Array arr;

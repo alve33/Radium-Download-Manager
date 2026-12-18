@@ -93,15 +93,19 @@ public:
         TorrentMetadataSelectionCallback on_metadata = nullptr,
         bool sequential_download = false,
         std::atomic<int>* task_priority = nullptr,
-        std::atomic<uint64_t>* priority_speed_limit_bps = nullptr);
+        std::atomic<uint64_t>* priority_speed_limit_bps = nullptr,
+        int magnet_metadata_timeout_sec = 0);
 
     // Swarm inspection and dynamic control
     static Result<void> AddTrackersToTask(const std::string& task_id, const std::vector<std::string>& new_trackers);
     static Result<TorrentSwarmDetails> GetSwarmDetails(const std::string& task_id);
     static Result<void> SetSequentialMode(const std::string& task_id, bool enable);
+    static void SetGlobalUploadLimitBps(int64_t bps);
+    static void RefreshIpFilter();
+    static void Shutdown();
 };
 
-// IP Blocklist (MDM blocklist.rs port: PeerGuardian P2P & eMule .dat)
+// IP Blocklist (PeerGuardian P2P & eMule .dat)
 class TorrentIpBlocklist {
 public:
     static TorrentIpBlocklist& Global();
@@ -109,6 +113,7 @@ public:
     void Clear();
     bool IsBlocked(const std::string& ip_str) const;
     size_t RangeCount() const;
+    std::vector<std::pair<uint32_t, uint32_t>> SnapshotV4Ranges() const;
 
 private:
     struct V4Range { uint32_t start; uint32_t end; };
@@ -116,7 +121,7 @@ private:
     std::vector<V4Range> m_v4_ranges;
 };
 
-// RSS 2.0 / Atom Torrent Auto-Downloader (MDM rss.rs port)
+// RSS 2.0 / Atom Torrent Auto-Downloader
 struct RssTorrentArticle {
     std::string id;
     std::string title;

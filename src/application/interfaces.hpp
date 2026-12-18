@@ -71,6 +71,14 @@ public:
 
 // Unified lifecycle interface for optional/pluggable feature modules
 // (RemoteControlServer, Aria2RpcServer, Cnl2Server, DebridManager, SpecializedUrlPacks)
+struct FeaturePackDescriptor {
+    std::string id;
+    std::string version{"1.0.0"};
+    int priority{50};
+    std::string settings_schema_json{"{}"};
+    std::string card_template{"default"};
+};
+
 class IFeatureModule {
 public:
     virtual ~IFeatureModule() = default;
@@ -78,6 +86,13 @@ public:
     virtual bool IsEnabled() const noexcept = 0;
     virtual Result<void> Initialize() = 0;
     virtual void Shutdown() = 0;
+
+    // GD3-inspired FeaturePack self-registration & URL routing hooks
+    virtual FeaturePackDescriptor Descriptor() const {
+        return FeaturePackDescriptor{std::string(Name()), "1.0.0", 50, "{}", "default"};
+    }
+    virtual bool CanHandleUrl(std::string_view /*url*/) const noexcept { return false; }
+    virtual bool ParseTaskUrl(std::string_view /*url*/, TaskModel& /*out_task*/) const { return false; }
 };
 
 class FeatureRegistry {
@@ -107,6 +122,20 @@ public:
 
     const std::vector<std::unique_ptr<IFeatureModule>>& Modules() const noexcept {
         return m_modules;
+    }
+
+    const IFeatureModule* FindMatchingPack(std::string_view url) const {
+        const IFeatureModule* best = nullptr;
+        int best_prio = -1;
+        for (const auto& mod : m_modules) {
+            if (!mod->IsEnabled() || !mod->CanHandleUrl(url)) continue;
+            const int prio = mod->Descriptor().priority;
+            if (!best || prio > best_prio) {
+                best = mod.get();
+                best_prio = prio;
+            }
+        }
+        return best;
     }
 
 private:

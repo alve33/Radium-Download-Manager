@@ -6,6 +6,7 @@
 // Implements NATIVE_MESSAGING_AND_IPC.md & BUG-004 Fix.
 
 #include "common/ipc_path.hpp"
+#include "common/json_mini.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -58,30 +60,56 @@ bool WriteExact(const void* buf, size_t count, FILE* stream) {
     return true;
 }
 
-std::string ExtractJsonRpcId(const std::string& payload) {
-    auto pos = payload.find("\"id\"");
-    if (pos == std::string::npos) return "null";
-    pos += 4;
-    while (pos < payload.size() && (payload[pos] == ' ' || payload[pos] == ':')) ++pos;
-    if (pos >= payload.size()) return "null";
-    if (payload[pos] == '"') {
-        auto end_pos = payload.find('"', pos + 1);
-        if (end_pos != std::string::npos) {
-            return payload.substr(pos, end_pos - pos + 1);
-        }
-    } else {
-        auto end_pos = payload.find_first_of(",}\r\n \t", pos);
-        if (end_pos != std::string::npos) {
-            return payload.substr(pos, end_pos - pos);
+std::string ReadLocalIpcToken() {
+#ifdef _WIN32
+    if (const wchar_t* local_app = _wgetenv(L"LOCALAPPDATA")) {
+        std::filesystem::path tok_path = std::filesystem::path(local_app) / L"Radium" / L"ipc.token";
+        std::ifstream ifs(tok_path, std::ios::binary);
+        if (ifs) {
+            std::string tok;
+            std::getline(ifs, tok);
+            while (!tok.empty() && (tok.back() == '\r' || tok.back() == '\n' || tok.back() == ' ')) {
+                tok.pop_back();
+            }
+            return tok;
         }
     }
+#endif
+    return "";
+}
+
+std::string InjectAuthToken(const std::string& payload, const std::string& token) {
+    if (token.empty()) return payload;
+    try {
+        auto parsed = radium::json::Parse(payload);
+        if (parsed.is_object()) {
+            parsed["authToken"] = token;
+            return parsed.dump();
+        }
+    } catch (...) {}
+    return payload;
+}
+
+std::string ExtractJsonRpcId(const std::string& payload) {
+    try {
+        auto parsed = radium::json::Parse(payload);
+        if (parsed.is_object()) {
+            const auto& obj = parsed.as_object();
+            auto it = obj.find("id");
+            if (it != obj.end()) {
+                return it->second.dump();
+            }
+        }
+    } catch (...) {}
     return "null";
 }
 
 void WriteStdoutFrame(const std::string& json_str) {
     if (json_str.size() > 1024 * 1024) {
-        // Native messaging frame limit is 1 MiB (1,048,576 bytes). Send an RPC error frame instead of triggering browser host termination.
-        std::string err_frame = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"Response exceeds 1MB limit\"}}";
+        // Native messaging frame limit is 1 MiB (1,048,576 bytes). Send an RPC error frame with matching "id" instead of triggering browser host termination.
+        std::string req_id = ExtractJsonRpcId(json_str.substr(0, std::min<size_t>(json_str.size(), 4096)));
+        std::string err_frame = "{\"jsonrpc\":\"2.0\",\"id\":" + req_id +
+            ",\"error\":{\"code\":-32603,\"message\":\"Response exceeds 1MB limit\"}}";
         uint32_t err_len = static_cast<uint32_t>(err_frame.size());
         WriteExact(&err_len, sizeof(err_len), stdout);
         WriteExact(err_frame.data(), err_frame.size(), stdout);
@@ -167,15 +195,23 @@ HANDLE ConnectToDesktopPipe(const std::string& pipe_path, const std::filesystem:
         STARTUPINFOW si{sizeof(STARTUPINFOW)};
         si.dwFlags = STARTF_FORCEOFFFEEDBACK | STARTF_USESHOWWINDOW;
         si.wShowWindow = SW_HIDE;
-        DWORD creation_flags = DETACHED_PROCESS;
+        const DWORD base_flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
         PROCESS_INFORMATION pi{};
-        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, creation_flags, nullptr, nullptr, &si, &pi)) {
+        std::wstring cmd_try = cmd;
+        BOOL launched = CreateProcessW(nullptr, cmd_try.data(), nullptr, nullptr, FALSE,
+                                       base_flags | CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &si, &pi);
+        if (!launched) {
+            cmd_try = cmd;
+            launched = CreateProcessW(nullptr, cmd_try.data(), nullptr, nullptr, FALSE,
+                                      base_flags, nullptr, nullptr, &si, &pi);
+        }
+        if (launched) {
             AllowSetForegroundWindow(pi.dwProcessId);
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
         }
 
-        for (int attempt = 0; attempt < 100; ++attempt) {
+        for (int attempt = 0; attempt < 300; ++attempt) {
             std::this_thread::sleep_for(std::chrono::milliseconds(40));
             h = try_connect();
             if (h != INVALID_HANDLE_VALUE) break;
@@ -226,6 +262,20 @@ int ConnectToDesktopIpc(const std::string& sock_path, const std::string& daemon_
 }
 #endif
 
+bool IsAllowedBrowserCaller(int argc, char* argv[]) {
+    for (int i = 1; i < argc && i <= 3; ++i) {
+        if (!argv[i]) continue;
+        std::string a(argv[i]);
+        if (a.rfind("chrome-extension://", 0) == 0 ||
+            a.rfind("extension://", 0) == 0 ||
+            a.rfind("moz-extension://", 0) == 0 ||
+            a.find('@') != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -267,6 +317,36 @@ int main(int argc, char* argv[]) {
     }
 #endif
 
+    bool safari_mode = false;
+    bool check_mode = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!argv[i]) continue;
+        std::string arg(argv[i]);
+        if (arg == "--version") {
+            std::printf("radium-nmh 2.2.1\n");
+            return 0;
+        }
+        if (arg == "--safari") {
+            // Safari App Extension compatibility flag (accepted cleanly on Windows).
+            safari_mode = true;
+        } else if (arg == "--check") {
+            check_mode = true;
+        }
+    }
+    if (check_mode) {
+        std::printf("{\"ok\":true,\"socket\":\"%s\",\"daemon_found\":%s,\"safari_mode\":%s}\n",
+                    sock_path.c_str(),
+                    daemon_bin.empty() ? "false" : "true",
+                    safari_mode ? "true" : "false");
+        return 0;
+    }
+    (void)safari_mode;
+    if (const char* strict_env = std::getenv("RADIUM_NMH_STRICT_ORIGIN")) {
+        if (strict_env[0] == '1' && !IsAllowedBrowserCaller(argc, argv)) {
+            return 1;
+        }
+    }
+
 #ifdef _WIN32
     HANDLE hPipe = INVALID_HANDLE_VALUE;
     auto last_failed_launch = std::chrono::steady_clock::time_point{};
@@ -274,9 +354,31 @@ int main(int argc, char* argv[]) {
     while (true) {
         uint32_t in_len = 0;
         if (!ReadExact(stdin, &in_len, sizeof(in_len))) break;
-        if (in_len == 0 || in_len > 1048576) {
+        if (in_len == 0) {
             WriteStdoutFrame(R"({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"ERR_IPC_FRAME_SIZE"}})");
             break;
+        }
+        if (in_len > 1048576) {
+            constexpr uint32_t kMaxDrainBytes = 64u * 1024u * 1024u;
+            if (in_len > kMaxDrainBytes) {
+                WriteStdoutFrame(R"({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"ERR_IPC_FRAME_SIZE"}})");
+                break;
+            }
+            // Drain oversized frame so the Native Messaging port stays alive (nmhost_main.rs:1187)
+            uint8_t drain_buf[4096];
+            uint32_t rem = in_len;
+            bool drained = true;
+            while (rem > 0) {
+                const size_t chunk = (std::min<size_t>)(rem, sizeof(drain_buf));
+                if (!ReadExact(stdin, drain_buf, chunk)) {
+                    drained = false;
+                    break;
+                }
+                rem -= static_cast<uint32_t>(chunk);
+            }
+            WriteStdoutFrame(R"({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"ERR_IPC_FRAME_SIZE"}})");
+            if (!drained) break;
+            continue;
         }
         std::string payload(in_len, '\0');
         if (!ReadExact(stdin, payload.data(), in_len)) break;
@@ -304,11 +406,17 @@ int main(int argc, char* argv[]) {
         }
 
 #ifdef _WIN32
-        AllowSetForegroundWindow(ASFW_ANY);
+        DWORD desktop_pid = 0;
+        if (GetNamedPipeServerProcessId(hPipe, &desktop_pid) && desktop_pid != 0) {
+            AllowSetForegroundWindow(desktop_pid);
+        }
 #endif
 
-        if (!WritePipeExact(hPipe, &in_len, sizeof(in_len)) ||
-            !WritePipeExact(hPipe, payload.data(), in_len)) {
+        std::string forwarded = InjectAuthToken(payload, ReadLocalIpcToken());
+        uint32_t fwd_len = static_cast<uint32_t>(forwarded.size());
+        if (fwd_len > 1048576 ||
+            !WritePipeExact(hPipe, &fwd_len, sizeof(fwd_len)) ||
+            !WritePipeExact(hPipe, forwarded.data(), fwd_len)) {
             CloseHandle(hPipe);
             hPipe = INVALID_HANDLE_VALUE;
             std::string err = R"({"jsonrpc":"2.0","id":)" + json_id + R"(,"error":{"code":-32003,"message":"ERR_IPC_DISCONNECTED"}})";
@@ -342,9 +450,31 @@ int main(int argc, char* argv[]) {
         if (!ReadExact(stdin, &in_len, sizeof(in_len))) {
             break;
         }
-        if (in_len == 0 || in_len > 1048576) {
+        if (in_len == 0) {
             WriteStdoutFrame(R"({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"ERR_IPC_FRAME_SIZE"}})");
             break;
+        }
+        if (in_len > 1048576) {
+            constexpr uint32_t kMaxDrainBytes = 64u * 1024u * 1024u;
+            if (in_len > kMaxDrainBytes) {
+                WriteStdoutFrame(R"({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"ERR_IPC_FRAME_SIZE"}})");
+                break;
+            }
+            // Drain oversized frame so the Native Messaging port stays alive (nmhost_main.rs:1187)
+            uint8_t drain_buf[4096];
+            uint32_t rem = in_len;
+            bool drained = true;
+            while (rem > 0) {
+                const size_t chunk = (std::min<size_t>)(rem, sizeof(drain_buf));
+                if (!ReadExact(stdin, drain_buf, chunk)) {
+                    drained = false;
+                    break;
+                }
+                rem -= static_cast<uint32_t>(chunk);
+            }
+            WriteStdoutFrame(R"({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"ERR_IPC_FRAME_SIZE"}})");
+            if (!drained) break;
+            continue;
         }
         std::string payload(in_len, '\0');
         if (!ReadExact(stdin, payload.data(), in_len)) {

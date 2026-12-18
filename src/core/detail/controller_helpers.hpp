@@ -10,6 +10,7 @@
 
 namespace radium {
 struct AppSettings;
+struct TaskModel;
 std::string SerializeAppSettings(const AppSettings& settings);
 } // namespace radium
 
@@ -32,5 +33,6 @@ bool IsTransientRetryableError(const std::string& error_code);
 bool IsValidTimeFormat(const std::string& t);
 bool IsTimeInScheduledWindow(const std::string& cur, const std::string& start, const std::string& stop);
 bool HasScheduleWindowElapsed(const std::string& cur, const std::string& start, const std::string& stop);
+bool IsYouTubeOrSiteVideoTask(const radium::TaskModel& task);
 
 } // namespace radium::detail

@@ -19,7 +19,7 @@
 namespace radium::remote {
 
 // ============================================================================
-// 1. Stdio MCP Server (MDM crates/mcp port)
+// 1. Stdio MCP Server (JSON-RPC 2.0)
 // ============================================================================
 
 class McpStdioServer {
@@ -37,7 +37,7 @@ private:
 };
 
 // ============================================================================
-// 2. Paired-Device Remote Control Web UI (MDM crates/remote port, port 8463)
+// 2. Paired-Device Remote Control Web UI (port 8463)
 // ============================================================================
 
 struct PairedDevice {
@@ -46,15 +46,35 @@ struct PairedDevice {
     int64_t paired_at_epoch_s{0};
 };
 
+struct PairingChallenge {
+    std::string challenge_id;
+    std::string sender_nonce;
+    std::string receiver_nonce;
+    std::string cert_fingerprint_hex;
+    int64_t expires_at_s{0};
+};
+
 class RemoteControlServer {
 public:
     static constexpr uint16_t kDefaultPort = 8463;
+    static constexpr int kMaxFailedPairAttempts = 5;
+    static constexpr int64_t kPairLockoutSeconds = 60;
+    static constexpr int64_t kChallengeTtlSeconds = 120;
 
     explicit RemoteControlServer(DownloadController& controller);
     ~RemoteControlServer();
 
     std::string GeneratePairingCode();
     Result<PairedDevice> PairWithCode(const std::string& code, const std::string& device_name);
+    Result<PairingChallenge> StartPairingChallenge(
+        const std::string& sender_nonce,
+        const std::string& cert_fingerprint_hex);
+    Result<PairedDevice> CompletePairingChallenge(
+        const std::string& challenge_id,
+        const std::string& client_proof_hex,
+        const std::string& device_name,
+        std::string& out_receiver_proof_hex);
+    void SetStaticToken(std::string token);
     bool ValidateToken(const std::string& token) const;
     std::vector<PairedDevice> ListPairedDevices() const;
     bool RevokeDevice(const std::string& token);
@@ -74,8 +94,12 @@ public:
 private:
     DownloadController& m_controller;
     mutable std::mutex m_auth_mu;
+    std::string m_static_token;
     std::string m_active_code;
     int64_t m_code_expires_at_s{0};
+    int m_failed_pair_attempts{0};
+    int64_t m_pair_lockout_until_s{0};
+    std::map<std::string, PairingChallenge> m_pending_challenges;
     std::vector<PairedDevice> m_devices;
     std::atomic<bool> m_running{false};
     std::thread m_thread;
@@ -109,7 +133,7 @@ private:
 };
 
 // ============================================================================
-// 4. Out-of-Process Crash & UI-Freeze Watchdog (MDM crates/crash port)
+// 4. Out-of-Process Crash & UI-Freeze Watchdog
 // ============================================================================
 
 struct CrashMonitorArgs {

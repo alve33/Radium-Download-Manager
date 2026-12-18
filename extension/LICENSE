@@ -1,0 +1,11 @@
+Radium Browser Extension (extension/)
+License: GNU General Public License v3.0 or later (GPL-3.0-or-later)
+
+Components under extension/ include adaptations of:
+- xifangczy/cat-catch (https://github.com/xifangczy/cat-catch) — GPL-3.0
+- BrisklyDev/brisk (https://github.com/BrisklyDev/brisk) — GPL-3.0
+
+Architectural Isolation:
+This browser extension runs strictly inside the browser WebExtension sandbox and
+communicates with Radium's native messaging host (radium-nmh.exe) out-of-process
+via standard browser Native Messaging JSON IPC.

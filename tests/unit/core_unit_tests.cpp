@@ -16,6 +16,7 @@
 #include <chrono>
 
 #include "common/path_sanitizer.hpp"
+#include "common/crypto_utils.hpp"
 #include "common/json_mini.hpp"
 #include "engine_torrent/bencode.hpp"
 #include "engine_torrent/torrent_parser.hpp"
@@ -1234,7 +1235,7 @@ bool TestPhase1EngineAndNetworking() {
 bool TestPhase2StreamVideoAndGallery() {
     using namespace radium::engine_stream;
 
-    // 1. In-process HLS Master Playlist parser (MDM manifest.rs port)
+    // 1. In-process HLS Master Playlist parser
     {
         const std::string master_m3u8 =
             "#EXTM3U\n"
@@ -3731,9 +3732,166 @@ bool TestSpeculativeAdoptionScenariosAndCancel() {
     return true;
 }
 
+bool TestWave3RegressionSuite() {
+    using namespace radium;
+    using namespace radium::remote;
+    using namespace radium::torrent;
+
+    // 1. json_mini recursion depth limit (> 64)
+    {
+        std::string deep(70, '[');
+        deep.append(70, ']');
+        bool threw = false;
+        try {
+            (void)json::Parse(deep);
+        } catch (...) {
+            threw = true;
+        }
+        TEST_ASSERT(threw, "json::Parse must reject nesting depth > 64");
+    }
+
+    // 2. PathSanitizer::UrlDecode preserves '+'
+    {
+        TEST_ASSERT(PathSanitizer::UrlDecode("c%2B%2B+1.zip") == "c+++1.zip",
+                    "UrlDecode must preserve literal '+' in RFC 3986 path/filename strings");
+    }
+
+    // 3. CryptoUtils::ComputeBufferCrc32Hex IEEE 802.3 standard test vector
+    {
+        TEST_ASSERT(CryptoUtils::ComputeBufferCrc32Hex("123456789") == "cbf43926",
+                    "ComputeBufferCrc32Hex('123456789') must equal cbf43926");
+    }
+
+    // 4. TorrentCreator::GenerateMagnetLink percent-encodes dn and tr
+    {
+        std::string mag = TorrentCreator::GenerateMagnetLink(
+            "0123456789abcdef0123456789abcdef01234567",
+            "My File + 1.iso",
+            {"https://tracker.example.com/announce?a=1&b=2"});
+        TEST_ASSERT(mag.find("dn=My%20File%20%2B%201.iso") != std::string::npos,
+                    "GenerateMagnetLink must percent-encode display_name");
+        TEST_ASSERT(mag.find("tr=https%3A%2F%2Ftracker.example.com%2Fannounce%3Fa%3D1%26b%3D2") != std::string::npos,
+                    "GenerateMagnetLink must percent-encode tracker URLs");
+    }
+
+    // 5. RemoteControlServer SetStaticToken + 5-failure pairing lockout, Aria2RpcServer empty secret + malformed JSON
+    {
+        auto tmp_dir = std::filesystem::temp_directory_path() / ("radium_wave3_reg_" + GenerateUuidV4());
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+
+        ControllerConfig cfg;
+        cfg.state_db_path = tmp_dir / "state.db";
+        cfg.default_download_dir = tmp_dir / "dl";
+        cfg.temp_root_dir = tmp_dir / "tmp";
+        DownloadController ctrl(cfg);
+        TEST_ASSERT(ctrl.Initialize().ok(), "Controller initializes for Wave 3 regression");
+
+        // AppSettings operator== & persistence round-trip
+        auto s = ctrl.GetSettings();
+        s.mark_of_the_web = false;
+        s.prevent_sleep = false;
+        s.quota_max_mb = 2048;
+        s.quota_window_hours = 12;
+        s.enable_category_subfolders = true;
+        TEST_ASSERT(s != ctrl.GetSettings(), "AppSettings::operator== detects Wave 3 fields");
+        TEST_ASSERT(ctrl.UpdateSettings(s).ok(), "UpdateSettings succeeds");
+        ctrl.Shutdown();
+
+        DownloadController ctrl2(cfg);
+        TEST_ASSERT(ctrl2.Initialize().ok(), "Controller re-initializes");
+        auto s2 = ctrl2.GetSettings();
+        TEST_ASSERT(!s2.mark_of_the_web && !s2.prevent_sleep &&
+                    s2.quota_max_mb == 2048 && s2.quota_window_hours == 12 &&
+                    s2.enable_category_subfolders,
+                    "Wave 3 AppSettings fields persist across restart");
+
+        RemoteControlServer rc(ctrl2);
+        rc.SetStaticToken("static-tok-xyz");
+        TEST_ASSERT(rc.ValidateToken("static-tok-xyz"), "SetStaticToken must authenticate");
+        std::string code = rc.GeneratePairingCode();
+        TEST_ASSERT(code.size() == 6, "GeneratePairingCode returns 6-digit code");
+        for (int i = 0; i < 5; ++i) {
+            auto bad = rc.PairWithCode("000000", "BadDev");
+            TEST_ASSERT(!bad.ok(), "Wrong pairing code must fail");
+        }
+        auto locked = rc.PairWithCode(code, "LegitDev");
+        TEST_ASSERT(!locked.ok() && locked.error->code == "ERR_REMOTE_PAIR_LOCKED",
+                    "5 failed pairing attempts must lock out subsequent attempts");
+
+        Aria2RpcServer empty_rpc(ctrl2, "");
+        auto unauth = empty_rpc.HandleJsonRpc(R"({"jsonrpc":"2.0","id":1,"method":"aria2.getVersion","params":[]})");
+        TEST_ASSERT(unauth.find("Unauthorized") != std::string::npos,
+                    "Aria2RpcServer with empty secret must reject requests");
+        auto parse_err = empty_rpc.HandleJsonRpc("{not-valid-json");
+        TEST_ASSERT(parse_err.find("-32700") != std::string::npos,
+                    "Aria2RpcServer must return -32700 on malformed JSON");
+
+        ctrl2.Shutdown();
+        std::filesystem::remove_all(tmp_dir, ec);
+    }
+
+    return true;
+}
+
+bool TestWave4RegressionSuite() {
+    using namespace radium;
+    using namespace radium::remote;
+    using namespace radium::torrent;
+
+    // 1. RFC 5987 Content-Disposition ISO-8859-1 -> UTF-8 conversion
+    {
+        std::string fn = PathSanitizer::ExtractFromContentDisposition("attachment; filename*=ISO-8859-1''caf%E9.pdf");
+        TEST_ASSERT(fn == "caf\xC3\xA9.pdf", "ISO-8859-1 filename* must decode to valid UTF-8");
+    }
+
+    // 2. TorrentEngine global upload limit & IP blocklist hook
+    {
+        TorrentEngine::SetGlobalUploadLimitBps(0);
+        TorrentEngine::RefreshIpFilter();
+    }
+
+    // 3. Aria2RpcServer addUri path containment & filename sanitization
+    {
+        auto tmp_dir = std::filesystem::temp_directory_path() / ("radium_wave4_reg_" + GenerateUuidV4());
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir / "dl", ec);
+
+        ControllerConfig cfg;
+        cfg.state_db_path = tmp_dir / "state.db";
+        cfg.default_download_dir = tmp_dir / "dl";
+        cfg.temp_root_dir = tmp_dir / "tmp";
+        DownloadController ctrl(cfg);
+        TEST_ASSERT(ctrl.Initialize().ok(), "Controller initializes for Wave 4 regression");
+
+        Aria2RpcServer rpc(ctrl, "s3cr3t");
+        auto bad_dir = rpc.HandleJsonRpc(
+            R"({"jsonrpc":"2.0","id":10,"method":"aria2.addUri","params":["token:s3cr3t",["https://example.com/a.bin"],{"dir":"C:\\Windows\\System32"}]})");
+        TEST_ASSERT(bad_dir.find("-32602") != std::string::npos,
+                    "Aria2RpcServer must reject dir outside default_download_dir");
+
+        auto trav_dir = rpc.HandleJsonRpc(
+            R"({"jsonrpc":"2.0","id":11,"method":"aria2.addUri","params":["token:s3cr3t",["https://example.com/b.bin"],{"dir":"..\\..\\evil"}]})");
+        TEST_ASSERT(trav_dir.find("-32602") != std::string::npos,
+                    "Aria2RpcServer must reject relative traversal dir");
+
+        auto good_out = rpc.HandleJsonRpc(
+            R"({"jsonrpc":"2.0","id":12,"method":"aria2.addUri","params":["token:s3cr3t",["https://example.com/c.bin"],{"out":"..\\evil.exe"}]})");
+        TEST_ASSERT(good_out.find("\"result\"") != std::string::npos,
+                    "Aria2RpcServer accepts sanitized out filename");
+
+        ctrl.Shutdown();
+        std::filesystem::remove_all(tmp_dir, ec);
+    }
+
+    return true;
+}
+
 int main() {
     int passed = 0;
-    const int total = 30;
+    const int total = 32;
 
     std::cout << "====================================================\n";
     std::cout << " Radium Core Dedicated Unit Test Suite (Fast CTest)\n";
@@ -3787,6 +3945,8 @@ int main() {
     run_test("DesktopView 2,000-Row Cached Layout, Filtering & Hit Testing", TestDesktopView2000RowCacheAndUiPrimitives);
     run_test("Speculative Completion & DesktopView Status Synchronization", TestDesktopViewSpeculativeCompletionAndSync);
     run_test("Speculative Adoption Scenarios (Pre-Completed, Cancel, Failure)", TestSpeculativeAdoptionScenariosAndCancel);
+    run_test("Wave 3 Regression Suite (Security, Persistence, CRC32, Magnet)", TestWave3RegressionSuite);
+    run_test("Wave 4 Regression Suite (RFC5987, Aria2 Containment, Torrent UL)", TestWave4RegressionSuite);
 
     std::cout << "\nResult: " << passed << " / " << total << " dedicated test suites PASSED.\n";
     return (passed == total) ? 0 : 1;

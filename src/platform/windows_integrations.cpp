@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // Radium Download Manager — Windows OS & Workflow Integrations
 #include "platform/windows_integrations.hpp"
+#include "common/win32_raii.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <vector>
 
 #ifdef _WIN32
+#include <netlistmgr.h>
 #include <ole2.h>
+#include <roapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <winstring.h>
+#include <windows.data.xml.dom.h>
+#include <windows.ui.notifications.h>
 #endif
 
 namespace radium::platform {
@@ -81,8 +87,9 @@ std::wstring GetCurrentExePathW() {
 
 class RadiumDropTarget final : public IDropTarget {
 public:
-    explicit RadiumDropTarget(std::function<void(const std::string&)> on_drop)
-        : m_ref_count(1), m_on_drop(std::move(on_drop)) {}
+    RadiumDropTarget(std::function<void(const std::string&)> on_drop,
+                     std::function<void(bool)> on_drag_state)
+        : m_ref_count(1), m_on_drop(std::move(on_drop)), m_on_drag_state(std::move(on_drag_state)) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -108,6 +115,7 @@ public:
     HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pDataObj, DWORD, POINTL, DWORD* pdwEffect) override {
         m_can_accept = CanAccept(pDataObj);
         if (pdwEffect) *pdwEffect = m_can_accept ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        if (m_on_drag_state) m_on_drag_state(m_can_accept);
         return S_OK;
     }
 
@@ -118,11 +126,13 @@ public:
 
     HRESULT STDMETHODCALLTYPE DragLeave() override {
         m_can_accept = false;
+        if (m_on_drag_state) m_on_drag_state(false);
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE Drop(IDataObject* pDataObj, DWORD, POINTL, DWORD* pdwEffect) override {
         m_can_accept = false;
+        if (m_on_drag_state) m_on_drag_state(false);
         if (!pDataObj) {
             if (pdwEffect) *pdwEffect = DROPEFFECT_NONE;
             return E_INVALIDARG;
@@ -192,6 +202,7 @@ private:
     LONG m_ref_count{1};
     bool m_can_accept{false};
     std::function<void(const std::string&)> m_on_drop;
+    std::function<void(bool)> m_on_drag_state;
 };
 #endif
 
@@ -212,21 +223,30 @@ bool WindowsIntegrations::WriteZoneIdentifier(
     bool user_option_enabled) {
     if (!user_option_enabled || file_path.empty()) return false;
 #ifdef _WIN32
+    // Guard: never create an empty placeholder file by opening :Zone.Identifier on a missing path,
+    // directory, or reparse point.
+    const DWORD attrs = GetFileAttributesW(file_path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return false;
+    }
+
     constexpr const wchar_t* kAttachPolicy = L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Attachments";
     auto mach = ReadRegDword(HKEY_LOCAL_MACHINE, kAttachPolicy, L"SaveZoneInformation");
     auto user = ReadRegDword(HKEY_CURRENT_USER, kAttachPolicy, L"SaveZoneInformation");
     if (!KeepsZoneInformation(mach, user)) return false;
 
     std::wstring ads_path = file_path.wstring() + L":Zone.Identifier";
-    HANDLE hFile = CreateFileW(
+    radium::win32::UniqueHandle hFile(CreateFileW(
         ads_path.c_str(),
         GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr,
         CREATE_ALWAYS,
         FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) return false;
+        nullptr));
+    if (!hFile.valid()) return false;
 
     std::string content = "[ZoneTransfer]\r\nZoneId=3\r\n";
     if (!referrer.empty() && referrer.find('\r') == std::string::npos && referrer.find('\n') == std::string::npos) {
@@ -236,13 +256,52 @@ bool WindowsIntegrations::WriteZoneIdentifier(
         content += "HostUrl=" + url + "\r\n";
     }
     DWORD written = 0;
-    BOOL ok = WriteFile(hFile, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
-    CloseHandle(hFile);
+    BOOL ok = WriteFile(hFile.get(), content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
     return ok != FALSE && written == content.size();
 #else
     (void)url;
     (void)referrer;
     return false;
+#endif
+}
+
+std::optional<std::string> WindowsIntegrations::ReadZoneIdentifier(const std::filesystem::path& file_path) {
+    if (file_path.empty()) return std::nullopt;
+#ifdef _WIN32
+    const DWORD attrs = GetFileAttributesW(file_path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return std::nullopt;
+    }
+
+    std::wstring ads_path = file_path.wstring() + L":Zone.Identifier";
+    radium::win32::UniqueHandle hFile(CreateFileW(
+        ads_path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr));
+    if (!hFile.valid()) return std::nullopt;
+
+    constexpr size_t kMaxReadBytes = 16384;
+    std::string buf(kMaxReadBytes, '\0');
+    DWORD total_read = 0;
+    while (total_read < kMaxReadBytes) {
+        DWORD chunk = 0;
+        if (!ReadFile(hFile.get(), buf.data() + total_read,
+                      static_cast<DWORD>(kMaxReadBytes - total_read), &chunk, nullptr)) {
+            return std::nullopt;
+        }
+        if (chunk == 0) break;
+        total_read += chunk;
+    }
+    buf.resize(total_read);
+    return buf;
+#else
+    return std::nullopt;
 #endif
 }
 
@@ -255,6 +314,35 @@ void WindowsIntegrations::SetDownloadKeepAlive(bool active) {
     }
 #else
     (void)active;
+#endif
+}
+
+bool WindowsIntegrations::IsMeteredNetwork() {
+#ifdef _WIN32
+    HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool owns_com = (hr_com == S_OK || hr_com == S_FALSE);
+    bool metered = false;
+    INetworkListManager* nlm = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_NetworkListManager, nullptr, CLSCTX_ALL,
+                                   IID_INetworkListManager, reinterpret_cast<void**>(&nlm))) && nlm) {
+        INetworkCostManager* ncm = nullptr;
+        if (SUCCEEDED(nlm->QueryInterface(IID_INetworkCostManager, reinterpret_cast<void**>(&ncm))) && ncm) {
+            DWORD cost = 0;
+            if (SUCCEEDED(ncm->GetCost(&cost, nullptr))) {
+                constexpr DWORD kMeteredMask = NLM_CONNECTION_COST_FIXED |
+                                               NLM_CONNECTION_COST_VARIABLE |
+                                               NLM_CONNECTION_COST_ROAMING |
+                                               NLM_CONNECTION_COST_OVERDATALIMIT;
+                metered = (cost & kMeteredMask) != 0;
+            }
+            ncm->Release();
+        }
+        nlm->Release();
+    }
+    if (owns_com) CoUninitialize();
+    return metered;
+#else
+    return false;
 #endif
 }
 
@@ -472,12 +560,191 @@ void WindowsIntegrations::ExecutePostCompletionAction(
 }
 
 #ifdef _WIN32
-bool WindowsIntegrations::RegisterWindowDropTarget(HWND hwnd, std::function<void(const std::string&)> on_drop) {
+
+std::optional<std::wstring> WindowsIntegrations::ReadRegistryStringWow64(
+    HKEY root,
+    const std::wstring& subkey,
+    const std::wstring& value_name,
+    int wow64_bits) {
+    DWORD flags = RRF_RT_REG_SZ;
+    if (wow64_bits == 32) {
+        flags |= RRF_SUBKEY_WOW6432KEY;
+    } else if (wow64_bits == 64) {
+        flags |= RRF_SUBKEY_WOW6464KEY;
+    }
+    DWORD size_bytes = 0;
+    LSTATUS st = RegGetValueW(
+        root,
+        subkey.c_str(),
+        value_name.empty() ? nullptr : value_name.c_str(),
+        flags,
+        nullptr,
+        nullptr,
+        &size_bytes);
+    if (st != ERROR_SUCCESS || size_bytes < sizeof(wchar_t)) {
+        return std::nullopt;
+    }
+    std::wstring buf(size_bytes / sizeof(wchar_t), L'\0');
+    st = RegGetValueW(
+        root,
+        subkey.c_str(),
+        value_name.empty() ? nullptr : value_name.c_str(),
+        flags,
+        nullptr,
+        buf.data(),
+        &size_bytes);
+    if (st != ERROR_SUCCESS) {
+        return std::nullopt;
+    }
+    while (!buf.empty() && buf.back() == L'\0') {
+        buf.pop_back();
+    }
+    return buf;
+}
+
+bool WindowsIntegrations::ShowToastNotification(
+    const std::wstring& title,
+    const std::wstring& body,
+    const std::wstring& app_id) {
+    if (title.empty() && body.empty()) return false;
+    HMODULE combase = LoadLibraryExW(L"combase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!combase) return false;
+
+    using FnRoInitialize = HRESULT(WINAPI*)(RO_INIT_TYPE);
+    using FnRoUninitialize = void(WINAPI*)();
+    using FnRoGetActivationFactory = HRESULT(WINAPI*)(HSTRING, REFIID, void**);
+    using FnWindowsCreateStringReference = HRESULT(WINAPI*)(PCWSTR, UINT32, HSTRING_HEADER*, HSTRING*);
+
+    auto pRoInitialize = reinterpret_cast<FnRoInitialize>(GetProcAddress(combase, "RoInitialize"));
+    auto pRoUninitialize = reinterpret_cast<FnRoUninitialize>(GetProcAddress(combase, "RoUninitialize"));
+    auto pRoGetActivationFactory = reinterpret_cast<FnRoGetActivationFactory>(GetProcAddress(combase, "RoGetActivationFactory"));
+    auto pWindowsCreateStringReference = reinterpret_cast<FnWindowsCreateStringReference>(GetProcAddress(combase, "WindowsCreateStringReference"));
+    if (!pRoInitialize || !pRoUninitialize || !pRoGetActivationFactory || !pWindowsCreateStringReference) {
+        FreeLibrary(combase);
+        return false;
+    }
+
+    const HRESULT init_hr = pRoInitialize(RO_INIT_MULTITHREADED);
+    const bool did_init = (init_hr == S_OK || init_hr == S_FALSE);
+    if (FAILED(init_hr) && init_hr != RPC_E_CHANGED_MODE) {
+        FreeLibrary(combase);
+        return false;
+    }
+
+    bool shown = false;
+    auto make_hstring_ref = [&](const std::wstring& s, HSTRING_HEADER* hdr, HSTRING* out) -> bool {
+        return SUCCEEDED(pWindowsCreateStringReference(s.c_str(), static_cast<UINT32>(s.size()), hdr, out));
+    };
+
+    ABI::Windows::UI::Notifications::IToastNotificationManagerStatics* mgr = nullptr;
+    HSTRING_HEADER mgr_hdr{};
+    HSTRING mgr_str = nullptr;
+    const std::wstring mgr_class = L"Windows.UI.Notifications.ToastNotificationManager";
+    if (make_hstring_ref(mgr_class, &mgr_hdr, &mgr_str) &&
+        SUCCEEDED(pRoGetActivationFactory(
+            mgr_str,
+            __uuidof(ABI::Windows::UI::Notifications::IToastNotificationManagerStatics),
+            reinterpret_cast<void**>(&mgr))) &&
+        mgr) {
+        ABI::Windows::Data::Xml::Dom::IXmlDocument* xml_doc = nullptr;
+        if (SUCCEEDED(mgr->GetTemplateContent(
+                ABI::Windows::UI::Notifications::ToastTemplateType_ToastText02, &xml_doc)) &&
+            xml_doc) {
+            ABI::Windows::Data::Xml::Dom::IXmlNodeList* text_nodes = nullptr;
+            HSTRING_HEADER tag_hdr{};
+            HSTRING tag_str = nullptr;
+            const std::wstring tag_name = L"text";
+            if (make_hstring_ref(tag_name, &tag_hdr, &tag_str) &&
+                SUCCEEDED(xml_doc->GetElementsByTagName(tag_str, &text_nodes)) &&
+                text_nodes) {
+                auto set_node_text = [&](UINT32 idx, const std::wstring& val) {
+                    ABI::Windows::Data::Xml::Dom::IXmlNode* node = nullptr;
+                    if (SUCCEEDED(text_nodes->Item(idx, &node)) && node) {
+                        ABI::Windows::Data::Xml::Dom::IXmlText* text_node = nullptr;
+                        HSTRING_HEADER val_hdr{};
+                        HSTRING val_str = nullptr;
+                        if (make_hstring_ref(val, &val_hdr, &val_str) &&
+                            SUCCEEDED(xml_doc->CreateTextNode(val_str, &text_node)) &&
+                            text_node) {
+                            ABI::Windows::Data::Xml::Dom::IXmlNode* text_as_node = nullptr;
+                            if (SUCCEEDED(text_node->QueryInterface(
+                                    __uuidof(ABI::Windows::Data::Xml::Dom::IXmlNode),
+                                    reinterpret_cast<void**>(&text_as_node))) &&
+                                text_as_node) {
+                                ABI::Windows::Data::Xml::Dom::IXmlNode* appended = nullptr;
+                                if (SUCCEEDED(node->AppendChild(text_as_node, &appended)) && appended) {
+                                    appended->Release();
+                                }
+                                text_as_node->Release();
+                            }
+                            text_node->Release();
+                        }
+                        node->Release();
+                    }
+                };
+                set_node_text(0, title);
+                set_node_text(1, body);
+                text_nodes->Release();
+            }
+
+            ABI::Windows::UI::Notifications::IToastNotificationFactory* toast_factory = nullptr;
+            HSTRING_HEADER tf_hdr{};
+            HSTRING tf_str = nullptr;
+            const std::wstring tf_class = L"Windows.UI.Notifications.ToastNotification";
+            if (make_hstring_ref(tf_class, &tf_hdr, &tf_str) &&
+                SUCCEEDED(pRoGetActivationFactory(
+                    tf_str,
+                    __uuidof(ABI::Windows::UI::Notifications::IToastNotificationFactory),
+                    reinterpret_cast<void**>(&toast_factory))) &&
+                toast_factory) {
+                ABI::Windows::UI::Notifications::IToastNotification* toast = nullptr;
+                if (SUCCEEDED(toast_factory->CreateToastNotification(xml_doc, &toast)) && toast) {
+                    ABI::Windows::UI::Notifications::IToastNotifier* notifier = nullptr;
+                    HSTRING_HEADER app_hdr{};
+                    HSTRING app_str = nullptr;
+                    if (make_hstring_ref(app_id, &app_hdr, &app_str) &&
+                        SUCCEEDED(mgr->CreateToastNotifierWithId(app_str, &notifier)) &&
+                        notifier) {
+                        shown = SUCCEEDED(notifier->Show(toast));
+                        notifier->Release();
+                    }
+                    toast->Release();
+                }
+                toast_factory->Release();
+            }
+            xml_doc->Release();
+        }
+        mgr->Release();
+    }
+
+    if (did_init) {
+        pRoUninitialize();
+    }
+    FreeLibrary(combase);
+    return shown;
+}
+
+bool WindowsIntegrations::RegisterWindowDropTarget(
+    HWND hwnd,
+    std::function<void(const std::string&)> on_drop,
+    std::function<void(bool)> on_drag_state) {
     if (!hwnd) return false;
-    auto* target = new RadiumDropTarget(std::move(on_drop));
+    auto* target = new RadiumDropTarget(std::move(on_drop), std::move(on_drag_state));
     HRESULT hr = RegisterDragDrop(hwnd, target);
     target->Release(); // RegisterDragDrop holds its own AddRef on success
     return SUCCEEDED(hr);
+}
+
+bool WindowsIntegrations::IsProcessElevated() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) || !token) {
+        return false;
+    }
+    TOKEN_ELEVATION elev{};
+    DWORD ret_len = 0;
+    const BOOL ok = GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &ret_len);
+    CloseHandle(token);
+    return ok && elev.TokenIsElevated != 0;
 }
 
 void WindowsIntegrations::RevokeWindowDropTarget(HWND hwnd) {

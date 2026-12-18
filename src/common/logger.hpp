@@ -2,7 +2,9 @@
 // Radium Download Manager — Redacted Logger (Implements NFR-009, THREAT-008)
 #pragma once
 
+#include <deque>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -32,7 +34,9 @@ private:
     Logger() = default;
     mutable std::mutex m_mutex;
     std::filesystem::path m_log_path;
-    std::vector<std::string> m_ring_buffer;
+    std::ofstream m_ofs;
+    uint64_t m_log_bytes_written{0};
+    std::deque<std::string> m_ring_buffer;
 };
 
 #define RADIUM_LOG_DEBUG(comp, msg) ::radium::Logger::Instance().Log(::radium::LogLevel::kDebug, (comp), (msg))

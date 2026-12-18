@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "brisk_engine/http_client.hpp"
+#include "brisk_engine/network_route_policy.hpp"
+#include "brisk_engine/http_integrity_helpers.hpp"
+#include "brisk_engine/pac_proxy_parser.hpp"
 #include "brisk_engine/site_handlers.hpp"
 #include "common/crypto_utils.hpp"
+#include "common/json_mini.hpp"
 #include "common/version.hpp"
 
 #include <algorithm>
@@ -20,6 +24,10 @@
 #include <winhttp.h>
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "ws2_32.lib")
+#ifdef RADIUM_HAS_LIBCURL
+#include <curl/curl.h>
+#include <openssl/ssl.h>
+#endif
 #else
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -370,6 +378,32 @@ void PopulateHeaderField(HttpResponseMeta& meta, const std::string& k, const std
         }
         if (meta.retry_after_sec < 0) meta.retry_after_sec = 0;
         if (meta.retry_after_sec > 3600) meta.retry_after_sec = 3600; // Cap to 1 hour
+    } else if (kl == "content-encoding") {
+        std::string vl = ToLower(Trim(v));
+        if (!vl.empty() && vl != "identity") {
+            meta.body_transformed = true;
+        }
+    } else if (kl == "x-oss-meta-encode") {
+        std::string vl = ToLower(Trim(v));
+        if (!vl.empty() && vl != "0" && vl != "false") {
+            meta.body_transformed = true;
+        }
+    } else if (kl == "warning") {
+        if (Trim(v).rfind("214", 0) == 0) {
+            meta.body_transformed = true;
+        }
+    } else if (kl == "x-goog-stored-content-encoding") {
+        std::string vl = ToLower(Trim(v));
+        if (!vl.empty() && vl != "identity") {
+            meta.goog_stored_encoded = true;
+        }
+    } else if (kl == "repr-digest" || kl == "digest" || kl == "content-md5" || kl == "x-goog-hash") {
+        integrity::DigestSelection sel{meta.server_digest_algo, meta.server_digest_hex};
+        integrity::ApplyResponseDigestHeader(
+            kl, v, meta.status_code, meta.body_transformed, meta.goog_stored_encoded, sel,
+            [](std::string_view b64) { return CryptoUtils::Base64Decode(std::string(b64)); });
+        meta.server_digest_algo = std::move(sel.algorithm);
+        meta.server_digest_hex = std::move(sel.hex_value);
     }
 }
 
@@ -734,8 +768,9 @@ static void CALLBACK OnWinHttpStatus(
     DWORD dwInternetStatus,
     LPVOID lpvStatusInformation,
     DWORD dwStatusInformationLength) {
-    auto* ctx = reinterpret_cast<WinHttpAsyncCtx*>(dwContext);
-    if (!ctx) return;
+    auto* holder = reinterpret_cast<std::shared_ptr<WinHttpAsyncCtx>*>(dwContext);
+    if (!holder || !(*holder)) return;
+    WinHttpAsyncCtx* ctx = holder->get();
     switch (dwInternetStatus) {
         case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
             ctx->send_done.store(true, std::memory_order_release);
@@ -758,10 +793,67 @@ static void CALLBACK OnWinHttpStatus(
         }
         case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
             SetEvent(ctx->hClosed);
+            delete holder;
             break;
         default:
             break;
     }
+}
+#endif
+
+Result<void> ValidateDohUrl(const std::string& doh_url, bool allow_loopback) {
+    if (doh_url.empty()) return Result<void>::Ok();
+    auto parsed = HttpClient::ParseUrl(doh_url);
+    if (!parsed.ok() || parsed.value->scheme != "https") {
+        return Result<void>::Err("ERR_NET_UNSAFE_HOST",
+                                 "Invalid or non-HTTPS DoH resolver URL: " + doh_url);
+    }
+    if (!allow_loopback &&
+        (parsed.value->is_loopback_or_private ||
+         HttpClient::CheckHostResolvesToPrivate(parsed.value->host))) {
+        return Result<void>::Err("ERR_NET_UNSAFE_HOST",
+                                 "Blocked DoH resolver on private/loopback address: " + doh_url);
+    }
+    return Result<void>::Ok();
+}
+
+#ifdef _WIN32
+std::string SanitizeUrlForPac(const std::string& url) {
+    return pac::SanitizeHttpsUrlForPac(url);
+}
+
+std::string ParseFirstPacProxy(std::string_view answer) {
+    return pac::ParseFirstProxyDirective(answer);
+}
+
+std::string ResolvePacProxyForUrl(HINTERNET hExistingSession, const std::string& url, const std::string& pac_url) {
+    if (pac_url.empty() || url.empty()) return {};
+    HINTERNET hSess = hExistingSession;
+    bool owns_session = false;
+    if (!hSess) {
+        hSess = WinHttpOpen(L"Radium/2.2.1", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        owns_session = (hSess != nullptr);
+    }
+    if (!hSess) return {};
+
+    WINHTTP_AUTOPROXY_OPTIONS auto_opts{};
+    auto_opts.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+    std::wstring wpac = Utf8ToWide(pac_url);
+    auto_opts.lpszAutoConfigUrl = wpac.c_str();
+    auto_opts.fAutoLogonIfChallenged = TRUE;
+    WINHTTP_PROXY_INFO proxy_info{};
+    std::wstring wcur = Utf8ToWide(SanitizeUrlForPac(url));
+    std::string resolved;
+    if (WinHttpGetProxyForUrl(hSess, wcur.c_str(), &auto_opts, &proxy_info)) {
+        if (proxy_info.lpszProxy && proxy_info.lpszProxy[0] != L'\0') {
+            resolved = ParseFirstPacProxy(WideToUtf8(proxy_info.lpszProxy));
+        }
+        if (proxy_info.lpszProxy) GlobalFree(proxy_info.lpszProxy);
+        if (proxy_info.lpszProxyBypass) GlobalFree(proxy_info.lpszProxyBypass);
+    }
+    if (owns_session) WinHttpCloseHandle(hSess);
+    return resolved;
 }
 #endif
 
@@ -793,6 +885,65 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
     ParsedUrl initial_pu;
     bool started_on_public_host = false;
 
+    if (!net_opts.doh_url.empty()) {
+        auto doh_res = ValidateDohUrl(net_opts.doh_url, allow_loopback_redirect);
+        if (!doh_res.ok()) {
+            return Result<HttpResponseMeta>::Err(doh_res.error->code, doh_res.error->message);
+        }
+#ifdef RADIUM_HAS_LIBCURL
+        std::string profile = "chrome";
+        if (auto parsed_init = ParseUrl(current_url); parsed_init.ok()) {
+            if (auto preset = SiteHandlers::MatchIdentityPreset(parsed_init.value->host, net_opts.identity_presets)) {
+                profile = preset->profile;
+            }
+        }
+        auto imp_headers = SiteHandlers::BuildBrowserImpersonationHeaders(profile, current_headers);
+        return PerformImpersonatedGet(
+            current_url, imp_headers, profile,
+            range_start, range_end, timeout_ms, allow_loopback_redirect,
+            cancel_flag, std::move(on_headers), std::move(on_chunk), net_opts);
+#endif
+    }
+
+    if (!net_opts.bind_interface_ip.empty()) {
+        if (auto parsed_route = ParseUrl(current_url); parsed_route.ok()) {
+            NetworkAdapterBinding binding;
+            binding.label = net_opts.bind_interface_ip;
+            if (net_opts.bind_interface_ip.find(':') != std::string::npos) {
+                binding.ipv6 = net_opts.bind_interface_ip;
+            } else {
+                binding.ipv4 = net_opts.bind_interface_ip;
+            }
+            const auto policy = NetworkRoutePolicy::Bound(std::move(binding));
+            if (!policy.AllowsDestinationIp(parsed_route.value->host)) {
+                return Result<HttpResponseMeta>::Err(
+                    "ERR_ROUTE_FAMILY_MISMATCH",
+                    "Destination IP family is disallowed by bound network adapter policy");
+            }
+        }
+    }
+
+#ifdef RADIUM_HAS_LIBCURL
+    const bool bind_via_curl = !net_opts.bind_interface_ip.empty();
+    if (net_opts.force_tls_impersonation || bind_via_curl) {
+        bool is_local_target = false;
+        std::string profile = "chrome";
+        if (auto parsed_init = ParseUrl(current_url); parsed_init.ok()) {
+            is_local_target = parsed_init.value->is_loopback_or_private;
+            if (auto preset = SiteHandlers::MatchIdentityPreset(parsed_init.value->host, net_opts.identity_presets)) {
+                profile = preset->profile;
+            }
+        }
+        if (net_opts.force_tls_impersonation || !is_local_target) {
+            auto imp_headers = SiteHandlers::BuildBrowserImpersonationHeaders(profile, current_headers);
+            return PerformImpersonatedGet(
+                current_url, imp_headers, profile,
+                range_start, range_end, timeout_ms, allow_loopback_redirect,
+                cancel_flag, std::move(on_headers), std::move(on_chunk), net_opts);
+        }
+    }
+#endif
+
     for (int redirect_hop = 0; redirect_hop <= 10; ++redirect_hop) {
         if (cancel_flag.load()) {
             return Result<HttpResponseMeta>::Err("ERR_CANCELED", "Transfer canceled");
@@ -818,6 +969,7 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
                 "ERR_NET_UNSAFE_HOST",
                 "Blocked fetch to loopback/private/internal address: " + current_url);
         }
+        bool origin_changed = false;
         if (redirect_hop == 0) {
             initial_pu = pu;
             started_on_public_host = !host_is_private;
@@ -828,15 +980,16 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
                     "Blocked unsafe redirect from public host to loopback/private address: " + current_url);
             }
             // Cross-origin redirect credential stripping (SEC-01), preserving cookies across same-party site hosts
-            bool origin_changed = (pu.scheme != initial_pu.scheme ||
-                                   ToLower(pu.host) != ToLower(initial_pu.host) ||
-                                   pu.port != initial_pu.port);
+            origin_changed = (pu.scheme != initial_pu.scheme ||
+                              ToLower(pu.host) != ToLower(initial_pu.host) ||
+                              pu.port != initial_pu.port);
             if (origin_changed) {
                 const bool same_party = SiteHandlers::SameParty(initial_url, current_url);
                 for (auto it = current_headers.begin(); it != current_headers.end();) {
                     std::string kl = ToLower(it->first);
+                    const bool https_downgrade = (initial_pu.scheme == "https" && pu.scheme != "https");
                     if (kl == "authorization" || kl == "proxy-authorization" ||
-                        (kl == "cookie" && !same_party)) {
+                        (kl == "cookie" && (!same_party || https_downgrade))) {
                         it = current_headers.erase(it);
                     } else {
                         ++it;
@@ -892,7 +1045,7 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
         // and instant (< 50 ms) cancellation via WinHttpCloseHandle.
         // ---------------------------------------------------------------------
 
-        // Fail-closed Network Adapter Binding / VPN Kill Switch check (MDM net.rs port)
+        // Fail-closed Network Adapter Binding / VPN Kill Switch check via Winsock getaddrinfo
         if (!net_opts.bind_interface_ip.empty() && !pu.is_loopback_or_private) {
             struct addrinfo hints_b{};
             hints_b.ai_family = AF_UNSPEC;
@@ -919,15 +1072,23 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
         }
 
         static std::mutex s_session_mu;
-        static std::map<std::string, HINTERNET> s_session_pool;
+        struct PooledWinHttpSession {
+            std::shared_ptr<void> handle;
+            uint64_t last_used_seq{0};
+        };
+        static std::map<std::string, PooledWinHttpSession> s_session_pool;
+        static uint64_t s_session_seq = 0;
+        constexpr size_t kMaxPooledSessions = 16;
 
         std::string session_key = net_opts.proxy_mode + "|" + net_opts.proxy_server + "|" + net_opts.proxy_bypass + "|" + net_opts.pac_url;
-        HINTERNET hSession = nullptr;
+        std::shared_ptr<void> session_guard;
+        std::shared_ptr<void> evicted_guard;
         {
             std::lock_guard<std::mutex> lk(s_session_mu);
             auto it = s_session_pool.find(session_key);
-            if (it != s_session_pool.end() && it->second != nullptr) {
-                hSession = it->second;
+            if (it != s_session_pool.end() && it->second.handle != nullptr) {
+                session_guard = it->second.handle;
+                it->second.last_used_seq = ++s_session_seq;
             } else {
                 DWORD access_type = WINHTTP_ACCESS_TYPE_NO_PROXY;
                 LPCWSTR proxy_name = WINHTTP_NO_PROXY_NAME;
@@ -948,23 +1109,47 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
                 }
 
                 constexpr wchar_t kUserAgent[] = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-                hSession = WinHttpOpen(kUserAgent, access_type, proxy_name, proxy_bypass, WINHTTP_FLAG_ASYNC);
-                if (!hSession && access_type == WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY) {
-                    hSession = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                HINTERNET raw_sess = WinHttpOpen(kUserAgent, access_type, proxy_name, proxy_bypass, WINHTTP_FLAG_ASYNC);
+                if (!raw_sess && access_type == WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY) {
+                    raw_sess = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
                 }
-                if (hSession) {
+                if (raw_sess) {
+                    session_guard = std::shared_ptr<void>(raw_sess, [](void* h) {
+                        if (h) WinHttpCloseHandle(static_cast<HINTERNET>(h));
+                    });
                     DWORD max_conns = 64;
-                    WinHttpSetOption(hSession, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &max_conns, sizeof(max_conns));
-                    WinHttpSetOption(hSession, WINHTTP_OPTION_MAX_CONNS_PER_1_0_SERVER, &max_conns, sizeof(max_conns));
+                    WinHttpSetOption(raw_sess, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &max_conns, sizeof(max_conns));
+                    WinHttpSetOption(raw_sess, WINHTTP_OPTION_MAX_CONNS_PER_1_0_SERVER, &max_conns, sizeof(max_conns));
 #if defined(WINHTTP_OPTION_TCP_FAST_OPEN)
                     DWORD fast_open = 1;
-                    WinHttpSetOption(hSession, WINHTTP_OPTION_TCP_FAST_OPEN, &fast_open, sizeof(fast_open));
+                    WinHttpSetOption(raw_sess, WINHTTP_OPTION_TCP_FAST_OPEN, &fast_open, sizeof(fast_open));
 #endif
-                    s_session_pool[session_key] = hSession;
+#if defined(WINHTTP_OPTION_SECURE_PROTOCOLS) && defined(WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2)
+                    DWORD sec_protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+#if defined(WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3)
+                    sec_protos |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+#endif
+                    WinHttpSetOption(raw_sess, WINHTTP_OPTION_SECURE_PROTOCOLS, &sec_protos, sizeof(sec_protos));
+#endif
+                    if (s_session_pool.size() >= kMaxPooledSessions) {
+                        auto lru = s_session_pool.begin();
+                        for (auto iter = s_session_pool.begin(); iter != s_session_pool.end(); ++iter) {
+                            if (iter->second.last_used_seq < lru->second.last_used_seq) {
+                                lru = iter;
+                            }
+                        }
+                        if (lru != s_session_pool.end()) {
+                            evicted_guard = std::move(lru->second.handle);
+                            s_session_pool.erase(lru);
+                        }
+                    }
+                    s_session_pool[session_key] = PooledWinHttpSession{session_guard, ++s_session_seq};
                 }
             }
         }
+        evicted_guard.reset();
+        HINTERNET hSession = static_cast<HINTERNET>(session_guard.get());
         if (!hSession) {
             return Result<HttpResponseMeta>::Err("ERR_NET_INIT", "WinHttpOpen failed", true);
         }
@@ -992,19 +1177,25 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
             return Result<HttpResponseMeta>::Err("ERR_NET_REQUEST", "WinHttpOpenRequest failed (error " + std::to_string(req_err) + ")", true);
         }
 
-        auto async_ctx = std::make_unique<WinHttpAsyncCtx>();
+        auto async_ctx = std::make_shared<WinHttpAsyncCtx>();
         if (!async_ctx->hComplete || !async_ctx->hClosed) {
             WinHttpCloseHandle(hRequest);
             WinHttpCloseHandle(hConnect);
             return Result<HttpResponseMeta>::Err("ERR_NET_INIT", "CreateEventW failed for WinHTTP async context", true);
         }
-        DWORD_PTR ctx_ptr = reinterpret_cast<DWORD_PTR>(async_ctx.get());
+        auto* ctx_holder = new std::shared_ptr<WinHttpAsyncCtx>(async_ctx);
+        DWORD_PTR ctx_ptr = reinterpret_cast<DWORD_PTR>(ctx_holder);
         WinHttpSetOption(hRequest, WINHTTP_OPTION_CONTEXT_VALUE, &ctx_ptr, sizeof(ctx_ptr));
         bool callback_installed = (WinHttpSetStatusCallback(
             hRequest,
             OnWinHttpStatus,
             WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
             0) != WINHTTP_INVALID_STATUS_CALLBACK);
+        if (!callback_installed) {
+            DWORD_PTR zero_ctx = 0;
+            WinHttpSetOption(hRequest, WINHTTP_OPTION_CONTEXT_VALUE, &zero_ctx, sizeof(zero_ctx));
+            delete ctx_holder;
+        }
 
         auto cleanup_winhttp = [&]() {
             if (hRequest) {
@@ -1068,7 +1259,7 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
             auto_opts.lpszAutoConfigUrl = wpac.c_str();
             auto_opts.fAutoLogonIfChallenged = TRUE;
             WINHTTP_PROXY_INFO proxy_info{};
-            std::wstring wcur = Utf8ToWide(current_url);
+            std::wstring wcur = Utf8ToWide(SanitizeUrlForPac(current_url));
             if (WinHttpGetProxyForUrl(hSession, wcur.c_str(), &auto_opts, &proxy_info)) {
                 WinHttpSetOption(hRequest, WINHTTP_OPTION_PROXY, &proxy_info, sizeof(proxy_info));
                 if (proxy_info.lpszProxy) GlobalFree(proxy_info.lpszProxy);
@@ -1085,10 +1276,15 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
             // so multiple workers do not multiplex onto a single HTTP/2 connection.
             DWORD http_proto = 0;
             WinHttpSetOption(hRequest, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http_proto, sizeof(http_proto));
+        } else {
+#if defined(WINHTTP_PROTOCOL_FLAG_HTTP2)
+            DWORD http_proto = WINHTTP_PROTOCOL_FLAG_HTTP2;
+            WinHttpSetOption(hRequest, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http_proto, sizeof(http_proto));
+#endif
         }
 #endif
 
-        if (net_opts.enable_integrated_auth) {
+        if (net_opts.enable_integrated_auth && !origin_changed) {
             DWORD autologon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_MEDIUM;
             WinHttpSetOption(hRequest, WINHTTP_OPTION_AUTOLOGON_POLICY, &autologon, sizeof(autologon));
         }
@@ -1097,7 +1293,7 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
             std::wstring wp_pass = Utf8ToWide(net_opts.proxy_password);
             WinHttpSetCredentials(hRequest, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_BASIC, wp_user.c_str(), wp_pass.c_str(), nullptr);
         }
-        if (!net_opts.server_auth_username.empty()) {
+        if (!net_opts.server_auth_username.empty() && !origin_changed) {
             std::wstring ws_user = Utf8ToWide(net_opts.server_auth_username);
             std::wstring ws_pass = Utf8ToWide(net_opts.server_auth_password);
             WinHttpSetCredentials(hRequest, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_BASIC, ws_user.c_str(), ws_pass.c_str(), nullptr);
@@ -1255,35 +1451,23 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
             continue;
         }
 
-        if ((meta.status_code == 403 || meta.status_code == 412) &&
+        if (IsBotChallengeResponse(meta) &&
             net_opts.enable_bot_check_fallback && !bot_fallback_tried && !range_start.has_value()) {
             bot_fallback_tried = true;
             cleanup_winhttp();
             current_headers = SiteHandlers::BuildBrowserImpersonationHeaders(active_profile, current_headers);
+#ifdef RADIUM_HAS_LIBCURL
+            return PerformImpersonatedGet(
+                current_url, current_headers, active_profile,
+                range_start, range_end, timeout_ms, allow_loopback_redirect,
+                cancel_flag, std::move(on_headers), std::move(on_chunk), net_opts);
+#else
             continue;
-        }
-
-        if (on_headers) {
-            HeaderAction action = on_headers(meta);
-            if (action == HeaderAction::kStopSuccess) {
-                cleanup_winhttp();
-                return Result<HttpResponseMeta>::Ok(std::move(meta));
-            }
-            if (action == HeaderAction::kAbort) {
-                cleanup_winhttp();
-                if (meta.status_code >= 400) {
-                    return MapHttpStatusToError(meta);
-                }
-                return Result<HttpResponseMeta>::Err("ERR_HTTP_ABORTED", "Transfer aborted after headers");
-            }
-        }
-
-        if (meta.status_code >= 400) {
-            cleanup_winhttp();
-            return MapHttpStatusToError(meta);
+#endif
         }
 
         // Inspect HTML interstitials on site hosts (Google Drive virus-scan, MediaFire, Rapidgator, LuluStream)
+        // before invoking on_headers so callers do not abort text/html prior to SiteHandlers::ReadPage.
         std::string pre_read_buffer;
         const bool check_site_html = (meta.status_code == 200 && !range_start.has_value() &&
                                       ToLower(meta.content_type).find("text/html") != std::string::npos &&
@@ -1333,6 +1517,26 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
                 cleanup_winhttp();
                 return Result<HttpResponseMeta>::Err(page_action.refusal_code, page_action.refusal_message, false, false);
             }
+        }
+
+        if (on_headers) {
+            HeaderAction action = on_headers(meta);
+            if (action == HeaderAction::kStopSuccess) {
+                cleanup_winhttp();
+                return Result<HttpResponseMeta>::Ok(std::move(meta));
+            }
+            if (action == HeaderAction::kAbort) {
+                cleanup_winhttp();
+                if (meta.status_code >= 400) {
+                    return MapHttpStatusToError(meta);
+                }
+                return Result<HttpResponseMeta>::Err("ERR_HTTP_ABORTED", "Transfer aborted after headers");
+            }
+        }
+
+        if (meta.status_code >= 400) {
+            cleanup_winhttp();
+            return MapHttpStatusToError(meta);
         }
 
         uint64_t bytes_delivered = 0;
@@ -1617,12 +1821,19 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
             continue;
         }
 
-        if ((meta.status_code == 403 || meta.status_code == 412) &&
+        if (IsBotChallengeResponse(meta) &&
             net_opts.enable_bot_check_fallback && !bot_fallback_tried && !range_start.has_value()) {
             bot_fallback_tried = true;
             cleanup_winhttp();
             current_headers = SiteHandlers::BuildBrowserImpersonationHeaders(active_profile, current_headers);
+#ifdef RADIUM_HAS_LIBCURL
+            return PerformImpersonatedGet(
+                current_url, current_headers, active_profile,
+                range_start, range_end, timeout_ms, allow_loopback_redirect,
+                cancel_flag, std::move(on_headers), std::move(on_chunk), net_opts);
+#else
             continue;
+#endif
         }
 
         if (on_headers) {
@@ -1755,6 +1966,560 @@ Result<HttpResponseMeta> HttpClient::ProbeResource(
         [](const HttpResponseMeta&) { return HeaderAction::kStopSuccess; }, // Header-only probe stop
         nullptr,
         net_opts);
+}
+
+bool HttpClient::IsBotChallengeResponse(const HttpResponseMeta& meta) {
+    if (meta.status_code == 403 || meta.status_code == 412) {
+        return true;
+    }
+    auto has_hdr = [&](std::string_view key, std::string_view substr) -> bool {
+        auto it = meta.raw_headers.find(std::string(key));
+        if (it == meta.raw_headers.end()) return false;
+        if (substr.empty()) return true;
+        return ToLower(it->second).find(substr) != std::string::npos;
+    };
+    if (has_hdr("cf-mitigated", "challenge")) {
+        return true;
+    }
+    if (meta.status_code == 429 || meta.status_code == 503) {
+        if (has_hdr("server", "cloudflare") || has_hdr("server", "akamai") ||
+            has_hdr("server", "datadome") || has_hdr("x-datadome", "")) {
+            return true;
+        }
+        if (has_hdr("cf-ray", "") && meta.retry_after_sec == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#ifdef RADIUM_HAS_LIBCURL
+namespace {
+
+struct CurlShareState {
+    CURLSH* share{nullptr};
+    std::mutex mutexes[8];
+
+    static void LockFn(CURL*, curl_lock_data data, curl_lock_access, void* userptr) {
+        auto* self = static_cast<CurlShareState*>(userptr);
+        self->mutexes[static_cast<size_t>(data) % 8].lock();
+    }
+    static void UnlockFn(CURL*, curl_lock_data data, void* userptr) {
+        auto* self = static_cast<CurlShareState*>(userptr);
+        self->mutexes[static_cast<size_t>(data) % 8].unlock();
+    }
+
+    CurlShareState() {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+        share = curl_share_init();
+        if (share) {
+            curl_share_setopt(share, CURLSHOPT_USERDATA, this);
+            curl_share_setopt(share, CURLSHOPT_LOCKFUNC, &LockFn);
+            curl_share_setopt(share, CURLSHOPT_UNLOCKFUNC, &UnlockFn);
+            curl_share_setopt(share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+            curl_share_setopt(share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+            curl_share_setopt(share, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE);
+        }
+    }
+
+    ~CurlShareState() {
+        if (share) curl_share_cleanup(share);
+    }
+};
+
+class ImpersonationPool {
+public:
+    static ImpersonationPool& Instance() {
+        static ImpersonationPool pool;
+        return pool;
+    }
+
+    CURL* Acquire() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!handles_.empty()) {
+            CURL* h = handles_.back();
+            handles_.pop_back();
+            return h;
+        }
+        return curl_easy_init();
+    }
+
+    void Release(CURL* h) {
+        if (!h) return;
+        curl_easy_reset(h);
+        std::lock_guard<std::mutex> lock(mu_);
+        if (handles_.size() < 16) {
+            handles_.push_back(h);
+        } else {
+            curl_easy_cleanup(h);
+        }
+    }
+
+    CURLSH* Share() { return share_state_.share; }
+
+private:
+    ImpersonationPool() = default;
+    ~ImpersonationPool() {
+        for (CURL* h : handles_) {
+            curl_easy_cleanup(h);
+        }
+    }
+    CurlShareState share_state_;
+    std::mutex mu_;
+    std::vector<CURL*> handles_;
+};
+
+CURLcode ConfigureBrowserSslCtx(CURL*, void* ssl_ctx, void* userptr) {
+    auto* ctx = static_cast<SSL_CTX*>(ssl_ctx);
+    if (!ctx) return CURLE_OK;
+    const std::string* profile = static_cast<const std::string*>(userptr);
+    const bool is_firefox = profile && ToLower(*profile) == "firefox";
+
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_options(ctx, SSL_OP_ENABLE_MIDDLEBOX_COMPAT | SSL_OP_NO_COMPRESSION);
+    SSL_CTX_set_ciphersuites(
+        ctx,
+        "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256");
+    if (is_firefox) {
+        SSL_CTX_set_cipher_list(
+            ctx,
+            "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+            "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
+            "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384");
+    } else {
+        SSL_CTX_set_cipher_list(
+            ctx,
+            "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+            "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+            "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305");
+    }
+    if (SSL_CTX_set1_groups_list(ctx, "X25519MLKEM768:X25519:P-256:P-384") != 1) {
+        SSL_CTX_set1_groups_list(ctx, "X25519:P-256:P-384");
+    }
+    SSL_CTX_set1_sigalgs_list(
+        ctx,
+        "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:"
+        "ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:"
+        "rsa_pss_rsae_sha512:rsa_pkcs1_sha512");
+    return CURLE_OK;
+}
+
+struct CurlTransferCtx {
+    HttpResponseMeta meta;
+    HeaderCallback on_headers;
+    std::function<bool(const uint8_t*, size_t)> on_chunk;
+    std::atomic<bool>* cancel_flag{nullptr};
+    bool headers_dispatched{false};
+    bool is_redirect{false};
+    bool stopped_success{false};
+    bool aborted_by_cb{false};
+    bool consumer_aborted{false};
+    uint64_t bytes_delivered{0};
+};
+
+size_t CurlHeaderCallback(char* buffer, size_t size, size_t nitems, void* userdata) {
+    const size_t total = size * nitems;
+    auto* ctx = static_cast<CurlTransferCtx*>(userdata);
+    std::string line(buffer, total);
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
+        line.pop_back();
+    }
+
+    if (line.empty()) {
+        if (ctx->meta.status_code == 100 || ctx->meta.status_code == 102 || ctx->meta.status_code == 103) {
+            std::string saved_url = std::move(ctx->meta.final_url);
+            ctx->meta = HttpResponseMeta{};
+            ctx->meta.final_url = std::move(saved_url);
+            return total;
+        }
+        if (ctx->meta.status_code == 301 || ctx->meta.status_code == 302 ||
+            ctx->meta.status_code == 303 || ctx->meta.status_code == 307 ||
+            ctx->meta.status_code == 308) {
+            ctx->is_redirect = true;
+            return total;
+        }
+        if (ctx->on_headers && !ctx->headers_dispatched) {
+            ctx->headers_dispatched = true;
+            HeaderAction act = ctx->on_headers(ctx->meta);
+            if (act == HeaderAction::kStopSuccess) {
+                ctx->stopped_success = true;
+            } else if (act == HeaderAction::kAbort) {
+                ctx->aborted_by_cb = true;
+            }
+        }
+        return total;
+    }
+
+    if (line.rfind("HTTP/", 0) == 0) {
+        auto sp = line.find(' ');
+        if (sp != std::string::npos) {
+            ctx->meta.status_code = std::atoi(line.c_str() + sp + 1);
+        }
+        return total;
+    }
+
+    auto colon = line.find(':');
+    if (colon != std::string::npos) {
+        PopulateHeaderField(ctx->meta, Trim(line.substr(0, colon)), Trim(line.substr(colon + 1)));
+    }
+    return total;
+}
+
+size_t CurlWriteCallback(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    const size_t total = size * nmemb;
+    auto* ctx = static_cast<CurlTransferCtx*>(userdata);
+    if (ctx->is_redirect || ctx->stopped_success || ctx->aborted_by_cb) {
+        return 0;
+    }
+    if (ctx->cancel_flag && ctx->cancel_flag->load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    if (total > 0 && ctx->on_chunk) {
+        if (!ctx->on_chunk(reinterpret_cast<const uint8_t*>(ptr), total)) {
+            ctx->consumer_aborted = true;
+            return 0;
+        }
+    }
+    ctx->bytes_delivered += total;
+    return total;
+}
+
+int CurlXferInfoCallback(void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    auto* flag = static_cast<std::atomic<bool>*>(clientp);
+    if (flag && flag->load(std::memory_order_relaxed)) {
+        return 1;
+    }
+    return 0;
+}
+
+} // namespace
+#endif // RADIUM_HAS_LIBCURL
+
+Result<HttpResponseMeta> HttpClient::PerformImpersonatedGet(
+    const std::string& initial_url,
+    const std::map<std::string, std::string>& headers,
+    const std::string& profile,
+    std::optional<uint64_t> range_start,
+    std::optional<uint64_t> range_end,
+    int timeout_ms,
+    bool allow_loopback_redirect,
+    std::atomic<bool>& cancel_flag,
+    HeaderCallback on_headers,
+    std::function<bool(const uint8_t* data, size_t len)> on_chunk,
+    const HttpNetworkOptions& net_opts) {
+#ifndef RADIUM_HAS_LIBCURL
+    (void)profile;
+    return PerformGet(
+        initial_url, headers, range_start, range_end, timeout_ms,
+        allow_loopback_redirect, cancel_flag, std::move(on_headers), std::move(on_chunk), net_opts);
+#else
+    std::string current_url = initial_url;
+    std::map<std::string, std::string> current_headers = headers;
+    std::string active_method = (net_opts.http_method == "POST" || !net_opts.post_body.empty()) ? "POST" : "GET";
+    std::string active_post_body = net_opts.post_body;
+    std::string active_post_type = net_opts.post_content_type;
+    ParsedUrl initial_pu;
+    bool started_on_public_host = false;
+
+    if (!net_opts.doh_url.empty()) {
+        auto doh_res = ValidateDohUrl(net_opts.doh_url, allow_loopback_redirect);
+        if (!doh_res.ok()) {
+            return Result<HttpResponseMeta>::Err(doh_res.error->code, doh_res.error->message);
+        }
+    }
+
+    for (int redirect_hop = 0; redirect_hop <= 10; ++redirect_hop) {
+        if (cancel_flag.load()) {
+            return Result<HttpResponseMeta>::Err("ERR_CANCELED", "Transfer canceled");
+        }
+
+        auto parsed_res = ParseUrl(current_url);
+        if (!parsed_res.ok()) {
+            return Result<HttpResponseMeta>::Err(parsed_res.error->code, parsed_res.error->message);
+        }
+        ParsedUrl pu = *parsed_res.value;
+        bool host_is_private = pu.is_loopback_or_private;
+        if (!host_is_private) {
+            host_is_private = HttpClient::CheckHostResolvesToPrivate(pu.host);
+        }
+        if (!allow_loopback_redirect && host_is_private) {
+            return Result<HttpResponseMeta>::Err(
+                "ERR_NET_UNSAFE_HOST",
+                "Blocked fetch to loopback/private/internal address: " + current_url);
+        }
+        bool origin_changed = false;
+        if (redirect_hop == 0) {
+            initial_pu = pu;
+            started_on_public_host = !host_is_private;
+        } else {
+            if (started_on_public_host && host_is_private && !allow_loopback_redirect) {
+                return Result<HttpResponseMeta>::Err(
+                    "ERR_NET_UNSAFE_REDIRECT",
+                    "Blocked unsafe redirect from public host to loopback/private address: " + current_url);
+            }
+            origin_changed = (pu.scheme != initial_pu.scheme ||
+                              ToLower(pu.host) != ToLower(initial_pu.host) ||
+                              pu.port != initial_pu.port);
+            if (origin_changed) {
+                const bool same_party = SiteHandlers::SameParty(initial_url, current_url);
+                for (auto it = current_headers.begin(); it != current_headers.end();) {
+                    std::string kl = ToLower(it->first);
+                    const bool https_downgrade = (initial_pu.scheme == "https" && pu.scheme != "https");
+                    if (kl == "authorization" || kl == "proxy-authorization" ||
+                        (kl == "cookie" && (!same_party || https_downgrade))) {
+                        it = current_headers.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        }
+
+        CURL* curl = ImpersonationPool::Instance().Acquire();
+        if (!curl) {
+            return Result<HttpResponseMeta>::Err("ERR_NET_INIT", "Failed to initialize impersonation handle");
+        }
+
+        CurlTransferCtx ctx;
+        ctx.meta.final_url = current_url;
+        ctx.on_headers = on_headers;
+        ctx.on_chunk = on_chunk;
+        ctx.cancel_flag = &cancel_flag;
+
+        std::string active_prof = profile.empty() ? "chrome" : profile;
+        curl_easy_setopt(curl, CURLOPT_SHARE, ImpersonationPool::Instance().Share());
+        curl_easy_setopt(curl, CURLOPT_URL, current_url.c_str());
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION,
+                         range_start.has_value() ? CURL_HTTP_VERSION_1_1 : CURL_HTTP_VERSION_2TLS);
+        curl_easy_setopt(curl, CURLOPT_PIPEWAIT, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_ENABLE_ALPN, 1L);
+        curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+        curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 32L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+        curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
+        curl_easy_setopt(curl, CURLOPT_SSL_CTX_FUNCTION, &ConfigureBrowserSslCtx);
+        curl_easy_setopt(curl, CURLOPT_SSL_CTX_DATA, &active_prof);
+
+        if (net_opts.enable_decompression && !range_start.has_value()) {
+            curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+        }
+
+        long connect_ms = std::clamp(timeout_ms, 5000, 30000);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, connect_ms);
+        long low_speed_sec = std::max<long>(5L, static_cast<long>((timeout_ms + 999) / 1000));
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, low_speed_sec);
+
+        if (!net_opts.bind_interface_ip.empty() && !pu.is_loopback_or_private) {
+            curl_easy_setopt(curl, CURLOPT_INTERFACE, net_opts.bind_interface_ip.c_str());
+        }
+        if (!net_opts.doh_url.empty()) {
+            curl_easy_setopt(curl, CURLOPT_DOH_URL, net_opts.doh_url.c_str());
+        }
+        std::string pac_resolved_proxy;
+        if (net_opts.proxy_mode == "manual" && !net_opts.proxy_server.empty()) {
+            curl_easy_setopt(curl, CURLOPT_PROXY, net_opts.proxy_server.c_str());
+            if (!net_opts.proxy_bypass.empty()) {
+                curl_easy_setopt(curl, CURLOPT_NOPROXY, net_opts.proxy_bypass.c_str());
+            }
+            if (!net_opts.proxy_username.empty()) {
+                curl_easy_setopt(curl, CURLOPT_PROXYUSERNAME, net_opts.proxy_username.c_str());
+                curl_easy_setopt(curl, CURLOPT_PROXYPASSWORD, net_opts.proxy_password.c_str());
+            }
+        } else if (net_opts.proxy_mode == "direct") {
+            curl_easy_setopt(curl, CURLOPT_PROXY, "");
+        } else if (!net_opts.pac_url.empty()) {
+#ifdef _WIN32
+            pac_resolved_proxy = ResolvePacProxyForUrl(nullptr, current_url, net_opts.pac_url);
+            if (!pac_resolved_proxy.empty()) {
+                curl_easy_setopt(curl, CURLOPT_PROXY, pac_resolved_proxy.c_str());
+            }
+#endif
+        }
+        if (!net_opts.server_auth_username.empty() && !origin_changed) {
+            curl_easy_setopt(curl, CURLOPT_USERNAME, net_opts.server_auth_username.c_str());
+            curl_easy_setopt(curl, CURLOPT_PASSWORD, net_opts.server_auth_password.c_str());
+            curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_ANY);
+        }
+        if (range_start.has_value()) {
+            std::string range_spec = std::to_string(*range_start) + "-";
+            if (range_end.has_value()) {
+                range_spec += std::to_string(*range_end);
+            }
+            curl_easy_setopt(curl, CURLOPT_RANGE, range_spec.c_str());
+        }
+        if (active_method == "POST") {
+            curl_easy_setopt(curl, CURLOPT_POST, 1L);
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, active_post_body.data());
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(active_post_body.size()));
+        }
+
+        struct curl_slist* hdr_list = nullptr;
+        auto req_headers = SiteHandlers::BuildBrowserImpersonationHeaders(active_prof, current_headers);
+        if (active_method == "POST" && !active_post_type.empty()) {
+            req_headers["Content-Type"] = active_post_type;
+        }
+        for (const auto& [k, v] : req_headers) {
+            if (k.find('\r') != std::string::npos || k.find('\n') != std::string::npos ||
+                v.find('\r') != std::string::npos || v.find('\n') != std::string::npos) {
+                continue; // Prevent CRLF header injection
+            }
+            std::string kv = k + ": " + v;
+            hdr_list = curl_slist_append(hdr_list, kv.c_str());
+        }
+        if (hdr_list) {
+            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdr_list);
+        }
+
+        curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, &CurlHeaderCallback);
+        curl_easy_setopt(curl, CURLOPT_HEADERDATA, &ctx);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, &CurlWriteCallback);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, &CurlXferInfoCallback);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &cancel_flag);
+
+        CURLcode res = curl_easy_perform(curl);
+        if (hdr_list) curl_slist_free_all(hdr_list);
+        ImpersonationPool::Instance().Release(curl);
+
+        if (ctx.is_redirect) {
+            auto loc_it = ctx.meta.raw_headers.find("location");
+            if (loc_it == ctx.meta.raw_headers.end() || loc_it->second.empty()) {
+                return Result<HttpResponseMeta>::Err("ERR_HTTP_REDIRECT_NO_LOCATION", "Redirect missing Location header");
+            }
+            if (ctx.meta.status_code == 301 || ctx.meta.status_code == 302 || ctx.meta.status_code == 303) {
+                active_method = "GET";
+                active_post_body.clear();
+                active_post_type.clear();
+            }
+            current_url = ResolveRedirectTarget(pu, loc_it->second);
+            continue;
+        }
+
+        if (ctx.stopped_success) {
+            return Result<HttpResponseMeta>::Ok(std::move(ctx.meta));
+        }
+        if (ctx.aborted_by_cb) {
+            if (ctx.meta.status_code >= 400) {
+                return MapHttpStatusToError(ctx.meta);
+            }
+            return Result<HttpResponseMeta>::Err("ERR_HTTP_ABORTED", "Transfer aborted after headers");
+        }
+        if (ctx.consumer_aborted) {
+            return Result<HttpResponseMeta>::Err("ERR_CONSUMER_ABORTED", "Body consumer aborted transfer");
+        }
+        if (cancel_flag.load()) {
+            return Result<HttpResponseMeta>::Err("ERR_CANCELED", "Transfer canceled");
+        }
+        if (res != CURLE_OK) {
+            const char* err_str = curl_easy_strerror(res);
+            if (res == CURLE_OPERATION_TIMEDOUT) {
+                return Result<HttpResponseMeta>::Err("ERR_NET_TIMEOUT", err_str, true, true);
+            }
+            if (res == CURLE_COULDNT_RESOLVE_HOST) {
+                return Result<HttpResponseMeta>::Err("ERR_NET_DNS_FAILED", err_str, true, true);
+            }
+            if (res == CURLE_SSL_CONNECT_ERROR || res == CURLE_PEER_FAILED_VERIFICATION) {
+                return Result<HttpResponseMeta>::Err("ERR_NET_TLS_FAILED", err_str, false, true);
+            }
+            return Result<HttpResponseMeta>::Err("ERR_NET_CONNECTION_RESET", err_str, true, true);
+        }
+        if (ctx.meta.status_code >= 400) {
+            return MapHttpStatusToError(ctx.meta);
+        }
+        if (ctx.meta.has_content_length && !ctx.meta.is_chunked &&
+            ctx.bytes_delivered < ctx.meta.content_length &&
+            !net_opts.enable_decompression) {
+            return Result<HttpResponseMeta>::Err("ERR_NET_CONNECTION_RESET", "Premature EOF before Content-Length", true, true);
+        }
+        return Result<HttpResponseMeta>::Ok(std::move(ctx.meta));
+    }
+
+    return Result<HttpResponseMeta>::Err("ERR_HTTP_TOO_MANY_REDIRECTS", "Exceeded 10 redirects");
+#endif
+}
+
+std::vector<std::string> HttpClient::ParseDohJsonAnswerIps(std::string_view json_body) {
+    std::vector<std::string> v6_ips;
+    std::vector<std::string> v4_ips;
+    try {
+        auto root = radium::json::Parse(std::string(json_body));
+        if (!root.is_object()) return {};
+        const auto& answers = root["Answer"];
+        if (!answers.is_array()) return {};
+        for (const auto& rec : answers.as_array()) {
+            if (!rec.is_object()) continue;
+            const int64_t rtype = rec["type"].as_int64(0);
+            const std::string data = rec["data"].as_string();
+            if (data.empty()) continue;
+            if (rtype == 28) {
+                auto pu = ParseUrl("https://[" + data + "]/");
+                if (pu.ok() && !pu.value->is_loopback_or_private) {
+                    v6_ips.push_back(data);
+                }
+            } else if (rtype == 1) {
+                auto pu = ParseUrl("https://" + data + "/");
+                if (pu.ok() && !pu.value->is_loopback_or_private) {
+                    v4_ips.push_back(data);
+                }
+            }
+        }
+    } catch (...) {
+        return {};
+    }
+    // Happy Eyeballs (RFC 8305) interleaving: IPv6 first, alternating with IPv4
+    std::vector<std::string> ordered;
+    ordered.reserve(v6_ips.size() + v4_ips.size());
+    const size_t n = std::max(v6_ips.size(), v4_ips.size());
+    for (size_t i = 0; i < n; ++i) {
+        if (i < v6_ips.size()) ordered.push_back(std::move(v6_ips[i]));
+        if (i < v4_ips.size()) ordered.push_back(std::move(v4_ips[i]));
+    }
+    return ordered;
+}
+
+Result<std::vector<std::string>> HttpClient::ResolveHostViaDoH(
+    const std::string& host,
+    const std::string& doh_url,
+    int timeout_ms) {
+    if (host.empty() || doh_url.empty()) {
+        return Result<std::vector<std::string>>::Err("ERR_DOH_INVALID_INPUT", "Host or DoH URL is empty");
+    }
+    auto parsed_doh = ParseUrl(doh_url);
+    if (!parsed_doh.ok() || parsed_doh.value->scheme != "https" || parsed_doh.value->is_loopback_or_private) {
+        return Result<std::vector<std::string>>::Err(
+            "ERR_DOH_UNSAFE_ENDPOINT",
+            "DoH endpoint must be a public HTTPS URL");
+    }
+    std::vector<std::string> merged;
+    std::atomic<bool> cancel_flag{false};
+    for (const char* qtype : {"AAAA", "A"}) {
+        std::string query_url = doh_url + (doh_url.find('?') == std::string::npos ? "?" : "&") +
+                                "name=" + host + "&type=" + qtype;
+        std::string body;
+        std::map<std::string, std::string> hdrs{{"Accept", "application/dns-json"}};
+        auto res = PerformGet(
+            query_url, hdrs, std::nullopt, std::nullopt, timeout_ms, false, cancel_flag,
+            [](const HttpResponseMeta& m) { return m.status_code == 200; },
+            [&](const uint8_t* d, size_t len) {
+                if (body.size() + len > 65536) return false;
+                body.append(reinterpret_cast<const char*>(d), len);
+                return true;
+            });
+        if (res.ok()) {
+            auto ips = ParseDohJsonAnswerIps(body);
+            merged.insert(merged.end(), ips.begin(), ips.end());
+        }
+    }
+    if (merged.empty()) {
+        return Result<std::vector<std::string>>::Err("ERR_DOH_NO_RECORDS", "No public A/AAAA records returned by DoH");
+    }
+    return Result<std::vector<std::string>>::Ok(std::move(merged));
 }
 
 } // namespace radium::brisk

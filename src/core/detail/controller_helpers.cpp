@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "core/detail/controller_helpers.hpp"
 #include "brisk_engine/http_client.hpp"
+#include "common/path_sanitizer.hpp"
+#include "common/types.hpp"
 #include "domain/validation.hpp"
+#include "engine_stream/video_extractor.hpp"
 
 #include <cctype>
 #include <chrono>
@@ -135,6 +138,24 @@ bool IsTimeInScheduledWindow(const std::string& cur, const std::string& start, c
 
 bool HasScheduleWindowElapsed(const std::string& cur, const std::string& start, const std::string& stop) {
     return radium::domain::HasScheduleWindowElapsed(cur, start, stop);
+}
+
+bool IsYouTubeOrSiteVideoTask(const radium::TaskModel& task) {
+    const bool is_direct_manifest = (task.url.find(".m3u8") != std::string::npos ||
+                                     task.url.find(".mpd") != std::string::npos);
+    const auto& body = task.stream_options.cached_manifest_body;
+    return task.url.find("youtube.com") != std::string::npos ||
+           task.url.find("youtu.be") != std::string::npos ||
+           task.url.find("googlevideo.com") != std::string::npos ||
+           task.page_url.find("youtube.com") != std::string::npos ||
+           task.page_url.find("youtu.be") != std::string::npos ||
+           body.find("\"radiumType\":\"YOUTUBE_STREAM\"") != std::string::npos ||
+           body.find("\"radiumType\":\"SITE_EXTRACTION\"") != std::string::npos ||
+           body.find("\"fluxType\":\"YOUTUBE_STREAM\"") != std::string::npos ||
+           body.find("\"fluxType\": \"YOUTUBE_STREAM\"") != std::string::npos ||
+           (!is_direct_manifest &&
+            (radium::PathSanitizer::IsWebpageWatchUrl(task.url) ||
+             radium::engine_stream::VideoExtractionManager::IsSupportedVideoSiteUrl(task.url)));
 }
 
 } // namespace radium::detail

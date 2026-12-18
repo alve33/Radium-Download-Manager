@@ -3,6 +3,7 @@
 #include "core/detail/controller_helpers.hpp"
 #include "brisk_engine/http_client.hpp"
 #include "engine_stream/video_extractor.hpp"
+#include "engine_stream/youtube_stream_prewarmer.hpp"
 #include "mega/mega_engine.h"
 #include "mega/mega_url_parser.h"
 
@@ -50,17 +51,7 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
     }
 
     std::string task_type_str = TaskTypeToString(local_task.task_type);
-    bool is_direct_manifest = (local_task.url.find(".m3u8") != std::string::npos ||
-                               local_task.url.find(".mpd") != std::string::npos);
-    bool is_youtube_task = (local_task.url.find("youtube.com") != std::string::npos ||
-                            local_task.url.find("youtu.be") != std::string::npos ||
-                            local_task.page_url.find("youtube.com") != std::string::npos ||
-                            local_task.page_url.find("youtu.be") != std::string::npos ||
-                            local_task.stream_options.cached_manifest_body.find("\"radiumType\":\"YOUTUBE_STREAM\"") != std::string::npos ||
-                            local_task.stream_options.cached_manifest_body.find("\"radiumType\":\"SITE_EXTRACTION\"") != std::string::npos ||
-                            local_task.stream_options.cached_manifest_body.find("\"fluxType\":\"YOUTUBE_STREAM\"") != std::string::npos ||
-                            local_task.stream_options.cached_manifest_body.find("\"fluxType\": \"YOUTUBE_STREAM\"") != std::string::npos ||
-                            (!is_direct_manifest && engine_stream::VideoExtractionManager::IsSupportedVideoSiteUrl(local_task.url)));
+    bool is_youtube_task = IsYouTubeOrSiteVideoTask(local_task);
     if (is_youtube_task) {
         task_type_str = "YOUTUBE_EXTRACTION";
     }
@@ -569,46 +560,7 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
                 }
             }
         } else {
-        brisk::EngineConfig ecfg;
-        ecfg.stall_timeout_ms = stall_timeout_ms;
-        ecfg.min_split_bytes = min_split_bytes;
-        ecfg.allow_loopback_redirect = m_cfg.allow_loopback;
-
-        // Snapshot network & proxy settings under lock
-        std::string p_mode, p_serv, p_by, p_user, p_pass_enc, s_user, s_pass_enc;
-        {
-            std::lock_guard<std::mutex> lk(m_mutex);
-            p_mode = m_settings.proxy_mode;
-            p_serv = m_settings.proxy_server;
-            p_by = m_settings.proxy_bypass;
-            p_user = m_settings.proxy_username;
-            p_pass_enc = m_settings.proxy_password_encrypted;
-            s_user = m_settings.server_auth_username;
-            s_pass_enc = m_settings.server_auth_password_encrypted;
-            ecfg.net_opts.identity_presets = m_settings.identity_presets;
-            ecfg.net_opts.enable_bot_check_fallback = m_settings.enable_bot_check_fallback;
-        }
-
-        ecfg.net_opts.http_method = local_task.http_method;
-        ecfg.net_opts.post_body = local_task.post_body;
-        ecfg.net_opts.post_content_type = local_task.post_content_type;
-
-        ecfg.net_opts.proxy_mode = p_mode;
-        ecfg.net_opts.proxy_server = p_serv;
-        ecfg.net_opts.proxy_bypass = p_by;
-        ecfg.net_opts.proxy_username = p_user;
-        if (!p_pass_enc.empty()) {
-            auto raw = HexStrToBytes(p_pass_enc);
-            auto unp = CryptoUtils::UnprotectSecret(raw);
-            if (unp.ok()) ecfg.net_opts.proxy_password = *unp.value;
-        }
-        ecfg.net_opts.server_auth_username = s_user;
-        if (!s_pass_enc.empty()) {
-            auto raw = HexStrToBytes(s_pass_enc);
-            auto unp = CryptoUtils::UnprotectSecret(raw);
-            if (unp.ok()) ecfg.net_opts.server_auth_password = *unp.value;
-        }
-        ecfg.net_opts.enable_integrated_auth = true;
+        brisk::EngineConfig ecfg = BuildHttpEngineConfig(local_task, stall_timeout_ms, min_split_bytes);
 
         std::vector<std::string> urls_to_try;
         urls_to_try.push_back(local_task.url);
@@ -627,21 +579,25 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
             const std::string& candidate_url = urls_to_try[uidx];
             if (uidx != start_idx) {
                 RADIUM_LOG_INFO("Controller", "Attempting alternate mirror (" + std::to_string(uidx) + "): " + candidate_url);
+                // Strip auth_headers when probing/failing over to an alternate mirror origin.
+                const std::map<std::string, std::string> empty_auth;
                 auto probe_res = brisk::HttpClient::ProbeResource(
-                    candidate_url, local_task.headers, local_task.auth_headers, ecfg.net_opts, m_cfg.allow_loopback);
+                    candidate_url, local_task.headers, empty_auth, ecfg.net_opts, m_cfg.allow_loopback);
                 if (probe_res.ok()) {
-                    if (local_task.total_bytes > 0 && probe_res.value->has_content_length && probe_res.value->content_length > 0) {
-                        if (probe_res.value->content_length != local_task.total_bytes) {
-                            RADIUM_LOG_WARN("Controller", "Mirror Content-Length mismatch (" +
-                                             std::to_string(probe_res.value->content_length) + " vs " +
-                                             std::to_string(local_task.total_bytes) + "). Skipping mirror: " + candidate_url);
-                            continue;
-                        }
+                    const uint64_t mirror_total = probe_res.value->has_range_total
+                        ? probe_res.value->range_total
+                        : (probe_res.value->has_content_length ? probe_res.value->content_length : 0);
+                    if (local_task.total_bytes > 0 && mirror_total > 0 && mirror_total != local_task.total_bytes) {
+                        RADIUM_LOG_WARN("Controller", "Mirror size mismatch (" +
+                                         std::to_string(mirror_total) + " vs " +
+                                         std::to_string(local_task.total_bytes) + "). Skipping mirror: " + candidate_url);
+                        continue;
                     }
                 } else {
                     RADIUM_LOG_WARN("Controller", "Mirror probe failed: " + candidate_url + " (" + probe_res.error->message + ")");
                     continue;
                 }
+                local_task.auth_headers.clear();
                 local_task.url = candidate_url;
                 local_task.current_url_index = static_cast<uint32_t>(uidx);
                 std::optional<TaskModel> mirror_save;
@@ -691,7 +647,7 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
                             if (!ep.part_path.empty()) t.part_path = ep.part_path;
                             if (!ep.etag.empty()) t.etag = ep.etag;
                             if (!ep.last_modified.empty()) t.last_modified = ep.last_modified;
-                            t.segments = ep.segments;
+                            t.segments = !ep.durable_segments.empty() ? ep.durable_segments : ep.segments;
                             m_dirty_progress_ids.insert(task_id);
                             m_progress_gen.fetch_add(1, std::memory_order_release);
                             if (state_changed) {
@@ -818,74 +774,7 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
     }
 
     if (local_task.state == TaskState::kCompleted) {
-        // Post-Download Antivirus Scan (outside m_mutex to avoid locking controller for up to 30s)
-        bool av_strict_mode = false;
-        {
-            std::lock_guard<std::mutex> lk(m_mutex);
-            av_strict_mode = m_settings.av_strict_mode;
-        }
-        bool av_available = m_cfg.av_available_override ? m_cfg.av_available_override() : security::AntivirusScanner::IsWindowsDefenderAvailable();
-        if (av_available) {
-            std::filesystem::path final_p = std::filesystem::path(local_task.save_dir) / local_task.file_name;
-            std::error_code ec;
-            if (std::filesystem::exists(final_p, ec)) {
-                // Update state to kFinalizing during scan so UI and IPC reflect that post-processing is running
-                {
-                    std::lock_guard<std::mutex> lock(m_mutex);
-                    auto it = m_tasks.find(task_id);
-                    if (it != m_tasks.end() && !m_deleted_tasks.count(task_id)) {
-                        it->second.state = TaskState::kFinalizing;
-                        it->second.status_detail = "Finalizing output (Antivirus scan in progress)...";
-                        m_metadata_gen.fetch_add(1, std::memory_order_release);
-                    }
-                }
-                auto scan_res = m_cfg.av_scan_override ? m_cfg.av_scan_override(final_p) : security::AntivirusScanner::ScanWithDefender(final_p);
-                if (scan_res.ok()) {
-                    if (scan_res.value->status == security::ScanStatus::kThreatDetected) {
-                        local_task.state = TaskState::kFailed;
-                        local_task.status_detail = "Threat detected by Antivirus (" + scan_res.value->scanner_name + ")";
-                        local_task.error_code = "ERR_THREAT_DETECTED";
-                        local_task.error_message = "A security threat was detected in the downloaded file.";
-                        RADIUM_LOG_WARN("Controller", "Antivirus threat detected: " + final_p.string());
-                        std::error_code rm_ec;
-                        std::filesystem::remove(final_p, rm_ec);
-                    } else if (scan_res.value->status == security::ScanStatus::kClean) {
-                        local_task.state = TaskState::kCompleted;
-                        local_task.status_detail = "Completed (Antivirus Clean)";
-                    } else if (scan_res.value->status == security::ScanStatus::kScannerError) {
-                        if (av_strict_mode) {
-                            local_task.state = TaskState::kFailed;
-                            local_task.error_code = "ERR_AV_SCAN_FAILED";
-                            local_task.error_message = "Antivirus scanner failed in strict mode";
-                            local_task.status_detail = "Failed: Antivirus scanner error (Strict mode)";
-                        } else {
-                            local_task.status_detail = "Completed (Antivirus Scan Failed)";
-                        }
-                    } else {
-                        local_task.state = TaskState::kCompleted;
-                        local_task.status_detail = "Completed (Antivirus Skipped)";
-                    }
-                } else {
-                    if (av_strict_mode) {
-                        local_task.state = TaskState::kFailed;
-                        local_task.error_code = "ERR_AV_SCAN_FAILED";
-                        local_task.error_message = "Antivirus scanner error: " + scan_res.error->message;
-                        local_task.status_detail = "Failed: Antivirus scan error (Strict mode)";
-                    } else {
-                        local_task.status_detail = "Completed (Antivirus Scan Error: " + scan_res.error->message + ")";
-                    }
-                }
-            }
-        } else {
-            if (av_strict_mode) {
-                local_task.state = TaskState::kFailed;
-                local_task.error_code = "ERR_AV_UNAVAILABLE";
-                local_task.error_message = "Antivirus scanner is unavailable in strict mode";
-                local_task.status_detail = "Failed: Antivirus scanner unavailable (Strict mode)";
-            } else {
-                local_task.status_detail = "Completed (Not Scanned - Scanner Unavailable)";
-            }
-        }
+        FinalizeAndScanCompletedTask(task_id, local_task);
     }
 
     // BUG-007 Fix: Granular merge under m_mutex without resurrecting deleted tasks
@@ -947,6 +836,7 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
                     (t.error_code == "ERR_HTTP_403_EXPIRED_OR_AUTH" ||
                      t.error_code == "ERR_HTTP_AUTH_CHALLENGE" ||
                      t.error_code == "ERR_LINK_EXPIRED" ||
+                     t.error_code == "ERR_HTTP_410_GONE" ||
                      (t.error_code == "ERR_HTTP_404_NOT_FOUND" && IsExpiringSiteUrl(t.url)))) {
                     t.waits_for_address = true;
                 }
@@ -984,6 +874,39 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
         ProcessQueueLocked();
     }
     if (should_persist) {
+        // Automatic mid-download expired stream relink via YouTubeStreamPrewarmer
+        bool auto_relinked = false;
+        if (to_save.state == TaskState::kFailed && to_save.waits_for_address &&
+            !to_save.page_url.empty() && to_save.retry_count < 2 &&
+            (to_save.page_url.find("youtube.com") != std::string::npos ||
+             to_save.page_url.find("youtu.be") != std::string::npos)) {
+            auto& prewarmer = stream::YouTubeStreamPrewarmer::Instance();
+            prewarmer.Invalidate(to_save.page_url);
+            prewarmer.PrewarmAsync("", to_save.page_url);
+            std::string fresh_v, fresh_a, fresh_res;
+            std::map<std::string, std::string> fresh_headers;
+            if (prewarmer.ResolveSync(
+                    "", to_save.page_url, to_save.stream_options.video_filter,
+                    fresh_v, fresh_a, fresh_res, nullptr, &fresh_headers, nullptr,
+                    std::chrono::milliseconds(5000)) &&
+                !fresh_v.empty() && fresh_v != to_save.url) {
+                RADIUM_LOG_INFO("TaskWorker", "Auto-relinking expired stream URL for task " + task_id);
+                auto relink_res = RefreshTaskUrl(task_id, fresh_v, fresh_headers, {});
+                if (relink_res.ok()) {
+                    auto_relinked = true;
+                    std::lock_guard<std::mutex> lk(m_mutex);
+                    if (auto it = m_tasks.find(task_id); it != m_tasks.end()) {
+                        it->second.retry_count = to_save.retry_count + 1;
+                    }
+                }
+            }
+        }
+        if (auto_relinked) {
+            ctrl->finished.store(true);
+            m_cv.notify_all();
+            return;
+        }
+
         auto persist_res = m_store.UpsertTask(to_save);
         if (notify && persist_res.ok()) {
             callback(TaskNotification{task_id, to_save.file_name,
@@ -997,14 +920,46 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
             to_save.state == TaskState::kCompleted,
             to_save.error_message);
 
+        bool schedule_torrent_cleanup = false;
         if (to_save.state == TaskState::kCompleted) {
-            std::filesystem::path final_p = std::filesystem::path(to_save.save_dir) / to_save.file_name;
+            const std::filesystem::path save_dir_p = PathSanitizer::Utf8ToPath(to_save.save_dir);
+            const std::filesystem::path final_p = save_dir_p / PathSanitizer::Utf8ToPath(to_save.file_name);
             bool motw_enabled = true;
             {
                 std::lock_guard<std::mutex> lk(m_mutex);
                 motw_enabled = m_settings.mark_of_the_web;
             }
-            platform::WindowsIntegrations::WriteZoneIdentifier(final_p, to_save.url, to_save.page_url, motw_enabled);
+            if (to_save.task_type == TaskType::kTorrent) {
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(final_p, ec)) {
+                    platform::WindowsIntegrations::WriteZoneIdentifier(final_p, to_save.url, to_save.page_url, motw_enabled);
+                } else if (!to_save.torrent_file_paths.empty()) {
+                    std::vector<std::filesystem::path> tagged;
+                    auto tag_if_regular = [&](const std::filesystem::path& cand) {
+                        std::error_code f_ec;
+                        if (!std::filesystem::is_regular_file(cand, f_ec)) return;
+                        for (const auto& prev : tagged) {
+                            if (PathSanitizer::PathsEquivalent(prev, cand)) return;
+                        }
+                        tagged.push_back(cand);
+                        platform::WindowsIntegrations::WriteZoneIdentifier(cand, to_save.url, to_save.page_url, motw_enabled);
+                    };
+                    for (size_t i = 0; i < to_save.torrent_file_paths.size(); ++i) {
+                        if (i < to_save.torrent_file_selection.size() && to_save.torrent_file_selection[i] == 0) {
+                            continue;
+                        }
+                        const std::filesystem::path rel = PathSanitizer::Utf8ToPath(to_save.torrent_file_paths[i]);
+                        if (rel.empty()) continue;
+                        tag_if_regular(save_dir_p / rel);
+                        if (!to_save.file_name.empty()) {
+                            tag_if_regular(final_p / rel);
+                        }
+                    }
+                }
+                schedule_torrent_cleanup = true;
+            } else {
+                platform::WindowsIntegrations::WriteZoneIdentifier(final_p, to_save.url, to_save.page_url, motw_enabled);
+            }
             if (to_save.post_action != PostCompletionAction::kNone) {
                 platform::WindowsIntegrations::ExecutePostCompletionAction(to_save.post_action, final_p);
             }
@@ -1013,6 +968,517 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
 
     ctrl->finished.store(true);
     m_cv.notify_all();
+    if (to_save.state == TaskState::kCompleted && to_save.task_type == TaskType::kTorrent) {
+        ScheduleTorrentLeftoverCleanup(task_id, m_cfg.torrent_cleanup_initial_delay_ms);
+    }
+}
+
+void DownloadController::FinalizeAndScanCompletedTask(const std::string& task_id, TaskModel& local_task) {
+    // Post-Download Antivirus Scan (outside m_mutex to avoid locking controller for up to 30s)
+    bool av_strict_mode = false;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        av_strict_mode = m_settings.av_strict_mode;
+    }
+    bool av_available = m_cfg.av_available_override ? m_cfg.av_available_override() : security::AntivirusScanner::IsWindowsDefenderAvailable();
+    if (av_available) {
+        std::filesystem::path final_p = std::filesystem::path(local_task.save_dir) / local_task.file_name;
+        std::error_code ec;
+        if (std::filesystem::exists(final_p, ec)) {
+            // Update state to kFinalizing during scan so UI and IPC reflect that post-processing is running
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                auto it = m_tasks.find(task_id);
+                if (it != m_tasks.end() && !m_deleted_tasks.count(task_id)) {
+                    it->second.state = TaskState::kFinalizing;
+                    it->second.status_detail = "Finalizing output (Antivirus scan in progress)...";
+                    m_metadata_gen.fetch_add(1, std::memory_order_release);
+                }
+            }
+            auto scan_res = m_cfg.av_scan_override ? m_cfg.av_scan_override(final_p) : security::AntivirusScanner::ScanWithDefender(final_p);
+            if (scan_res.ok()) {
+                if (scan_res.value->status == security::ScanStatus::kThreatDetected) {
+                    local_task.state = TaskState::kFailed;
+                    local_task.status_detail = "Threat detected by Antivirus (" + scan_res.value->scanner_name + ")";
+                    local_task.error_code = "ERR_THREAT_DETECTED";
+                    local_task.error_message = "A security threat was detected in the downloaded file.";
+                    RADIUM_LOG_WARN("Controller", "Antivirus threat detected: " + final_p.string());
+                    std::error_code rm_ec;
+                    std::filesystem::remove(final_p, rm_ec);
+                } else if (scan_res.value->status == security::ScanStatus::kClean) {
+                    local_task.state = TaskState::kCompleted;
+                    local_task.status_detail = "Completed (Antivirus Clean)";
+                } else if (scan_res.value->status == security::ScanStatus::kScannerError) {
+                    if (av_strict_mode) {
+                        local_task.state = TaskState::kFailed;
+                        local_task.error_code = "ERR_AV_SCAN_FAILED";
+                        local_task.error_message = "Antivirus scanner failed in strict mode";
+                        local_task.status_detail = "Failed: Antivirus scanner error (Strict mode)";
+                    } else {
+                        local_task.status_detail = "Completed (Antivirus Scan Failed)";
+                    }
+                } else {
+                    local_task.state = TaskState::kCompleted;
+                    local_task.status_detail = "Completed (Antivirus Skipped)";
+                }
+            } else {
+                if (av_strict_mode) {
+                    local_task.state = TaskState::kFailed;
+                    local_task.error_code = "ERR_AV_SCAN_FAILED";
+                    local_task.error_message = "Antivirus scanner error: " + scan_res.error->message;
+                    local_task.status_detail = "Failed: Antivirus scan error (Strict mode)";
+                } else {
+                    local_task.status_detail = "Completed (Antivirus Scan Error: " + scan_res.error->message + ")";
+                }
+            }
+        }
+    } else {
+        if (av_strict_mode) {
+            local_task.state = TaskState::kFailed;
+            local_task.error_code = "ERR_AV_UNAVAILABLE";
+            local_task.error_message = "Antivirus scanner is unavailable in strict mode";
+            local_task.status_detail = "Failed: Antivirus scanner unavailable (Strict mode)";
+        } else {
+            local_task.status_detail = "Completed (Not Scanned - Scanner Unavailable)";
+        }
+    }
+}
+
+namespace {
+
+std::string ToLowerAsciiStr(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return out;
+}
+
+std::string TrimWhitespaceAscii(std::string_view s) {
+    size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
+        --end;
+    }
+    return std::string(s.substr(start, end - start));
+}
+
+bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+#ifdef _WIN32
+bool IsTransientWin32FileError(DWORD err) {
+    return err == ERROR_SHARING_VIOLATION ||
+           err == ERROR_LOCK_VIOLATION ||
+           err == ERROR_ACCESS_DENIED ||
+           err == ERROR_USER_MAPPED_FILE ||
+           err == ERROR_DELETE_PENDING ||
+           err == ERROR_BUSY;
+}
+#endif
+
+} // namespace
+
+bool DownloadController::IsTorrentLeftoverZoneIdentifier(std::string_view ads_content, const TaskModel& task) {
+    bool has_zone_transfer = false;
+    std::string host_url;
+    size_t pos = 0;
+    while (pos < ads_content.size()) {
+        size_t nl = ads_content.find('\n', pos);
+        if (nl == std::string_view::npos) nl = ads_content.size();
+        std::string line = TrimWhitespaceAscii(ads_content.substr(pos, nl - pos));
+        pos = (nl < ads_content.size()) ? (nl + 1) : ads_content.size();
+        if (line.empty()) continue;
+        if (EqualsIgnoreCaseAscii(line, "[ZoneTransfer]")) {
+            has_zone_transfer = true;
+            continue;
+        }
+        constexpr std::string_view kHostPrefix = "HostUrl=";
+        if (line.size() > kHostPrefix.size() &&
+            EqualsIgnoreCaseAscii(std::string_view(line).substr(0, kHostPrefix.size()), kHostPrefix)) {
+            host_url = TrimWhitespaceAscii(std::string_view(line).substr(kHostPrefix.size()));
+        }
+    }
+    if (!has_zone_transfer || host_url.empty()) {
+        return false;
+    }
+
+    if (!task.url.empty() && EqualsIgnoreCaseAscii(host_url, task.url)) {
+        return true;
+    }
+    if (!task.part_path.empty() && EqualsIgnoreCaseAscii(host_url, task.part_path)) {
+        return true;
+    }
+    if (task.task_type == TaskType::kTorrent) {
+        const std::string lower_host = ToLowerAsciiStr(host_url);
+        if (lower_host.rfind("magnet:", 0) == 0) {
+            return true;
+        }
+        constexpr std::string_view kTorrentExt = ".torrent";
+        if (lower_host.size() > kTorrentExt.size() &&
+            lower_host.compare(lower_host.size() - kTorrentExt.size(), kTorrentExt.size(), kTorrentExt) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void DownloadController::ScheduleTorrentLeftoverCleanup(const std::string& task_id, uint32_t delay_ms) {
+    if (task_id.empty()) return;
+    const auto not_before = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
+    {
+        std::lock_guard<std::mutex> clk(m_cleanup_mu);
+        if (m_cleanup_stopping) return;
+        for (auto& job : m_cleanup_queue) {
+            if (job.task_id == task_id) {
+                if (not_before < job.not_before) {
+                    job.not_before = not_before;
+                }
+                job.attempt = 0;
+                m_cleanup_cv.notify_all();
+                return;
+            }
+        }
+        m_cleanup_queue.push_back(TorrentCleanupJob{task_id, 0, not_before});
+    }
+    m_cleanup_cv.notify_all();
+}
+
+bool DownloadController::IsTorrentLeftoverCleanupIdle() const {
+    std::lock_guard<std::mutex> clk(m_cleanup_mu);
+    return !m_cleanup_in_flight && m_cleanup_queue.empty();
+}
+
+DownloadController::LeftoverCleanupOutcome DownloadController::ProcessTorrentLeftoverCleanup(
+    const std::string& task_id,
+    std::string* out_reason) {
+    auto set_reason = [&](const std::string& r) {
+        if (out_reason) *out_reason = r;
+    };
+
+    TaskModel task;
+    std::filesystem::path save_dir_p;
+    std::filesystem::path candidate;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_deleted_tasks.count(task_id)) {
+            set_reason("task deleted");
+            return LeftoverCleanupOutcome::kSkipped;
+        }
+        auto it = m_tasks.find(task_id);
+        if (it == m_tasks.end()) {
+            set_reason("task not found");
+            return LeftoverCleanupOutcome::kSkipped;
+        }
+        auto ait = m_active.find(task_id);
+        if (ait != m_active.end() && ait->second && !ait->second->finished.load()) {
+            set_reason("task worker still active");
+            return LeftoverCleanupOutcome::kRetryableError;
+        }
+
+        task = it->second;
+        if (task.task_type != TaskType::kTorrent || task.state != TaskState::kCompleted) {
+            set_reason("task is not a completed torrent");
+            return LeftoverCleanupOutcome::kSkipped;
+        }
+
+        const std::string detail_lower = ToLowerAsciiStr(task.status_detail);
+        if (detail_lower.find("seeding") != std::string::npos ||
+            detail_lower.find("checking") != std::string::npos ||
+            detail_lower.find("moving") != std::string::npos ||
+            detail_lower.find("finalizing") != std::string::npos ||
+            detail_lower.find("writing") != std::string::npos) {
+            set_reason("torrent is still seeding, checking, moving, or writing");
+            return LeftoverCleanupOutcome::kSkipped;
+        }
+
+        if (task.save_dir.empty() || task.file_name.empty()) {
+            set_reason("missing save_dir or file_name");
+            return LeftoverCleanupOutcome::kSkipped;
+        }
+        if (task.file_name.find('/') != std::string::npos || task.file_name.find('\\') != std::string::npos) {
+            set_reason("file_name contains path separators");
+            return LeftoverCleanupOutcome::kSkipped;
+        }
+
+        save_dir_p = PathSanitizer::Utf8ToPath(task.save_dir);
+        candidate = save_dir_p / PathSanitizer::Utf8ToPath(task.file_name);
+        if (!PathSanitizer::PathsEquivalent(candidate.parent_path(), save_dir_p)) {
+            set_reason("candidate escapes save_dir");
+            return LeftoverCleanupOutcome::kSkipped;
+        }
+
+        // Never delete a path reserved by another active, queued, or paused task
+        for (const auto& [other_id, other] : m_tasks) {
+            if (other_id == task_id || m_deleted_tasks.count(other_id)) continue;
+            bool other_active = core::DuplicateDetector::IsTaskReservingDestination(other.state);
+            if (!other_active) {
+                auto oait = m_active.find(other_id);
+                if (oait != m_active.end() && oait->second && !oait->second->finished.load()) {
+                    other_active = true;
+                }
+            }
+            if (!other_active) continue;
+
+            const std::filesystem::path other_save = PathSanitizer::Utf8ToPath(other.save_dir);
+            if (!other.save_dir.empty() && !other.file_name.empty()) {
+                if (PathSanitizer::PathsEquivalent(candidate, other_save / PathSanitizer::Utf8ToPath(other.file_name))) {
+                    set_reason("path reserved by another task");
+                    return LeftoverCleanupOutcome::kSkipped;
+                }
+            }
+            if (!other.url.empty() && PathSanitizer::PathsEquivalent(candidate, PathSanitizer::Utf8ToPath(other.url))) {
+                set_reason("path matches another task url");
+                return LeftoverCleanupOutcome::kSkipped;
+            }
+            if (!other.part_path.empty() && PathSanitizer::PathsEquivalent(candidate, PathSanitizer::Utf8ToPath(other.part_path))) {
+                set_reason("path matches another task part_path");
+                return LeftoverCleanupOutcome::kSkipped;
+            }
+            for (const auto& rel_str : other.torrent_file_paths) {
+                const std::filesystem::path rel = PathSanitizer::Utf8ToPath(rel_str);
+                if (rel.empty()) continue;
+                if (PathSanitizer::PathsEquivalent(candidate, other_save / rel) ||
+                    (!other.file_name.empty() &&
+                     PathSanitizer::PathsEquivalent(candidate, other_save / PathSanitizer::Utf8ToPath(other.file_name) / rel))) {
+                    set_reason("path matches another task torrent file");
+                    return LeftoverCleanupOutcome::kSkipped;
+                }
+            }
+        }
+    }
+
+    // All filesystem & engine checks run outside m_mutex
+    if (torrent::TorrentEngine::GetSwarmDetails(task_id).ok()) {
+        set_reason("torrent handle still active in engine");
+        return LeftoverCleanupOutcome::kSkipped;
+    }
+
+    if (task.total_bytes == 0) {
+        set_reason("torrent total_bytes is zero");
+        return LeftoverCleanupOutcome::kSkipped;
+    }
+
+    const std::wstring fname_w = candidate.filename().wstring();
+    if (fname_w.empty() || fname_w.front() == L'.') {
+        set_reason("candidate is empty or dotfile");
+        return LeftoverCleanupOutcome::kSkipped;
+    }
+    if (candidate.has_extension()) {
+        set_reason("candidate has a file extension");
+        return LeftoverCleanupOutcome::kSkipped;
+    }
+
+    if (!task.url.empty() && PathSanitizer::PathsEquivalent(candidate, PathSanitizer::Utf8ToPath(task.url))) {
+        set_reason("candidate matches task url");
+        return LeftoverCleanupOutcome::kSkipped;
+    }
+    if (!task.part_path.empty() && PathSanitizer::PathsEquivalent(candidate, PathSanitizer::Utf8ToPath(task.part_path))) {
+        set_reason("candidate matches task part_path");
+        return LeftoverCleanupOutcome::kSkipped;
+    }
+
+    for (const auto& rel_str : task.torrent_file_paths) {
+        const std::filesystem::path rel = PathSanitizer::Utf8ToPath(rel_str);
+        if (rel.empty()) continue;
+        if (PathSanitizer::PathsEquivalent(candidate, save_dir_p / rel) ||
+            PathSanitizer::PathsEquivalent(candidate, save_dir_p / PathSanitizer::Utf8ToPath(task.file_name) / rel)) {
+            set_reason("candidate is a listed torrent payload file");
+            return LeftoverCleanupOutcome::kSkipped;
+        }
+    }
+
+#ifdef _WIN32
+    const DWORD attrs = GetFileAttributesW(candidate.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            set_reason("candidate not found");
+            return LeftoverCleanupOutcome::kNotFound;
+        }
+        if (IsTransientWin32FileError(err)) {
+            set_reason("transient GetFileAttributesW error=" + std::to_string(err));
+            return LeftoverCleanupOutcome::kRetryableError;
+        }
+        set_reason("permanent GetFileAttributesW error=" + std::to_string(err));
+        return LeftoverCleanupOutcome::kPermanentError;
+    }
+    if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
+                  FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_OFFLINE)) != 0) {
+        set_reason("candidate is directory, reparse point, or special file");
+        return LeftoverCleanupOutcome::kSkipped;
+    }
+#else
+    std::error_code st_ec;
+    auto st = std::filesystem::symlink_status(candidate, st_ec);
+    if (st_ec) {
+        set_reason("symlink_status error: " + st_ec.message());
+        return LeftoverCleanupOutcome::kPermanentError;
+    }
+    if (!std::filesystem::exists(st)) {
+        set_reason("candidate not found");
+        return LeftoverCleanupOutcome::kNotFound;
+    }
+    if (!std::filesystem::is_regular_file(st)) {
+        set_reason("candidate is not a regular file");
+        return LeftoverCleanupOutcome::kSkipped;
+    }
+#endif
+
+    std::error_code sz_ec;
+    const uint64_t sz = std::filesystem::file_size(candidate, sz_ec);
+    if (sz_ec) {
+#ifdef _WIN32
+        const DWORD err = static_cast<DWORD>(sz_ec.value());
+        if (IsTransientWin32FileError(err)) {
+            set_reason("transient file_size error=" + std::to_string(err));
+            return LeftoverCleanupOutcome::kRetryableError;
+        }
+#endif
+        set_reason("file_size error: " + sz_ec.message());
+        return LeftoverCleanupOutcome::kPermanentError;
+    }
+    if (sz != 0) {
+        set_reason("candidate size is non-zero (" + std::to_string(sz) + " bytes)");
+        return LeftoverCleanupOutcome::kSkipped;
+    }
+
+    auto ads = platform::WindowsIntegrations::ReadZoneIdentifier(candidate);
+    if (!ads.has_value()) {
+        set_reason("missing or unreadable Zone.Identifier ADS");
+        return LeftoverCleanupOutcome::kSkipped;
+    }
+    if (!IsTorrentLeftoverZoneIdentifier(*ads, task)) {
+        set_reason("Zone.Identifier does not match torrent task");
+        return LeftoverCleanupOutcome::kSkipped;
+    }
+
+    // Re-verify size == 0 immediately prior to delete
+    std::error_code sz_ec2;
+    const uint64_t sz2 = std::filesystem::file_size(candidate, sz_ec2);
+    if (sz_ec2 || sz2 != 0) {
+        set_reason("candidate changed before deletion");
+        return LeftoverCleanupOutcome::kSkipped;
+    }
+
+#ifdef _WIN32
+    if (DeleteFileW(candidate.c_str())) {
+        RADIUM_LOG_INFO("TorrentCleanup",
+                        "Removed 0-byte extensionless torrent leftover task=" + task_id +
+                        " path=" + PathSanitizer::PathToUtf8(candidate));
+        set_reason("removed");
+        return LeftoverCleanupOutcome::kRemoved;
+    }
+    const DWORD del_err = GetLastError();
+    if (del_err == ERROR_FILE_NOT_FOUND || del_err == ERROR_PATH_NOT_FOUND) {
+        set_reason("candidate disappeared before deletion");
+        return LeftoverCleanupOutcome::kNotFound;
+    }
+    if (IsTransientWin32FileError(del_err)) {
+        RADIUM_LOG_WARN("TorrentCleanup",
+                        "Retryable delete failure task=" + task_id +
+                        " path=" + PathSanitizer::PathToUtf8(candidate) +
+                        " win32_err=" + std::to_string(del_err));
+        set_reason("transient DeleteFileW error=" + std::to_string(del_err));
+        return LeftoverCleanupOutcome::kRetryableError;
+    }
+    RADIUM_LOG_WARN("TorrentCleanup",
+                    "Permanent delete failure task=" + task_id +
+                    " path=" + PathSanitizer::PathToUtf8(candidate) +
+                    " win32_err=" + std::to_string(del_err));
+    set_reason("permanent DeleteFileW error=" + std::to_string(del_err));
+    return LeftoverCleanupOutcome::kPermanentError;
+#else
+    std::error_code rm_ec;
+    if (std::filesystem::remove(candidate, rm_ec)) {
+        RADIUM_LOG_INFO("TorrentCleanup",
+                        "Removed 0-byte extensionless torrent leftover task=" + task_id +
+                        " path=" + PathSanitizer::PathToUtf8(candidate));
+        set_reason("removed");
+        return LeftoverCleanupOutcome::kRemoved;
+    }
+    set_reason("remove failed: " + rm_ec.message());
+    return LeftoverCleanupOutcome::kPermanentError;
+#endif
+}
+
+void DownloadController::TorrentCleanupLoop() {
+    for (;;) {
+        TorrentCleanupJob job;
+        {
+            std::unique_lock<std::mutex> clk(m_cleanup_mu);
+            for (;;) {
+                if (m_cleanup_stopping) {
+                    return;
+                }
+                if (m_cleanup_queue.empty()) {
+                    m_cleanup_cv.wait(clk, [&]() {
+                        return m_cleanup_stopping || !m_cleanup_queue.empty();
+                    });
+                    continue;
+                }
+                size_t earliest_idx = 0;
+                for (size_t i = 1; i < m_cleanup_queue.size(); ++i) {
+                    if (m_cleanup_queue[i].not_before < m_cleanup_queue[earliest_idx].not_before) {
+                        earliest_idx = i;
+                    }
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (now < m_cleanup_queue[earliest_idx].not_before) {
+                    m_cleanup_cv.wait_until(clk, m_cleanup_queue[earliest_idx].not_before, [&]() {
+                        return m_cleanup_stopping;
+                    });
+                    continue;
+                }
+                job = std::move(m_cleanup_queue[earliest_idx]);
+                m_cleanup_queue.erase(m_cleanup_queue.begin() + static_cast<std::ptrdiff_t>(earliest_idx));
+                m_cleanup_in_flight = true;
+                break;
+            }
+        }
+
+        std::string reason;
+        const LeftoverCleanupOutcome outcome = ProcessTorrentLeftoverCleanup(job.task_id, &reason);
+
+        {
+            std::lock_guard<std::mutex> clk(m_cleanup_mu);
+            m_cleanup_in_flight = false;
+            if (outcome == LeftoverCleanupOutcome::kRetryableError &&
+                !m_cleanup_stopping &&
+                (job.attempt + 1) < m_cfg.torrent_cleanup_max_attempts) {
+                const uint32_t shift = std::min<uint32_t>(job.attempt, 6u);
+                uint32_t delay_ms = m_cfg.torrent_cleanup_retry_delay_ms * (1u << shift);
+                if (m_cfg.torrent_cleanup_retry_delay_ms > 0 && delay_ms < 10u) {
+                    delay_ms = 10u;
+                }
+                delay_ms = std::min<uint32_t>(delay_ms, 30000u);
+                m_cleanup_queue.push_back(TorrentCleanupJob{
+                    job.task_id,
+                    job.attempt + 1,
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms)
+                });
+            } else if (outcome == LeftoverCleanupOutcome::kRetryableError ||
+                       outcome == LeftoverCleanupOutcome::kPermanentError) {
+                RADIUM_LOG_WARN("TorrentCleanup",
+                                "Giving up cleanup for task=" + job.task_id + " reason=" + reason);
+            } else if (outcome == LeftoverCleanupOutcome::kSkipped) {
+                RADIUM_LOG_INFO("TorrentCleanup",
+                                "Skipped cleanup for task=" + job.task_id + " reason=" + reason);
+            }
+        }
+    }
 }
 
 

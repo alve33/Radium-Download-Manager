@@ -2,7 +2,9 @@
 #include "core/download_controller.hpp"
 #include "core/detail/controller_helpers.hpp"
 #include "brisk_engine/http_client.hpp"
+#include "engine_stream/container_trim.hpp"
 #include "engine_stream/video_extractor.hpp"
+#include "engine_torrent/torrent_watch_folder.hpp"
 #include "mega/mega_engine.h"
 #include "mega/mega_url_parser.h"
 
@@ -87,6 +89,7 @@ Result<void> DownloadController::Initialize() {
 
     RADIUM_LOG_INFO("Controller", "Initialize: Listing tasks from store");
     auto loaded = m_store.ListTasks();
+    std::vector<std::string> completed_torrent_ids;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (loaded.ok()) {
@@ -119,6 +122,9 @@ Result<void> DownloadController::Initialize() {
                 if (t.state == TaskState::kFailed && t.failure_notification_sent) {
                     m_notified_task_ids.insert(t.task_id);
                 }
+                if (t.task_type == TaskType::kTorrent && t.state == TaskState::kCompleted) {
+                    completed_torrent_ids.push_back(t.task_id);
+                }
                 m_tasks[t.task_id] = std::move(t);
             }
         }
@@ -148,9 +154,20 @@ Result<void> DownloadController::Initialize() {
     RADIUM_LOG_INFO("Controller", "Initialize: Starting scheduler and persistence threads");
     m_scheduler_thread = std::thread(&DownloadController::ScheduleLoop, this);
     m_persist_thread = std::thread(&DownloadController::PersistLoop, this);
+    {
+        std::lock_guard<std::mutex> clk(m_cleanup_mu);
+        m_cleanup_stopping = false;
+        m_cleanup_in_flight = false;
+        m_cleanup_queue.clear();
+    }
+    m_cleanup_thread = std::thread(&DownloadController::TorrentCleanupLoop, this);
+    for (const auto& tid : completed_torrent_ids) {
+        ScheduleTorrentLeftoverCleanup(tid, m_cfg.torrent_cleanup_initial_delay_ms);
+    }
 
     // Register & initialize feature modules via application::FeatureRegistry
     m_features.Register(std::make_unique<core::SpecializedPacksFeatureModule>(m_cfg.features.enable_specialized_packs));
+    m_features.Register(std::make_unique<core::DebridFeatureModule>(m_cfg.features.enable_debrid));
     m_features.Register(std::make_unique<core::RemoteControlFeatureModule>(
         *this, m_cfg.features.remote_control_port, m_cfg.features.remote_control_token, m_cfg.features.enable_remote_control));
     m_features.Register(std::make_unique<core::Aria2RpcFeatureModule>(
@@ -193,7 +210,16 @@ void DownloadController::Shutdown() {
     }
     m_cv.notify_all();
     m_persist_cv.notify_all();
+    {
+        std::lock_guard<std::mutex> clk(m_cleanup_mu);
+        m_cleanup_stopping = true;
+    }
+    m_cleanup_cv.notify_all();
     m_features.ShutdownAll();
+    if (m_watch_folder) {
+        m_watch_folder->Stop();
+        m_watch_folder.reset();
+    }
     if (m_scheduler_thread.joinable()) {
         m_scheduler_thread.join();
     }
@@ -218,6 +244,10 @@ void DownloadController::Shutdown() {
     if (m_persist_thread.joinable()) {
         m_persist_thread.join();
     }
+    if (m_cleanup_thread.joinable()) {
+        m_cleanup_thread.join();
+    }
+    torrent::TorrentEngine::Shutdown();
     m_store.CheckpointWalTruncate();
     m_store.Close();
 }
@@ -226,6 +256,9 @@ void DownloadController::Shutdown() {
 Result<TaskModel> DownloadController::AddTask(TaskModel task, bool start_immediately, bool force_duplicate) {
     if (task.url.empty()) {
         return Result<TaskModel>::Err("ERR_INVALID_URL", "Task URL cannot be empty");
+    }
+    if (const auto* pack = m_features.FindMatchingPack(task.url)) {
+        pack->ParseTaskUrl(task.url, task);
     }
     if (task.url.find("ftp://") == 0 || task.url.find("ftps://") == 0) {
         task.task_type = TaskType::kFtp;
@@ -769,7 +802,7 @@ Result<void> DownloadController::ResumeTask(const std::string& task_id) {
     return Result<void>::Ok();
 }
 
-Result<void> DownloadController::CancelTask(const std::string& task_id) {
+Result<void> DownloadController::CancelTask(const std::string& task_id, bool wait_for_exit) {
     std::shared_ptr<ActiveTaskControl> ctrl;
     std::string part_to_remove;
     std::optional<TaskModel> to_persist;
@@ -784,6 +817,12 @@ Result<void> DownloadController::CancelTask(const std::string& task_id) {
         if (ait != m_active.end() && !ait->second->finished.load()) {
             ctrl = ait->second;
             ctrl->cancel_requested.store(true);
+            if (!wait_for_exit) {
+                it->second.status_detail = "Canceling...";
+                m_progress_gen.fetch_add(1, std::memory_order_release);
+                m_metadata_gen.fetch_add(1, std::memory_order_release);
+                return Result<void>::Ok();
+            }
         } else {
             part_to_remove = it->second.part_path;
             it->second.part_path.clear();
@@ -1243,131 +1282,164 @@ Result<void> DownloadController::RefreshTaskUrl(
     return Result<void>::Ok();
 }
 
+namespace {
+
+std::string ToLowerDomainAscii(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    for (unsigned char ch : input) {
+        out.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : static_cast<char>(ch));
+    }
+    return out;
+}
+
+bool EqualsIgnoreCaseDomainAscii(std::string_view lhs, std::string_view rhs) {
+    if (lhs.size() != rhs.size()) return false;
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        unsigned char a = static_cast<unsigned char>(lhs[i]);
+        unsigned char b = static_cast<unsigned char>(rhs[i]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+bool IsIpv4DomainLiteral(const std::vector<std::string_view>& labels) {
+    if (labels.size() != 4) return false;
+    for (std::string_view label : labels) {
+        if (label.empty() || label.size() > 3) return false;
+        unsigned int value = 0;
+        for (char ch : label) {
+            if (ch < '0' || ch > '9') return false;
+            value = value * 10u + static_cast<unsigned int>(ch - '0');
+        }
+        if (value > 255u) return false;
+    }
+    return true;
+}
+
+bool IsCommonCcSecondLevelLabel(std::string_view label) {
+    return label == "co" || label == "com" || label == "net" || label == "org" ||
+           label == "gov" || label == "edu" || label == "ac" || label == "or" ||
+           label == "ne" || label == "go" || label == "gob" || label == "nic" ||
+           label == "mil";
+}
+
+bool IsRefreshableErrorCode(std::string_view code) {
+    return code == "ERR_HTTP_403_EXPIRED_OR_AUTH" ||
+           code == "ERR_HTTP_AUTH_CHALLENGE" ||
+           code == "ERR_LINK_EXPIRED";
+}
+
+} // namespace
+
 std::string DownloadController::ExtractRegistrableDomain(const std::string& url) {
-    auto pu = brisk::HttpClient::ParseUrl(url);
-    if (!pu.ok() || pu.value->host.empty()) return {};
-    std::string host = pu.value->host;
+    const auto parsed = brisk::HttpClient::ParseUrl(url);
+    if (!parsed.ok() || !parsed.value.has_value() || parsed.value->host.empty()) return {};
+
+    std::string host = ToLowerDomainAscii(parsed.value->host);
     while (!host.empty() && host.back() == '.') host.pop_back();
-    for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (host.empty()) return {};
     if (host.find(':') != std::string::npos) return host; // IPv6 literal
 
-    bool all_digits_or_dots = !host.empty();
-    for (char c : host) {
-        if (!std::isdigit(static_cast<unsigned char>(c)) && c != '.') {
-            all_digits_or_dots = false;
-            break;
-        }
-    }
-    if (all_digits_or_dots) return host; // IPv4 literal
-
-    std::vector<std::string> labels;
-    size_t start = 0;
-    while (start <= host.size()) {
-        size_t dot = host.find('.', start);
+    std::vector<std::string_view> labels;
+    size_t pos = 0;
+    while (pos < host.size()) {
+        const size_t dot = host.find('.', pos);
         if (dot == std::string::npos) {
-            if (start < host.size()) labels.push_back(host.substr(start));
+            labels.emplace_back(host.data() + pos, host.size() - pos);
             break;
         }
-        labels.push_back(host.substr(start, dot - start));
-        start = dot + 1;
+        if (dot > pos) labels.emplace_back(host.data() + pos, dot - pos);
+        pos = dot + 1;
     }
-    const size_t n = labels.size();
-    if (n <= 2) return host;
+    if (labels.empty() || IsIpv4DomainLiteral(labels) || labels.size() <= 2) return host;
 
-    static constexpr const char* kCountrySecondLevel[] = {
-        "co", "com", "net", "org", "gov", "edu", "ac", "or", "ne", "go", "gob", "nic", "mil"
-    };
-    bool country = (labels[n - 1].size() == 2);
-    if (country) {
-        bool found = false;
-        for (const char* sld : kCountrySecondLevel) {
-            if (labels[n - 2] == sld) {
-                found = true;
-                break;
-            }
-        }
-        country = found;
+    const std::string_view tld = labels.back();
+    const std::string_view sld = labels[labels.size() - 2];
+    const bool keep_three = (tld.size() == 2 &&
+                             std::isalpha(static_cast<unsigned char>(tld[0])) &&
+                             std::isalpha(static_cast<unsigned char>(tld[1])) &&
+                             IsCommonCcSecondLevelLabel(sld));
+    if (keep_three) {
+        const std::string_view domain = labels[labels.size() - 3];
+        std::string result;
+        result.reserve(domain.size() + 1 + sld.size() + 1 + tld.size());
+        result.append(domain).push_back('.');
+        result.append(sld).push_back('.');
+        result.append(tld);
+        return result;
     }
-    const size_t keep = country ? 3 : 2;
-    const size_t begin_idx = (n > keep) ? (n - keep) : 0;
     std::string result;
-    for (size_t i = begin_idx; i < n; ++i) {
-        if (!result.empty()) result += '.';
-        result += labels[i];
-    }
+    result.reserve(sld.size() + 1 + tld.size());
+    result.append(sld).push_back('.');
+    result.append(tld);
     return result;
 }
 
 bool DownloadController::IsExpiringSiteUrl(const std::string& url) {
-    const std::string site = ExtractRegistrableDomain(url);
-    return site == "rapidgator.net" || site == "rg.to";
+    const std::string domain = ExtractRegistrableDomain(url);
+    return domain == "rapidgator.net" || domain == "rg.to";
 }
 
 std::optional<TaskModel> DownloadController::TryMatchFreshLink(const TaskModel& offer) {
+    const std::string offer_domain = ExtractRegistrableDomain(offer.url);
+    const std::string offer_page_domain = offer.page_url.empty() ? std::string{} : ExtractRegistrableDomain(offer.page_url);
     if (offer.url.empty() || offer.file_name.empty()) return std::nullopt;
-    const std::string offer_site = ExtractRegistrableDomain(offer.url);
-    const std::string offer_page_site = offer.page_url.empty() ? std::string{} : ExtractRegistrableDomain(offer.page_url);
-
-    auto eq_ignore_case = [](const std::string& a, const std::string& b) {
-        if (a.size() != b.size()) return false;
-        for (size_t i = 0; i < a.size(); ++i) {
-            if (std::tolower(static_cast<unsigned char>(a[i])) !=
-                std::tolower(static_cast<unsigned char>(b[i]))) {
-                return false;
-            }
-        }
-        return true;
-    };
 
     std::string best_id;
-    int best_score = 0;
-    int64_t best_created_at = -1;
+    bool best_exact_size = false;
+    int64_t best_created_at_ms = -1;
+    bool has_best = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        for (const auto& [tid, item] : m_tasks) {
-            if (item.task_type != TaskType::kHttpFile) continue;
-            if (item.state == TaskState::kCompleted || item.state == TaskState::kCanceled) continue;
-            if (item.url == offer.url) continue;
+        for (const auto& [task_id, task] : m_tasks) {
+            if (task.task_type != TaskType::kHttpFile) continue;
+            if (task.state == TaskState::kCompleted || task.state == TaskState::kCanceled) continue;
+            if (task.url == offer.url) continue;
 
-            const bool eligible_state =
-                item.waits_for_address ||
-                ((item.state == TaskState::kFailed || item.state == TaskState::kPaused) &&
-                 (item.error_code == "ERR_HTTP_403_EXPIRED_OR_AUTH" ||
-                  item.error_code == "ERR_HTTP_AUTH_CHALLENGE" ||
-                  item.error_code == "ERR_LINK_EXPIRED"));
-            if (!eligible_state) continue;
+            const bool eligible =
+                task.waits_for_address ||
+                ((task.state == TaskState::kFailed || task.state == TaskState::kPaused) &&
+                 IsRefreshableErrorCode(task.error_code));
+            if (!eligible) continue;
 
-            const std::string item_site = ExtractRegistrableDomain(item.url);
-            const std::string item_page_site = item.page_url.empty() ? std::string{} : ExtractRegistrableDomain(item.page_url);
+            const std::string task_url_domain = ExtractRegistrableDomain(task.url);
+            const std::string task_page_domain =
+                task.page_url.empty() ? std::string{} : ExtractRegistrableDomain(task.page_url);
             const bool same_site =
-                (!item_site.empty() && item_site == offer_site) ||
-                (!item_page_site.empty() && item_page_site == offer_page_site);
+                (!task_url_domain.empty() && task_url_domain == offer_domain) ||
+                (!task_page_domain.empty() && task_page_domain == offer_page_domain);
             if (!same_site) continue;
 
-            if (!eq_ignore_case(item.file_name, offer.file_name)) continue;
-
-            if (item.total_bytes > 0 && offer.total_bytes > 0 && item.total_bytes != offer.total_bytes) {
+            if (task.file_name.empty() || !EqualsIgnoreCaseDomainAscii(task.file_name, offer.file_name)) {
+                continue;
+            }
+            if (offer.total_bytes > 0 && task.total_bytes > 0 && offer.total_bytes != task.total_bytes) {
                 continue;
             }
 
-            const int score = (item.total_bytes > 0 && offer.total_bytes > 0 && item.total_bytes == offer.total_bytes) ? 2 : 1;
-            if (score > best_score || (score == best_score && item.created_at_ms > best_created_at)) {
-                best_score = score;
-                best_created_at = item.created_at_ms;
-                best_id = tid;
+            const bool exact_size = (offer.total_bytes > 0 && task.total_bytes == offer.total_bytes);
+            const bool is_better =
+                !has_best ||
+                (exact_size && !best_exact_size) ||
+                (exact_size == best_exact_size && task.created_at_ms > best_created_at_ms);
+            if (is_better) {
+                has_best = true;
+                best_id = task_id;
+                best_exact_size = exact_size;
+                best_created_at_ms = task.created_at_ms;
             }
         }
-    }
-
-    if (best_id.empty()) return std::nullopt;
-
-    if (!offer.post_body.empty() || offer.http_method == "POST") {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        auto it = m_tasks.find(best_id);
-        if (it != m_tasks.end()) {
-            it->second.http_method = offer.http_method;
-            it->second.post_body = offer.post_body;
-            it->second.post_content_type = offer.post_content_type;
+        if (!has_best) return std::nullopt;
+        if (!offer.post_body.empty() || EqualsIgnoreCaseDomainAscii(offer.http_method, "POST")) {
+            auto it = m_tasks.find(best_id);
+            if (it != m_tasks.end()) {
+                it->second.http_method = offer.http_method;
+                it->second.post_body = offer.post_body;
+                it->second.post_content_type = offer.post_content_type;
+            }
         }
     }
 
@@ -1384,11 +1456,15 @@ std::optional<TaskModel> DownloadController::TryMatchFreshLink(const TaskModel& 
 void DownloadController::SetMaxConcurrentTasks(uint32_t max_tasks) {
     uint32_t clamped = std::clamp(max_tasks, 1u, 16u);
     m_max_concurrent.store(clamped);
+    std::string serialized;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_settings.max_concurrent_tasks = clamped;
-        SaveSettingsLocked();
+        serialized = SerializeAppSettings(m_settings);
         ProcessQueueLocked();
+    }
+    if (auto sres = m_store.SetSetting("app_settings", serialized); !sres.ok()) {
+        RADIUM_LOG_WARN("Controller", "Failed to persist max_concurrent_tasks: " + sres.error->message);
     }
     m_cv.notify_all();
 }
@@ -1399,10 +1475,16 @@ uint32_t DownloadController::GetMaxConcurrentTasks() const {
 
 void DownloadController::SetGlobalSpeedLimit(uint64_t bps) {
     m_global_speed_limit_bps.store(bps);
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_settings.speed_limit_bps = bps;
-    SaveSettingsLocked();
-    RebalanceActivePrioritiesLocked();
+    std::string serialized;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_settings.speed_limit_bps = bps;
+        serialized = SerializeAppSettings(m_settings);
+        RebalanceActivePrioritiesLocked();
+    }
+    if (auto sres = m_store.SetSetting("app_settings", serialized); !sres.ok()) {
+        RADIUM_LOG_WARN("Controller", "Failed to persist speed_limit_bps: " + sres.error->message);
+    }
 }
 
 uint64_t DownloadController::GetGlobalSpeedLimit() const {
@@ -1554,9 +1636,13 @@ Result<void> DownloadController::RememberDownloadDirectory(const std::string& di
     const auto path = std::filesystem::weakly_canonical(std::filesystem::path(directory), ec);
     if (ec || !std::filesystem::is_directory(path, ec))
         return Result<void>::Err("ERR_INVALID_DOWNLOAD_DIR", "Selected download directory is not available");
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_settings.last_download_dir = path.string();
-    return SaveSettingsLocked();
+    std::string serialized;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_settings.last_download_dir = path.string();
+        serialized = SerializeAppSettings(m_settings);
+    }
+    return m_store.SetSetting("app_settings", serialized);
 }
 
 void DownloadController::SetTaskNotificationCallback(TaskNotificationCallback callback) {
@@ -1653,9 +1739,61 @@ Result<AppSettings> DownloadController::RestoreDefaultSettings() {
 }
 
 bool DownloadController::AreWorkersAvailable() const {
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int64_t last_ms = m_workers_checked_ms.load(std::memory_order_acquire);
+    if (last_ms > 0 && (now_ms - last_ms) < 10000) {
+        return m_workers_available_cached.load(std::memory_order_relaxed);
+    }
     std::error_code ec;
-    return std::filesystem::exists(m_cfg.nm3u8dl_binary_path, ec) &&
-           std::filesystem::exists(m_cfg.ffmpeg_binary_path, ec);
+    const bool avail = std::filesystem::exists(m_cfg.nm3u8dl_binary_path, ec) &&
+                       std::filesystem::exists(m_cfg.ffmpeg_binary_path, ec);
+    m_workers_available_cached.store(avail, std::memory_order_relaxed);
+    m_workers_checked_ms.store(now_ms, std::memory_order_release);
+    return avail;
+}
+
+brisk::EngineConfig DownloadController::BuildHttpEngineConfig(
+    const TaskModel& task, int stall_timeout_ms, uint64_t min_split_bytes) const {
+    brisk::EngineConfig ecfg;
+    ecfg.stall_timeout_ms = stall_timeout_ms;
+    ecfg.min_split_bytes = min_split_bytes;
+    ecfg.allow_loopback_redirect = m_cfg.allow_loopback;
+
+    std::string p_mode, p_serv, p_by, p_user, p_pass_enc, s_user, s_pass_enc;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        p_mode = m_settings.proxy_mode;
+        p_serv = m_settings.proxy_server;
+        p_by = m_settings.proxy_bypass;
+        p_user = m_settings.proxy_username;
+        p_pass_enc = m_settings.proxy_password_encrypted;
+        s_user = m_settings.server_auth_username;
+        s_pass_enc = m_settings.server_auth_password_encrypted;
+        ecfg.net_opts.identity_presets = m_settings.identity_presets;
+        ecfg.net_opts.enable_bot_check_fallback = m_settings.enable_bot_check_fallback;
+    }
+
+    ecfg.net_opts.http_method = task.http_method;
+    ecfg.net_opts.post_body = task.post_body;
+    ecfg.net_opts.post_content_type = task.post_content_type;
+    ecfg.net_opts.proxy_mode = p_mode;
+    ecfg.net_opts.proxy_server = p_serv;
+    ecfg.net_opts.proxy_bypass = p_by;
+    ecfg.net_opts.proxy_username = p_user;
+    if (!p_pass_enc.empty()) {
+        auto raw = detail::HexStrToBytes(p_pass_enc);
+        auto unp = CryptoUtils::UnprotectSecret(raw);
+        if (unp.ok()) ecfg.net_opts.proxy_password = *unp.value;
+    }
+    ecfg.net_opts.server_auth_username = s_user;
+    if (!s_pass_enc.empty()) {
+        auto raw = detail::HexStrToBytes(s_pass_enc);
+        auto unp = CryptoUtils::UnprotectSecret(raw);
+        if (unp.ok()) ecfg.net_opts.server_auth_password = *unp.value;
+    }
+    ecfg.net_opts.enable_integrated_auth = true;
+    return ecfg;
 }
 
 void DownloadController::OnSystemSuspend() {
@@ -1920,6 +2058,55 @@ Result<torrent::TorrentSwarmDetails> DownloadController::GetTorrentSwarmDetails(
 
 Result<void> DownloadController::SetTorrentSequentialMode(const std::string& task_id, bool enable) {
     return torrent::TorrentEngine::SetSequentialMode(task_id, enable);
+}
+
+void DownloadController::ConfigureTorrentWatchFolder(const std::filesystem::path& watch_dir) {
+    if (m_watch_folder) {
+        m_watch_folder->Stop();
+        m_watch_folder.reset();
+    }
+    if (watch_dir.empty()) return;
+    m_watch_folder = std::make_unique<torrent::TorrentWatchFolder>(
+        watch_dir,
+        [this](const std::string& discovered_target) {
+            TaskModel t;
+            t.url = discovered_target;
+            t.task_type = TaskType::kTorrent;
+            (void)AddTask(std::move(t), true);
+        });
+    m_watch_folder->Start();
+}
+
+Result<int> DownloadController::ImportRssTorrentFeed(
+    const std::string& xml_body,
+    const std::string& filter_regex,
+    bool auto_start) {
+    auto items = torrent::RssTorrentFeedParser::ParseFeedXml(xml_body);
+    int added = 0;
+    for (const auto& item : items) {
+        if (item.torrent_url.empty()) continue;
+        if (!filter_regex.empty() &&
+            !torrent::RssTorrentFeedParser::MatchesFilter(item.title, filter_regex, "", "")) {
+            continue;
+        }
+        TaskModel t;
+        t.url = item.torrent_url;
+        t.file_name = PathSanitizer::SanitizeFileName(item.title);
+        t.task_type = TaskType::kTorrent;
+        if (AddTask(std::move(t), auto_start).ok()) {
+            ++added;
+        }
+    }
+    return Result<int>::Ok(added);
+}
+
+std::vector<std::string> DownloadController::BuildTrimmedStreamCommand(
+    const std::string& input_url,
+    const std::filesystem::path& output_path,
+    double start_sec,
+    double end_sec) {
+    return stream::ContainerTrimmer::BuildFfmpegTrimArgs(
+        input_url, PathSanitizer::PathToUtf8(output_path), start_sec, end_sec);
 }
 
 

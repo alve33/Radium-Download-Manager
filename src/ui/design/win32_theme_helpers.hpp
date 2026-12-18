@@ -19,6 +19,10 @@ std::wstring Utf8ToW(std::string_view sv);
 std::string WToUtf8(std::wstring_view wv);
 std::string DestinationFolderForDisplay(std::string_view file_path);
 bool IsWindowsAppThemeLight();
+DWORD GetWindowsBuildNumber();
+bool IsWindows11OrGreater();
+void ApplyWin32AppDarkModePreference(bool use_dark);
+bool ApplyDwmDarkModeAttribute(HWND hwnd, bool use_dark);
 void ApplyNativeEditTheme(HWND hwnd, bool use_dark);
 void ApplyNativeWindowTheme(HWND hwnd, const ThemePalette& palette);
 #else

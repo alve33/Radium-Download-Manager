@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "brisk_engine/async_part_writer.hpp"
+#include "brisk_engine/http_integrity_helpers.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -21,8 +22,22 @@ namespace radium::brisk {
 GlobalWriteBudget::GlobalWriteBudget(uint64_t capacity_bytes)
     : m_capacity(std::max<uint64_t>(65536ULL, capacity_bytes)) {}
 
+uint64_t GlobalWriteBudget::ComputeSystemCappedCapacity() noexcept {
+    constexpr uint64_t kMaxCap = 256ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMinCap = 32ULL * 1024ULL * 1024ULL;
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys > 0) {
+        const uint64_t eighth_ram = ms.ullAvailPhys / 8ULL;
+        return std::clamp<uint64_t>(eighth_ram, kMinCap, kMaxCap);
+    }
+#endif
+    return kDefaultCapacityBytes;
+}
+
 std::shared_ptr<GlobalWriteBudget> GlobalWriteBudget::Shared() {
-    static auto instance = std::make_shared<GlobalWriteBudget>(kDefaultCapacityBytes);
+    static auto instance = std::make_shared<GlobalWriteBudget>(ComputeSystemCappedCapacity());
     return instance;
 }
 
@@ -90,7 +105,8 @@ uint64_t GlobalWriteBudget::AvailableBytes() const noexcept {
 
 AsyncPartWriter::AsyncPartWriter(AsyncPartWriterConfig cfg)
     : m_cfg(std::move(cfg)),
-      m_budget(m_cfg.budget ? m_cfg.budget : GlobalWriteBudget::Shared()) {
+      m_budget(m_cfg.budget ? m_cfg.budget : GlobalWriteBudget::Shared()),
+      m_task_budget(std::make_unique<GlobalWriteBudget>(32ULL * 1024ULL * 1024ULL)) {
     if (m_cfg.coalesce_bytes == 0) {
         m_cfg.coalesce_bytes = 1048576;
     }
@@ -158,8 +174,15 @@ Result<void> AsyncPartWriter::Open(const std::filesystem::path& path, uint64_t p
         if (static_cast<uint64_t>(cur_size.QuadPart) < preallocate_size) {
             DWORD bytes_ret = 0;
             FILE_SET_SPARSE_BUFFER sparse_on{TRUE};
-            if (DeviceIoControl(h, FSCTL_SET_SPARSE, &sparse_on, sizeof(sparse_on),
-                                nullptr, 0, &bytes_ret, nullptr)) {
+            OVERLAPPED sparse_ov{};
+            sparse_ov.hEvent = m_write_event;
+            ResetEvent(m_write_event);
+            BOOL sparse_ok = DeviceIoControl(h, FSCTL_SET_SPARSE, &sparse_on, sizeof(sparse_on),
+                                             nullptr, 0, &bytes_ret, &sparse_ov);
+            if (!sparse_ok && GetLastError() == ERROR_IO_PENDING) {
+                sparse_ok = GetOverlappedResult(h, &sparse_ov, &bytes_ret, TRUE);
+            }
+            if (sparse_ok) {
                 m_sparse_active = true;
             }
             FILE_END_OF_FILE_INFO eof_info{};
@@ -183,6 +206,48 @@ Result<void> AsyncPartWriter::Open(const std::filesystem::path& path, uint64_t p
     return Result<void>::Ok();
 }
 
+std::vector<uint8_t> AsyncPartWriter::AcquirePoolBuffer(size_t min_capacity) {
+    std::lock_guard<std::mutex> lock(m_pool_mu);
+    if (!m_spare_buffers.empty()) {
+        auto buf = std::move(m_spare_buffers.back());
+        m_spare_buffers.pop_back();
+        buf.clear();
+        if (buf.capacity() < min_capacity) {
+            buf.reserve(min_capacity);
+        }
+        return buf;
+    }
+    std::vector<uint8_t> buf;
+    buf.reserve(std::max<size_t>(min_capacity, kPoolBlockBytes));
+    return buf;
+}
+
+void AsyncPartWriter::RecyclePoolBuffer(std::vector<uint8_t>&& buf) {
+    if (buf.capacity() > 4ULL * 1024ULL * 1024ULL) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(m_pool_mu);
+    if (m_spare_buffers.size() < kMaxSpareBlocks) {
+        buf.clear();
+        m_spare_buffers.push_back(std::move(buf));
+    }
+}
+
+bool AsyncPartWriter::IsBackpressured() const noexcept {
+    return (m_task_budget && m_task_budget->UnderMemoryPressure()) ||
+           (m_budget && m_budget->UnderMemoryPressure());
+}
+
+bool AsyncPartWriter::ShouldFlushToDisk(uint64_t bytes_since_sync,
+                                        std::chrono::milliseconds elapsed_since_sync,
+                                        std::chrono::milliseconds last_sync_took,
+                                        uint64_t covered_bytes_last_sync) const noexcept {
+    const uint64_t room = m_task_budget ? m_task_budget->AvailableBytes() : 0;
+    return integrity::HasMemoryHeadroomForSync(
+        room, bytes_since_sync, elapsed_since_sync.count(),
+        last_sync_took.count(), covered_bytes_last_sync);
+}
+
 bool AsyncPartWriter::EnqueueWrite(int segment_id,
                                    uint64_t offset,
                                    const uint8_t* data,
@@ -196,7 +261,8 @@ bool AsyncPartWriter::EnqueueWrite(int segment_id,
     if (!data) {
         return false;
     }
-    std::vector<uint8_t> copy(data, data + size);
+    std::vector<uint8_t> copy = AcquirePoolBuffer(size);
+    copy.assign(data, data + size);
     return EnqueueWrite(segment_id, offset, std::move(copy), cancel, pause);
 }
 
@@ -215,7 +281,13 @@ bool AsyncPartWriter::EnqueueWrite(int segment_id,
     }
 
     const uint64_t bytes = data.size();
+    if (m_task_budget && !m_task_budget->Acquire(bytes, cancel, pause)) {
+        return false;
+    }
     if (!m_budget->Acquire(bytes, cancel, pause)) {
+        if (m_task_budget) {
+            m_task_budget->Release(bytes);
+        }
         return false;
     }
 
@@ -224,6 +296,9 @@ bool AsyncPartWriter::EnqueueWrite(int segment_id,
         if (m_stop_requested || m_discarding.load(std::memory_order_acquire) ||
             m_has_error.load(std::memory_order_acquire)) {
             m_budget->Release(bytes);
+            if (m_task_budget) {
+                m_task_budget->Release(bytes);
+            }
             return false;
         }
         WriteOp op;
@@ -311,8 +386,14 @@ void AsyncPartWriter::Discard() {
     }
     if (queued_bytes > 0) {
         m_budget->Release(queued_bytes);
+        if (m_task_budget) {
+            m_task_budget->Release(queued_bytes);
+        }
     }
     m_budget->NotifyAll();
+    if (m_task_budget) {
+        m_task_budget->NotifyAll();
+    }
     m_queue_cv.notify_all();
     m_barrier_cv.notify_all();
 
@@ -398,6 +479,8 @@ AsyncPartWriterStats AsyncPartWriter::Stats() const noexcept {
         m_stat_write_total_us.load(std::memory_order_relaxed),
         m_stat_write_max_us.load(std::memory_order_relaxed),
         m_stat_coalesced_ops.load(std::memory_order_relaxed),
+        m_stat_flush_syncs.load(std::memory_order_relaxed),
+        m_stat_flush_skipped.load(std::memory_order_relaxed),
     };
 }
 
@@ -411,6 +494,9 @@ void AsyncPartWriter::WriterLoop() {
         pending.clear();
         if (bytes > 0) {
             m_budget->Release(bytes);
+            if (m_task_budget) {
+                m_task_budget->Release(bytes);
+            }
         }
     };
 
@@ -418,6 +504,7 @@ void AsyncPartWriter::WriterLoop() {
         WriteOp op;
         bool has_op = false;
         bool timed_out = false;
+        bool stop_requested = false;
 
         {
             std::unique_lock<std::mutex> lock(m_queue_mu);
@@ -465,6 +552,7 @@ void AsyncPartWriter::WriterLoop() {
                     m_queue_head = 0;
                 }
             }
+            stop_requested = m_stop_requested;
         }
 
         if (m_discarding.load(std::memory_order_acquire)) {
@@ -487,7 +575,7 @@ void AsyncPartWriter::WriterLoop() {
                     }
                 }
             }
-            if (m_stop_requested) {
+            if (stop_requested) {
                 break;
             }
             continue;
@@ -500,6 +588,7 @@ void AsyncPartWriter::WriterLoop() {
                 if (buf.start_offset + buf.data.size() == op.offset) {
                     const size_t op_size = op.data.size();
                     buf.data.insert(buf.data.end(), op.data.begin(), op.data.end());
+                    RecyclePoolBuffer(std::move(op.data));
                     m_stat_coalesced_ops.fetch_add(1, std::memory_order_relaxed);
                     (void)op_size;
                 } else {
@@ -535,7 +624,20 @@ void AsyncPartWriter::WriterLoop() {
         } else if (op.kind == WriteOp::Kind::kFlushAll) {
             FlushAllBuffers(pending);
             if (op.sync_to_disk && !m_has_error.load(std::memory_order_acquire)) {
-                SyncFileToDisk();
+                const auto now = std::chrono::steady_clock::now();
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_last_sync_tp);
+                if (ShouldFlushToDisk(m_bytes_since_sync, elapsed, m_last_sync_took, m_covered_bytes_last_sync)) {
+                    const auto sync_t0 = std::chrono::steady_clock::now();
+                    SyncFileToDisk();
+                    m_last_sync_took = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - sync_t0);
+                    m_covered_bytes_last_sync = m_bytes_since_sync;
+                    m_bytes_since_sync = 0;
+                    m_last_sync_tp = std::chrono::steady_clock::now();
+                    m_stat_flush_syncs.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    m_stat_flush_skipped.fetch_add(1, std::memory_order_relaxed);
+                }
             }
             std::lock_guard<std::mutex> lock(m_queue_mu);
             m_completed_barrier_id = std::max(m_completed_barrier_id, op.barrier_id);
@@ -544,6 +646,7 @@ void AsyncPartWriter::WriterLoop() {
             FlushAllBuffers(pending);
             if (op.sync_to_disk && !m_has_error.load(std::memory_order_acquire)) {
                 SyncFileToDisk();
+                m_stat_flush_syncs.fetch_add(1, std::memory_order_relaxed);
             }
             break;
         }
@@ -575,11 +678,31 @@ bool AsyncPartWriter::FlushBuffer(int segment_id, CoalesceBuf& buf) {
         !m_has_error.load(std::memory_order_acquire)) {
         ok = WriteAllAt(offset, buf.data.data(), len);
     }
-    buf.data.clear();
+    RecyclePoolBuffer(std::move(buf.data));
     m_budget->Release(len);
+    if (m_task_budget) {
+        m_task_budget->Release(len);
+    }
 
     if (ok && m_cfg.on_written) {
         m_cfg.on_written(segment_id, offset, len);
+    }
+    if (ok && m_bytes_since_sync >= 4ULL * 1024ULL * 1024ULL &&
+        !m_has_error.load(std::memory_order_acquire)) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_last_sync_tp);
+        if (ShouldFlushToDisk(m_bytes_since_sync, elapsed, m_last_sync_took, m_covered_bytes_last_sync)) {
+            const auto sync_t0 = std::chrono::steady_clock::now();
+            SyncFileToDisk();
+            m_last_sync_took = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - sync_t0);
+            m_covered_bytes_last_sync = m_bytes_since_sync;
+            m_bytes_since_sync = 0;
+            m_last_sync_tp = std::chrono::steady_clock::now();
+            m_stat_flush_syncs.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            m_stat_flush_skipped.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     return ok;
 }
@@ -669,6 +792,7 @@ bool AsyncPartWriter::WriteAllAt(uint64_t offset, const uint8_t* data, size_t si
         std::chrono::duration_cast<std::chrono::microseconds>(t_end - t_start).count());
     m_stat_write_calls.fetch_add(1, std::memory_order_relaxed);
     m_stat_bytes_written.fetch_add(size, std::memory_order_relaxed);
+    m_bytes_since_sync += size;
     m_stat_write_total_us.fetch_add(us, std::memory_order_relaxed);
     uint64_t prev_max = m_stat_write_max_us.load(std::memory_order_relaxed);
     while (us > prev_max &&
@@ -711,6 +835,9 @@ void AsyncPartWriter::RecordIoError(const std::string& code, const std::string& 
         }
     }
     m_budget->NotifyAll();
+    if (m_task_budget) {
+        m_task_budget->NotifyAll();
+    }
 }
 
 void AsyncPartWriter::CloseHandleOnly() {

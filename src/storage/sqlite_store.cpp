@@ -177,6 +177,7 @@ Result<void> SqliteStore::Open(const std::filesystem::path& db_path) {
     try_add_col("ALTER TABLE tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;");
     try_add_col("ALTER TABLE tasks ADD COLUMN failure_notification_sent INTEGER NOT NULL DEFAULT 0;");
     try_add_col("ALTER TABLE tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'NORMAL';");
+    try_add_col("ALTER TABLE tasks ADD COLUMN expected_md5 TEXT NOT NULL DEFAULT '';");
 
     if ((tasks_table_existed && !has_failure_notif_col) || current_schema_version < 2) {
         // Mark pre-existing failed downloads as already handled so upgrading does not
@@ -284,7 +285,7 @@ Result<void> SqliteStore::UpsertTaskNoTxLocked(const TaskModel& task) {
             conflict_policy, scheduled, schedule_time_local, speed_limit_bps,
             etag, last_modified, headers_json, encrypted_auth_blob, stream_options_json,
             expected_sha256, error_code, error_message, alternate_urls_json, schedule_stop_time_local,
-            created_at_ms, updated_at_ms, completed_at_ms, retry_count, failure_notification_sent, priority
+            created_at_ms, updated_at_ms, completed_at_ms, retry_count, failure_notification_sent, priority, expected_md5
         ) VALUES (
             ?, ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?, ?,
@@ -292,7 +293,7 @@ Result<void> SqliteStore::UpsertTaskNoTxLocked(const TaskModel& task) {
             ?, ?, ?, ?,
             ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?,
-            ?, ?, ?, ?, ?, ?
+            ?, ?, ?, ?, ?, ?, ?
         )
         ON CONFLICT(task_id) DO UPDATE SET
             task_type=excluded.task_type,
@@ -330,7 +331,8 @@ Result<void> SqliteStore::UpsertTaskNoTxLocked(const TaskModel& task) {
             completed_at_ms=excluded.completed_at_ms,
             retry_count=excluded.retry_count,
             failure_notification_sent=excluded.failure_notification_sent,
-            priority=excluded.priority;
+            priority=excluded.priority,
+            expected_md5=excluded.expected_md5;
         )SQL";
         if (sqlite3_prepare_v2(m_db, sql, -1, &m_stmt_upsert_task, nullptr) != SQLITE_OK) {
             return Result<void>::Err("ERR_SQLITE_PREPARE", sqlite3_errmsg(m_db));
@@ -402,6 +404,7 @@ Result<void> SqliteStore::UpsertTaskNoTxLocked(const TaskModel& task) {
     sqlite3_bind_int(stmt, 37, task.failure_notification_sent ? 1 : 0);
     std::string priority_s = TaskPriorityToString(task.priority);
     sqlite3_bind_text(stmt, 38, priority_s.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 39, task.expected_md5.c_str(), -1, SQLITE_TRANSIENT);
 
     int rc = sqlite3_step(stmt);
     sqlite3_reset(stmt);
@@ -752,6 +755,7 @@ static TaskModel ParseTaskRow(sqlite3_stmt* stmt) {
     t.retry_count = static_cast<uint32_t>(std::max(0, sqlite3_column_int(stmt, 35)));
     t.failure_notification_sent = sqlite3_column_int(stmt, 36) != 0;
     t.priority = TaskPriorityFromString(ColText(stmt, 37));
+    t.expected_md5 = ColText(stmt, 38);
     return t;
 }
 
@@ -766,7 +770,7 @@ Result<std::optional<TaskModel>> SqliteStore::GetTask(const std::string& task_id
                conflict_policy, scheduled, schedule_time_local, speed_limit_bps,
                etag, last_modified, headers_json, encrypted_auth_blob, stream_options_json,
                expected_sha256, error_code, error_message, alternate_urls_json, schedule_stop_time_local,
-               created_at_ms, updated_at_ms, completed_at_ms, retry_count, failure_notification_sent, priority
+               created_at_ms, updated_at_ms, completed_at_ms, retry_count, failure_notification_sent, priority, expected_md5
         FROM tasks
         WHERE task_id = ?;
     )SQL";
@@ -804,7 +808,7 @@ Result<std::vector<TaskModel>> SqliteStore::ListTasks() {
                conflict_policy, scheduled, schedule_time_local, speed_limit_bps,
                etag, last_modified, headers_json, encrypted_auth_blob, stream_options_json,
                expected_sha256, error_code, error_message, alternate_urls_json, schedule_stop_time_local,
-               created_at_ms, updated_at_ms, completed_at_ms, retry_count, failure_notification_sent, priority
+               created_at_ms, updated_at_ms, completed_at_ms, retry_count, failure_notification_sent, priority, expected_md5
         FROM tasks
         ORDER BY created_at_ms DESC;
     )SQL";
@@ -903,6 +907,7 @@ Result<int> SqliteStore::RecoverInterruptedTasks(uint64_t rollback_margin_bytes)
     if (!list.ok()) return Result<int>::Err(list.error->code, list.error->message);
 
     int recovered_count = 0;
+    std::vector<TaskModel> updated_tasks;
     for (auto& t : *list.value) {
         if (t.state == TaskState::kProbing || t.state == TaskState::kDownloading ||
             t.state == TaskState::kMuxing || t.state == TaskState::kVerifying ||
@@ -915,7 +920,7 @@ Result<int> SqliteStore::RecoverInterruptedTasks(uint64_t rollback_margin_bytes)
                 // BitTorrent tasks store payload directly in save_dir (multi-file or single-file)
                 // and verify piece integrity via fastresume / SHA-1 check; part_path may hold
                 // the cached metainfo.torrent path, which must never clamp downloaded_bytes.
-                UpsertTask(t);
+                updated_tasks.push_back(t);
                 ++recovered_count;
                 continue;
             }
@@ -978,8 +983,14 @@ Result<int> SqliteStore::RecoverInterruptedTasks(uint64_t rollback_margin_bytes)
                     }
                 }
             }
-            UpsertTask(t);
+            updated_tasks.push_back(t);
             ++recovered_count;
+        }
+    }
+    if (!updated_tasks.empty()) {
+        auto batch_res = UpsertTasksBatch(updated_tasks);
+        if (!batch_res.ok()) {
+            return Result<int>::Err(batch_res.error->code, batch_res.error->message);
         }
     }
     return Result<int>::Ok(recovered_count);

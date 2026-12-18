@@ -7,8 +7,10 @@
 #include "common/json_mini.hpp"
 #include "common/logger.hpp"
 #include "common/path_sanitizer.hpp"
+#include "common/process_utils.hpp"
 #include "common/speed_meter.hpp"
 #include "common/startup_diagnostic.hpp"
+#include "security/binary_verifier.hpp"
 
 #include <algorithm>
 #include <array>
@@ -380,6 +382,9 @@ Result<MediaQualityResult> Nm3u8dlReAdapter::VerifyMediaQuality(
 
         std::string json_output;
 #ifdef _WIN32
+        if (!radium::security::BinaryVerifier::VerifyBeforeLaunch(probe_bin, PathSanitizer::GetExecutableDir()).ok()) {
+            return Result<MediaQualityResult>::Err("ERR_SEC_BINARY_TAMPERED", "ffprobe failed BinaryVerifier check");
+        }
         SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
         HANDLE hRead = nullptr, hWrite = nullptr;
         if (CreatePipe(&hRead, &hWrite, &sa, 0)) {
@@ -491,6 +496,9 @@ Result<MediaQualityResult> Nm3u8dlReAdapter::VerifyMediaQuality(
 
         std::string ffmpeg_output;
 #ifdef _WIN32
+        if (!radium::security::BinaryVerifier::VerifyBeforeLaunch(ffmpeg_bin, PathSanitizer::GetExecutableDir()).ok()) {
+            return {};
+        }
         SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
         HANDLE hRead = nullptr, hWrite = nullptr;
         if (CreatePipe(&hRead, &hWrite, &sa, 0)) {
@@ -647,6 +655,9 @@ namespace {
 
 int RunExternalFfmpegMux(const std::filesystem::path& ffmpeg_bin, const std::vector<std::string>& args) {
 #ifdef _WIN32
+    if (!radium::security::BinaryVerifier::VerifyBeforeLaunch(ffmpeg_bin, PathSanitizer::GetExecutableDir()).ok()) {
+        return -1;
+    }
     auto to_wide = [](std::string_view sv) {
         if (sv.empty()) return std::wstring();
         int sz = MultiByteToWideChar(CP_UTF8, 0, sv.data(), static_cast<int>(sv.size()), nullptr, 0);
@@ -654,12 +665,13 @@ int RunExternalFfmpegMux(const std::filesystem::path& ffmpeg_bin, const std::vec
         MultiByteToWideChar(CP_UTF8, 0, sv.data(), static_cast<int>(sv.size()), w.data(), sz);
         return w;
     };
-    std::wostringstream cmd;
-    cmd << L"\"" << ffmpeg_bin.wstring() << L"\"";
+    std::vector<std::wstring> argv;
+    argv.reserve(args.size() + 1);
+    argv.push_back(ffmpeg_bin.wstring());
     for (const auto& a : args) {
-        cmd << L" \"" << to_wide(a) << L"\"";
+        argv.push_back(to_wide(a));
     }
-    std::wstring wcmd = cmd.str();
+    std::wstring wcmd = radium::process::BuildWindowsCommandLine(argv);
 
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
@@ -793,6 +805,11 @@ Result<std::string> Nm3u8dlReAdapter::VerifyWorkerBinary() const {
         si.hStdError = hWritePipe;
         si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
 
+        if (auto vr = radium::security::BinaryVerifier::VerifyBeforeLaunch(bin_path, PathSanitizer::GetExecutableDir()); !vr.ok()) {
+            CloseHandle(hReadPipe);
+            CloseHandle(hWritePipe);
+            return Result<std::string>::Err(vr.error->code, vr.error->message);
+        }
         std::wstring cmd = L"\"" + bin_path.wstring() + L"\" --version";
         PROCESS_INFORMATION pi{};
         if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
@@ -873,7 +890,8 @@ Result<void> Nm3u8dlReAdapter::ValidateManifestSafety(std::string_view url, std:
         bool is_hls = (trimmed.rfind("#EXTM3U", 0) == 0 ||
                        trimmed.find("#EXT-X-STREAM-INF") != std::string::npos ||
                        trimmed.find("#EXT-X-TARGETDURATION") != std::string::npos);
-        bool is_dash = (trimmed.find("<MPD") != std::string::npos);
+        bool is_dash = (trimmed.find("<MPD") != std::string::npos ||
+                        trimmed.find(":MPD") != std::string::npos);
         bool is_mss = (trimmed.find("<SmoothStreamingMedia") != std::string::npos);
         if (!is_hls && !is_dash && !is_mss) {
             return Result<void>::Err(
@@ -1249,7 +1267,8 @@ Result<StreamProbeResult> Nm3u8dlReAdapter::ProbeManifest(
 
     std::string input_target = manifest_url;
     if (!cached_manifest_body.empty()) {
-        bool is_dash = (cached_manifest_body.find("<MPD") != std::string::npos);
+        bool is_dash = (cached_manifest_body.find("<MPD") != std::string::npos ||
+                        cached_manifest_body.find(":MPD") != std::string::npos);
         std::filesystem::path local_manifest = probe_dir / (is_dash ? "cached_manifest.mpd" : "cached_manifest.m3u8");
         std::ofstream mofs(local_manifest, std::ios::binary);
         mofs << cached_manifest_body;
@@ -1284,6 +1303,12 @@ Result<StreamProbeResult> Nm3u8dlReAdapter::ProbeManifest(
     }
 
 #ifdef _WIN32
+    if (auto vr = radium::security::BinaryVerifier::VerifyBeforeLaunch(m_cfg.nm3u8dl_binary_path, PathSanitizer::GetExecutableDir());
+        !vr.ok()) {
+        std::filesystem::remove_all(probe_dir, ec);
+        return Result<StreamProbeResult>::Err(vr.error->code, vr.error->message);
+    }
+
     std::wstring cmd = L"\"" + m_cfg.nm3u8dl_binary_path.wstring() + L"\" "
                        L"--no-ansi-color --disable-update-check "
                        L"--ui-language en-US "
@@ -1499,7 +1524,8 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
 
     if (!task.stream_options.cached_manifest_body.empty()) {
         bool is_dash = (task.task_type == TaskType::kStreamDash ||
-                        task.stream_options.cached_manifest_body.find("<MPD") != std::string::npos);
+                        task.stream_options.cached_manifest_body.find("<MPD") != std::string::npos ||
+                        task.stream_options.cached_manifest_body.find(":MPD") != std::string::npos);
         std::filesystem::path local_manifest = task_tmp_dir / (is_dash ? "cached_manifest.mpd" : "cached_manifest.m3u8");
         std::ofstream mofs(local_manifest, std::ios::binary);
         mofs << task.stream_options.cached_manifest_body;
@@ -1805,6 +1831,15 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
     si.hStdOutput = hWritePipe;
     si.hStdError = hWritePipe;
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+    if (auto vr = radium::security::BinaryVerifier::VerifyBeforeLaunch(m_cfg.nm3u8dl_binary_path, PathSanitizer::GetExecutableDir());
+        !vr.ok()) {
+        if (hStopEvent) CloseHandle(hStopEvent);
+        CloseHandle(hReadPipe);
+        CloseHandle(hWritePipe);
+        CloseHandle(hJob);
+        return Result<std::filesystem::path>::Err(vr.error->code, vr.error->message);
+    }
 
     std::wstring cmd = L"\"" + m_cfg.nm3u8dl_binary_path.wstring() + L"\" "
                        L"--no-ansi-color --disable-update-check "
@@ -3584,7 +3619,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
 
         std::vector<std::string> yt_args = {
             "--newline",
-            "--no-playlist",
+            task.stream_options.allow_playlist ? "--yes-playlist" : "--no-playlist",
             "--force-ipv4",
             "--no-warnings",
             "--cache-dir", cache_dir.string(),
@@ -3643,10 +3678,9 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                 yt_args.push_back(hk + ":" + hv);
             }
         }
-        std::filesystem::path node_bin = PathSanitizer::FindWorkerBinary("node", PathSanitizer::GetExecutableDir());
-        if (std::filesystem::exists(node_bin, ec)) {
+        if (auto rt = engine_stream::VideoExtractionManager::FindBestJsRuntime(PathSanitizer::GetExecutableDir())) {
             yt_args.push_back("--js-runtimes");
-            yt_args.push_back("node:" + node_bin.string());
+            yt_args.push_back(rt->name + ":" + rt->path.string());
         }
 
         yt_args.push_back(!watch_url.empty() ? watch_url : task.url);
@@ -3934,6 +3968,9 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                 WideCharToMultiByte(CP_UTF8, 0, wv.data(), static_cast<int>(wv.size()), s.data(), sz, nullptr, nullptr);
                 return s;
             };
+            if (!radium::security::BinaryVerifier::VerifyBeforeLaunch(ytdlp_bin, PathSanitizer::GetExecutableDir()).ok()) {
+                return -1;
+            }
             SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
             HANDLE hReadPipe = nullptr, hWritePipe = nullptr;
             if (CreatePipe(&hReadPipe, &hWritePipe, &sa, 0)) {
@@ -3945,10 +3982,13 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                 si.hStdError = hWritePipe;
                 si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
 
-                std::wostringstream wcmd_ss;
-                wcmd_ss << L"\"" << ytdlp_bin.wstring() << L"\"";
-                for (const auto& a : current_args) wcmd_ss << L" \"" << to_wide(a) << L"\"";
-                std::wstring wcmd = wcmd_ss.str();
+                std::vector<std::wstring> argv;
+                argv.reserve(current_args.size() + 1);
+                argv.push_back(ytdlp_bin.wstring());
+                for (const auto& a : current_args) {
+                    argv.push_back(to_wide(a));
+                }
+                std::wstring wcmd = radium::process::BuildWindowsCommandLine(argv);
                 RADIUM_LOG_INFO("Nm3u8dlAdapter", "Launching yt-dlp: " + to_utf8(wcmd));
                 diagnostics::StartupDiagnosticRecorder::Instance().RecordEvent(
                     task.task_id, "yt-dlp process creation starts", "Spawning worker: " + to_utf8(ytdlp_bin.filename().wstring()));
@@ -4100,9 +4140,9 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                     fallback_args.push_back("--ffmpeg-location");
                     fallback_args.push_back(ffmpeg_path.string());
                 }
-                if (std::filesystem::exists(node_bin, ec)) {
+                if (auto rt = engine_stream::VideoExtractionManager::FindBestJsRuntime(PathSanitizer::GetExecutableDir())) {
                     fallback_args.push_back("--js-runtimes");
-                    fallback_args.push_back("node:" + node_bin.string());
+                    fallback_args.push_back(rt->name + ":" + rt->path.string());
                 }
                 fallback_args.push_back(watch_url);
 

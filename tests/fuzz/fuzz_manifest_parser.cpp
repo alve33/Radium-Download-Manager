@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+extern "C" int FuzzManifestParserOneInput(const uint8_t* data, size_t size) {
     if (!data || size > 1024 * 1024) return 0;
     std::string text(reinterpret_cast<const char*>(data), size);
     auto hls = radium::engine_stream::VideoExtractionManager::ParseHlsMasterPlaylist(
@@ -16,3 +16,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     (void)idx;
     return 0;
 }
+
+#ifndef RADIUM_FUZZ_NO_MAIN
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+    return FuzzManifestParserOneInput(data, size);
+}
+#endif

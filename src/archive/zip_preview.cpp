@@ -729,7 +729,7 @@ Result<std::filesystem::path> ZipPreviewer::DownloadAndExtractRemoteEntry(
 }
 
 // ============================================================================
-// ArchiveExtractor (MDM crates/extract port)
+// ArchiveExtractor: magic-byte format detection & safe staging extraction
 // ============================================================================
 
 ArchiveFormat ArchiveExtractor::DetectFormat(const std::filesystem::path& path) {

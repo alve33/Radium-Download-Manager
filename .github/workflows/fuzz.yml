@@ -1,0 +1,52 @@
+name: Fuzzing, ASan/UBSan & Architecture CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  windows-fuzz-smoke:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure CMake (with vcpkg toolchain when available)
+        shell: pwsh
+        run: |
+          $toolchain = ""
+          if ($env:VCPKG_ROOT -and (Test-Path "$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake")) {
+            $toolchain = "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake"
+          }
+          cmake -B build -DCMAKE_BUILD_TYPE=Release $toolchain
+      - name: Build Architecture & 14-Target Fuzz Smoke Suites
+        run: |
+          cmake --build build --config Release --target radium_architecture_tests radium_fuzz_smoke_tests --parallel
+      - name: Run Architecture & 14-Target Fuzz Smoke Suites
+        run: |
+          ctest --test-dir build -C Release -R "RadiumArchitectureTests|RadiumFuzzSmokeTests" --output-on-failure
+
+  linux-asan-ubsan-fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang & libFuzzer
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Compile Pure-Logic Fuzz Targets with ASan + UBSan + libFuzzer
+        run: |
+          clang++ -std=c++20 -O1 -g -fsanitize=address,undefined,fuzzer \
+            -Isrc -Itests/fuzz \
+            tests/fuzz/fuzz_json_mini.cpp \
+            tests/fuzz/fuzz_ipc_framing.cpp \
+            src/common/json_mini.cpp \
+            -DRADIUM_FUZZ_NO_MAIN -D_ALLOW_ITERATOR_DEBUG_LEVEL_MISMATCH \
+            -x c++ - << 'EOF' -o fuzz_json_asan
+          #include <cstddef>
+          #include <cstdint>
+          extern "C" int FuzzJsonMiniOneInput(const uint8_t* data, size_t size);
+          extern "C" int FuzzIpcFramingOneInput(const uint8_t* data, size_t size);
+          extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+              FuzzJsonMiniOneInput(data, size);
+              return FuzzIpcFramingOneInput(data, size);
+          }
+          EOF
+          ./fuzz_json_asan -runs=10000 -max_len=4096

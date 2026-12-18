@@ -81,6 +81,7 @@ std::string DesktopView::SettingsCategoryToLabel(SettingsCategory category) {
         case SettingsCategory::kConnectionsAndSpeed: return GetLocalizationManager().Translate("Connections & Speed");
         case SettingsCategory::kBrowserIntegration:  return GetLocalizationManager().Translate("Browser Integration");
         case SettingsCategory::kNotifications:       return GetLocalizationManager().Translate("Notifications");
+        case SettingsCategory::kIntegrations:        return GetLocalizationManager().Translate("Integrations");
         case SettingsCategory::kAboutAndDiagnostics: return GetLocalizationManager().Translate("About & Diagnostics");
         case SettingsCategory::kKeyboardShortcuts:   return GetLocalizationManager().Translate("Keyboard Shortcuts");
     }
@@ -292,6 +293,21 @@ Result<void> DesktopView::SetDraftSettingByKey(std::string_view key, std::string
             return Result<void>::Err("ERR_SETTINGS_COMPLETION_ACTION", m_settings_validation_error);
         }
         m_draft_settings.queue_completion_action = std::string(value_str);
+    } else if (key == "remote_control_enabled") {
+        m_draft_settings.remote_control_enabled = parse_bool(value_str);
+    } else if (key == "aria2_rpc_enabled") {
+        m_draft_settings.aria2_rpc_enabled = parse_bool(value_str);
+    } else if (key == "aria2_rpc_secret") {
+        m_draft_settings.aria2_rpc_secret = std::string(value_str);
+    } else if (key == "cnl2_enabled") {
+        m_draft_settings.cnl2_enabled = parse_bool(value_str);
+    } else if (key == "debrid_enabled") {
+        m_draft_settings.debrid_enabled = parse_bool(value_str);
+    } else if (key == "debrid_provider") {
+        uint64_t v = 0;
+        if (parse_u64(value_str, v) && v <= 4) {
+            m_draft_settings.debrid_provider = static_cast<int>(v);
+        }
     } else {
         return Result<void>::Err("ERR_SETTINGS_UNKNOWN_KEY", "Unknown setting key: " + std::string(key));
     }
@@ -404,6 +420,22 @@ Result<void> DesktopView::CycleOrToggleDraftSetting(std::string_view key) {
             }
         }
         m_draft_settings.retry_interval_sec = next;
+    } else if (key == "remote_control_enabled") {
+        m_draft_settings.remote_control_enabled = !m_draft_settings.remote_control_enabled;
+    } else if (key == "remote_control_port") {
+        m_draft_settings.remote_control_port = (m_draft_settings.remote_control_port == 8463) ? 8464 : 8463;
+    } else if (key == "aria2_rpc_enabled") {
+        m_draft_settings.aria2_rpc_enabled = !m_draft_settings.aria2_rpc_enabled;
+    } else if (key == "aria2_rpc_port") {
+        m_draft_settings.aria2_rpc_port = (m_draft_settings.aria2_rpc_port == 6800) ? 6801 : 6800;
+    } else if (key == "cnl2_enabled") {
+        m_draft_settings.cnl2_enabled = !m_draft_settings.cnl2_enabled;
+    } else if (key == "cnl2_port") {
+        m_draft_settings.cnl2_port = (m_draft_settings.cnl2_port == 9666) ? 9667 : 9666;
+    } else if (key == "debrid_enabled") {
+        m_draft_settings.debrid_enabled = !m_draft_settings.debrid_enabled;
+    } else if (key == "debrid_provider") {
+        m_draft_settings.debrid_provider = (m_draft_settings.debrid_provider + 1) % 5;
     }
     m_settings_validation_key.clear();
     m_settings_validation_error.clear();
@@ -664,6 +696,84 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
         SettingControlType::kToggleSwitch,
         s.show_completion_notification ? "Enabled" : "Muted", "Enabled",
         s.show_completion_notification, s.show_completion_notification != saved.show_completion_notification);
+
+    // 7b. Integrations & Remote (Remote Control, Aria2 RPC, Click'n'Load 2, Debrid)
+    add_item(
+        "remote_control_enabled", SettingsCategory::kBrowserIntegration, "Remote Control Server",
+        "Enable LAN Remote Control",
+        "Start the local Remote Control HTTP API for mobile/LAN companion pairing.",
+        SettingControlType::kToggleSwitch,
+        s.remote_control_enabled ? "Enabled" : "Disabled", "Disabled",
+        s.remote_control_enabled, s.remote_control_enabled != saved.remote_control_enabled);
+    add_item(
+        "remote_control_port", SettingsCategory::kBrowserIntegration, "Remote Control Server",
+        "Remote Control Port",
+        "Loopback/LAN listening port for Remote Control (8463 or 8464).",
+        SettingControlType::kNumericStepper,
+        std::to_string(s.remote_control_port), "8463",
+        false, s.remote_control_port != saved.remote_control_port);
+    add_item(
+        "remote_generate_pair_code", SettingsCategory::kBrowserIntegration, "Remote Control Server",
+        "Generate 6-Digit Pairing Code",
+        "Generate a 5-minute pairing code for a new Remote Control client.",
+        SettingControlType::kActionButton,
+        "Generate Code", "", false, false);
+    add_item(
+        "aria2_rpc_enabled", SettingsCategory::kBrowserIntegration, "Aria2 JSON-RPC Server",
+        "Enable Aria2 JSON-RPC Listener",
+        "Expose an Aria2-compatible JSON-RPC 2.0 endpoint for external tools and browser scripts.",
+        SettingControlType::kToggleSwitch,
+        s.aria2_rpc_enabled ? "Enabled" : "Disabled", "Disabled",
+        s.aria2_rpc_enabled, s.aria2_rpc_enabled != saved.aria2_rpc_enabled);
+    add_item(
+        "aria2_rpc_port", SettingsCategory::kBrowserIntegration, "Aria2 JSON-RPC Server",
+        "Aria2 JSON-RPC Port",
+        "Listening port for Aria2 JSON-RPC requests (default 6800).",
+        SettingControlType::kNumericStepper,
+        std::to_string(s.aria2_rpc_port), "6800",
+        false, s.aria2_rpc_port != saved.aria2_rpc_port);
+    add_item(
+        "aria2_set_secret", SettingsCategory::kBrowserIntegration, "Aria2 JSON-RPC Server",
+        "Configure Aria2 RPC Secret",
+        "Set the token:<secret> authentication key required for Aria2 JSON-RPC calls.",
+        SettingControlType::kActionButton,
+        s.aria2_rpc_secret.empty() ? "Set Secret" : "Update Secret", "", false, false);
+    add_item(
+        "cnl2_enabled", SettingsCategory::kBrowserIntegration, "Click'n'Load 2",
+        "Enable Click'n'Load 2 Listener",
+        "Listen on 127.0.0.1 for encrypted DLC/Click'n'Load 2 link packages.",
+        SettingControlType::kToggleSwitch,
+        s.cnl2_enabled ? "Enabled" : "Disabled", "Disabled",
+        s.cnl2_enabled, s.cnl2_enabled != saved.cnl2_enabled);
+    add_item(
+        "cnl2_port", SettingsCategory::kBrowserIntegration, "Click'n'Load 2",
+        "Click'n'Load 2 Port",
+        "Listening port for Click'n'Load 2 requests (default 9666).",
+        SettingControlType::kNumericStepper,
+        std::to_string(s.cnl2_port), "9666",
+        false, s.cnl2_port != saved.cnl2_port);
+    const char* debrid_names[] = {"Real-Debrid", "AllDebrid", "Premiumize", "TorBox", "Mega-Debrid"};
+    const std::string debrid_label = debrid_names[std::clamp(s.debrid_provider, 0, 4)];
+    add_item(
+        "debrid_enabled", SettingsCategory::kBrowserIntegration, "Debrid Providers",
+        "Enable Debrid Link Resolution",
+        "Unlock premium hoster links and cached magnets via your configured Debrid account.",
+        SettingControlType::kToggleSwitch,
+        s.debrid_enabled ? "Enabled" : "Disabled", "Disabled",
+        s.debrid_enabled, s.debrid_enabled != saved.debrid_enabled);
+    add_item(
+        "debrid_provider", SettingsCategory::kBrowserIntegration, "Debrid Providers",
+        "Active Debrid Provider",
+        "Cycle between Real-Debrid, AllDebrid, Premiumize, TorBox, and Mega-Debrid.",
+        SettingControlType::kNumericStepper,
+        debrid_label, "Real-Debrid",
+        false, s.debrid_provider != saved.debrid_provider);
+    add_item(
+        "debrid_set_key", SettingsCategory::kBrowserIntegration, "Debrid Providers",
+        "Configure Debrid API Key",
+        "Store an encrypted API key (Windows DPAPI) for the selected Debrid provider.",
+        SettingControlType::kActionButton,
+        s.debrid_api_key_encrypted.empty() ? "Set API Key" : "Key Saved", "", false, false);
 
     // 8. Keyboard Shortcuts (read-only; shortcuts are not customizable)
     const auto add_shortcut = [&](std::string key, std::string action, std::string chord) {

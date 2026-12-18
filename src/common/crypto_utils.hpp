@@ -14,9 +14,13 @@ namespace radium {
 class CryptoUtils {
 public:
     static Result<std::string> ComputeFileSha256Hex(const std::filesystem::path& file_path);
+    static Result<std::string> ComputeFileSha512Hex(const std::filesystem::path& file_path);
+    static Result<std::string> ComputeFileSha1Hex(const std::filesystem::path& file_path);
     static Result<std::string> ComputeFileMd5Hex(const std::filesystem::path& file_path);
+    static Result<std::string> ComputeFileCrc32Hex(const std::filesystem::path& file_path);
     static std::string ComputeBufferSha256Hex(std::string_view data);
     static std::string ComputeBufferSha1Hex(std::string_view data);
+    static std::string ComputeBufferCrc32Hex(std::string_view data);
     static std::vector<uint8_t> ComputeBufferSha1Raw(const uint8_t* data, size_t len);
 
     // Encrypts sensitive session headers (Cookie, Authorization) at rest.
@@ -27,6 +31,9 @@ public:
     // RFC 4648 Base64 encoding and decoding
     static std::string Base64Encode(std::string_view data);
     static std::vector<uint8_t> Base64Decode(std::string_view data);
+
+    // Constant-time byte comparison for tokens, hashes, and secrets
+    static bool ConstantTimeEquals(std::string_view a, std::string_view b) noexcept;
 };
 
 } // namespace radium

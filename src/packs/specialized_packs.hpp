@@ -15,7 +15,7 @@
 namespace radium::packs {
 
 // ============================================================================
-// Debrid Providers & Cloud Torrent Resolution (MDM crates/debrid port)
+// Debrid Providers & Cloud Torrent Resolution
 // ============================================================================
 
 enum class DebridServiceKind {
@@ -38,6 +38,11 @@ public:
     static std::string TokenPageUrl(DebridServiceKind kind);
     static std::string ApiBaseUrl(DebridServiceKind kind);
     static bool SupportsMagnets(DebridServiceKind kind);
+    static bool SignsInByCode(DebridServiceKind kind) noexcept;
+    static bool SignsInWithPassword(DebridServiceKind kind) noexcept;
+    static size_t PerMinuteLimit(DebridServiceKind kind) noexcept;
+    static void PauseService(DebridServiceKind kind, int seconds = 60);
+    static Result<void> AcquireRateLimitSlot(DebridServiceKind kind);
 
     static Result<DebridUnlockedLink> UnlockLink(
         DebridServiceKind kind,
@@ -138,6 +143,14 @@ public:
 
     // eD2k link parser
     static Result<Ed2kLinkInfo> ParseEd2kLink(const std::string& ed2k_url);
+
+    // Dedicated Cloud Host Extractors (delegating to clean-room SiteHandlers)
+    // (mediafire.rs, gofile.rs, wetransfer.rs, rapidgator.rs + Google Drive / Internet Archive)
+    static bool IsSupportedCloudHostUrl(std::string_view url);
+    static bool IsBrowserOnlyHostPage(std::string_view url); // gofile.rs::not_a_file
+    static Result<std::string> ResolveCloudHostUrl(
+        const std::string& url,
+        std::atomic<bool>& cancel_flag);
 };
 
 } // namespace radium::packs

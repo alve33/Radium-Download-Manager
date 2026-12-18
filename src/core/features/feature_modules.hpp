@@ -103,6 +103,16 @@ public:
     std::string_view Name() const noexcept override { return "SpecializedUrlPacks"; }
     bool IsEnabled() const noexcept override { return m_enabled; }
 
+    application::FeaturePackDescriptor Descriptor() const override {
+        return application::FeaturePackDescriptor{
+            "specialized_url_packs", "2.2.1", 80,
+            R"({"enableDebrid":true,"enableMirrors":true})",
+            "specialized_pack_card"
+        };
+    }
+    bool CanHandleUrl(std::string_view url) const noexcept override;
+    bool ParseTaskUrl(std::string_view url, TaskModel& out_task) const override;
+
     Result<void> Initialize() override {
         m_initialized.store(true);
         return Result<void>::Ok();
@@ -117,6 +127,40 @@ public:
 private:
     bool m_enabled{true};
     std::atomic<bool> m_initialized{false};
+};
+
+class DebridFeatureModule final : public application::IFeatureModule {
+public:
+    explicit DebridFeatureModule(bool enabled) : m_enabled(enabled) {}
+
+    std::string_view Name() const noexcept override { return "DebridManager"; }
+    bool IsEnabled() const noexcept override { return m_enabled; }
+    application::FeaturePackDescriptor Descriptor() const override {
+        return application::FeaturePackDescriptor{
+            "debrid_manager", "2.2.1", 70,
+            R"({"providers":["realdebrid","alldebrid","premiumize","torbox","megadebrid"]})",
+            "debrid_card"
+        };
+    }
+    bool CanHandleUrl(std::string_view url) const noexcept override;
+    bool ParseTaskUrl(std::string_view url, TaskModel& out_task) const override;
+    void ConfigureProvider(int provider_kind, std::string api_token);
+    Result<std::string> ResolveUrl(const std::string& url, std::atomic<bool>& cancel_flag) const;
+    Result<std::string> ResolveMagnet(const std::string& magnet_url, std::atomic<bool>& cancel_flag) const;
+    Result<void> Initialize() override {
+        m_initialized.store(true);
+        return Result<void>::Ok();
+    }
+    void Shutdown() override {
+        m_initialized.store(false);
+    }
+    bool IsInitialized() const noexcept { return m_initialized.load(); }
+
+private:
+    bool m_enabled{true};
+    std::atomic<bool> m_initialized{false};
+    int m_provider_kind{0};
+    std::string m_api_token;
 };
 
 } // namespace radium::core

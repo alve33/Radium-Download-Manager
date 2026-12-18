@@ -18,6 +18,7 @@
 #include "core/download_controller.hpp"
 #include "ipc/ipc_server.hpp"
 #include "platform/windows_integrations.hpp"
+#include "platform/windows/crash_handler.hpp"
 #include "remote/remote_control.hpp"
 #include "ui/win32_main_window.hpp"
 #include "ui/win32_messages.hpp"
@@ -75,6 +76,7 @@ int main(int argc, char* argv[]) {
     if (auto cm_args = radium::remote::CrashMonitorArgs::Parse(argc, argv)) {
         return radium::remote::CrashWatchdog::RunMonitorLoop(*cm_args);
     }
+    radium::platform::InstallWindowsCrashHandler();
 #if defined(__GLIBC__)
     // Cap glibc malloc arenas to 2 so 8-connection worker threads do not allocate 8 x 64 MiB virtual/resident arenas
     mallopt(M_ARENA_MAX, 2);

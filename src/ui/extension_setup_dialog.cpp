@@ -4,11 +4,13 @@
 
 #include "common/path_sanitizer.hpp"
 #include "common/version.hpp"
+#include "ui/design/win32_theme_helpers.hpp"
 
 #ifdef _WIN32
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <shlobj.h>
 
 #include <atomic>
 #include <memory>
@@ -24,24 +26,17 @@ constexpr UINT WM_EXT_DONE     = WM_APP + 211;
 constexpr int IDC_EXT_PRIMARY_BTN  = 8101;
 constexpr int IDC_EXT_LATER_BTN    = 8102;
 constexpr int IDC_EXT_PROGRESS     = 8103;
+constexpr int IDC_OOBE_FOLDER_EDIT = 8104;
+constexpr int IDC_OOBE_BROWSE_BTN  = 8105;
+constexpr int IDC_OOBE_AV_CHECK    = 8106;
 
 constexpr int IDC_INST_PATH_EDIT   = 8201;
 constexpr int IDC_INST_OPEN_BTN    = 8202;
 constexpr int IDC_INST_COPY_BTN    = 8203;
 constexpr int IDC_INST_DONE_BTN    = 8204;
 
-std::wstring Utf8ToW(std::string_view s) {
-    if (s.empty()) return {};
-    int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (needed <= 0) return {};
-    std::wstring w(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), needed);
-    return w;
-}
-
 void ApplyDarkTitleBar(HWND hwnd, const ThemePalette& palette) {
-    BOOL dark = (palette.mode == ThemeMode::kDark) ? TRUE : FALSE;
-    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+    ApplyNativeWindowTheme(hwnd, palette);
 }
 
 HFONT CreateUiFont(int px, int weight) {
@@ -119,6 +114,9 @@ struct SetupDialogContext {
     HWND hPrimaryBtn{nullptr};
     HWND hLaterBtn{nullptr};
     HWND hProgress{nullptr};
+    HWND hFolderEdit{nullptr};
+    HWND hBrowseBtn{nullptr};
+    HWND hAvCheck{nullptr};
     HFONT hFontTitle{nullptr};
     HFONT hFontBody{nullptr};
     HFONT hFontBold{nullptr};
@@ -208,12 +206,47 @@ LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             SendMessageW(ctx->hPrimaryBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold), TRUE);
 
             ctx->hLaterBtn = CreateWindowExW(
-                0, L"BUTTON", ctx->is_first_launch ? L"Later" : L"Cancel",
+                0, L"BUTTON", ctx->is_first_launch ? L"Skip for Now" : L"Cancel",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 rc.right - pad - btn_w1 - gap - btn_w2, btn_y, btn_w2, btn_h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EXT_LATER_BTN)),
                 GetModuleHandleW(nullptr), nullptr);
             SendMessageW(ctx->hLaterBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold), TRUE);
+
+            if (ctx->is_first_launch && ctx->controller) {
+                const auto s = ctx->controller->GetSettings();
+                const int row_y = pad + DesignSystem::ScaleForDpi(96, ctx->dpi);
+                const int browse_w = DesignSystem::ScaleForDpi(88, ctx->dpi);
+                const int edit_h = DesignSystem::ScaleForDpi(28, ctx->dpi);
+                std::wstring init_dir = Utf8ToW(s.default_download_dir.empty()
+                    ? PathSanitizer::PathToUtf8(PathSanitizer::GetDefaultDownloadDir())
+                    : s.default_download_dir);
+                ctx->hFolderEdit = CreateWindowExW(
+                    WS_EX_CLIENTEDGE, L"EDIT", init_dir.c_str(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY,
+                    pad, row_y, rc.right - 2 * pad - browse_w - gap, edit_h,
+                    hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_OOBE_FOLDER_EDIT)),
+                    GetModuleHandleW(nullptr), nullptr);
+                SendMessageW(ctx->hFolderEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+
+                ctx->hBrowseBtn = CreateWindowExW(
+                    0, L"BUTTON", L"Browse...",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                    rc.right - pad - browse_w, row_y, browse_w, edit_h,
+                    hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_OOBE_BROWSE_BTN)),
+                    GetModuleHandleW(nullptr), nullptr);
+                SendMessageW(ctx->hBrowseBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold), TRUE);
+
+                ctx->hAvCheck = CreateWindowExW(
+                    0, L"BUTTON", L"Strict Windows Defender antivirus scan on download completion",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                    pad, row_y + DesignSystem::ScaleForDpi(42, ctx->dpi),
+                    rc.right - 2 * pad, DesignSystem::ScaleForDpi(24, ctx->dpi),
+                    hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_OOBE_AV_CHECK)),
+                    GetModuleHandleW(nullptr), nullptr);
+                SendMessageW(ctx->hAvCheck, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+                SendMessageW(ctx->hAvCheck, BM_SETCHECK, s.av_strict_mode ? BST_CHECKED : BST_UNCHECKED, 0);
+            }
 
             if (!ctx->is_first_launch) {
                 PostMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_EXT_PRIMARY_BTN, BN_CLICKED), 0);
@@ -237,7 +270,7 @@ LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             SetTextColor(hdc, ctx->palette.text_primary.ToWin32ColorRef());
             RECT title_rc{pad, y, rc.right - pad, y + DesignSystem::ScaleForDpi(30, ctx->dpi)};
             DrawTextW(hdc,
-                ctx->is_first_launch ? L"Set up your browser extension" : L"Download or Update Browser Extension",
+                ctx->is_first_launch ? L"Welcome to Radium — Quick Setup" : L"Download or Update Browser Extension",
                 -1, &title_rc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             y += DesignSystem::ScaleForDpi(38, ctx->dpi);
 
@@ -245,7 +278,9 @@ LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             SetTextColor(hdc, ctx->palette.text_secondary.ToWin32ColorRef());
             RECT body_rc{pad, y, rc.right - pad, y + DesignSystem::ScaleForDpi(48, ctx->dpi)};
             DrawTextW(hdc,
-                L"Install the Radium browser extension to detect browser downloads and send them directly to Radium.",
+                ctx->is_first_launch
+                    ? L"Choose your default download folder, security preference, and install the browser extension."
+                    : L"Install the Radium browser extension to detect browser downloads and send them directly to Radium.",
                 -1, &body_rc, DT_LEFT | DT_WORDBREAK);
             y += DesignSystem::ScaleForDpi(52, ctx->dpi);
 
@@ -321,11 +356,45 @@ LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
         case WM_COMMAND: {
             int id = LOWORD(wParam);
+            auto save_oobe_prefs = [&]() {
+                if (!ctx || !ctx->is_first_launch || !ctx->controller) return;
+                auto s = ctx->controller->GetSettings();
+                if (ctx->hFolderEdit) {
+                    wchar_t dir_buf[MAX_PATH]{};
+                    GetWindowTextW(ctx->hFolderEdit, dir_buf, MAX_PATH);
+                    std::string chosen = PathSanitizer::PathToUtf8(std::filesystem::path(dir_buf));
+                    if (!chosen.empty()) {
+                        s.default_download_dir = chosen;
+                        s.default_download_dir_user_selected = true;
+                    }
+                }
+                if (ctx->hAvCheck) {
+                    s.av_strict_mode = (SendMessageW(ctx->hAvCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                }
+                ctx->controller->UpdateSettings(s);
+            };
+            if (id == IDC_OOBE_BROWSE_BTN && ctx && ctx->hFolderEdit) {
+                BROWSEINFOW bi{};
+                bi.hwndOwner = hwnd;
+                bi.lpszTitle = L"Select Default Download Folder";
+                bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+                PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+                if (pidl) {
+                    wchar_t path_buf[MAX_PATH]{};
+                    if (SHGetPathFromIDListW(pidl, path_buf)) {
+                        SetWindowTextW(ctx->hFolderEdit, path_buf);
+                    }
+                    CoTaskMemFree(pidl);
+                }
+                return 0;
+            }
             if (id == IDC_EXT_PRIMARY_BTN && !ctx->downloading) {
+                save_oobe_prefs();
                 StartDownloadWorker(hwnd, ctx);
                 return 0;
             }
             if (id == IDC_EXT_LATER_BTN && !ctx->downloading) {
+                save_oobe_prefs();
                 if (ctx && ctx->is_first_launch && ctx->controller) {
                     ctx->controller->MarkExtensionOnboardingDisplayed("later");
                 }
@@ -641,15 +710,15 @@ void ShowExtensionSetupDialogWin32(
     } else {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &prc, 0);
     }
-    int dlg_w = DesignSystem::ScaleForDpi(540, dpi);
-    int dlg_h = DesignSystem::ScaleForDpi(280, dpi);
+    int dlg_w = DesignSystem::ScaleForDpi(is_first_launch ? 560 : 540, dpi);
+    int dlg_h = DesignSystem::ScaleForDpi(is_first_launch ? 370 : 280, dpi);
     int dlg_x = prc.left + (prc.right - prc.left - dlg_w) / 2;
     int dlg_y = prc.top + (prc.bottom - prc.top - dlg_h) / 2;
 
     HWND hDlg = CreateWindowExW(
         (hwnd_parent ? 0 : WS_EX_APPWINDOW) | WS_EX_CONTROLPARENT,
         L"Radium_ExtensionSetupDialogClass",
-        is_first_launch ? L"Browser Extension Setup" : L"Download Browser Extension",
+        is_first_launch ? L"Welcome to Radium" : L"Download Browser Extension",
         WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
         dlg_x, dlg_y, dlg_w, dlg_h,
         hwnd_parent, nullptr, hInst, &ctx);

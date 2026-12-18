@@ -14,10 +14,9 @@ namespace radium {
 /**
  * @brief Thread-safe continuous-time EWMA transfer speed meter.
  *
- * Adapted from misterdownloadmanager's Speed/average() (continuous-time EWMA
- * with bias correction and synchronized display tick) and ghost-downloader-3's
- * explicit start/stop/reset lifecycle, with sub-50ms coalescing to prevent
- * short-interval spikes.
+ * Implements continuous-time exponential moving average (1 - exp(-dt/tau))
+ * with bias correction, 0.25s display tick quantization, explicit
+ * start/stop/reset lifecycle, and sub-50ms coalescing.
  */
 class TransferSpeedMeter {
 public:

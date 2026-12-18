@@ -75,6 +75,32 @@ int main() {
         }
     }
 
+    // 3b. Core layer must never include UI headers
+    const std::vector<std::string> core_forbidden = {
+        "ui/"
+    };
+    for (const auto& entry : fs::recursive_directory_iterator(src_root / "core")) {
+        if (!entry.is_regular_file()) continue;
+        std::string hit;
+        if (ContainsForbiddenInclude(entry.path(), core_forbidden, hit)) {
+            std::cerr << "ARCH VIOLATION [core]: " << entry.path().string() << " includes " << hit << "\n";
+            ++failures;
+        }
+    }
+
+    // 3c. Core feature modules must never include SQLite or storage headers
+    const std::vector<std::string> features_forbidden = {
+        "sqlite3.h", "storage/"
+    };
+    for (const auto& entry : fs::recursive_directory_iterator(src_root / "core" / "features")) {
+        if (!entry.is_regular_file()) continue;
+        std::string hit;
+        if (ContainsForbiddenInclude(entry.path(), features_forbidden, hit)) {
+            std::cerr << "ARCH VIOLATION [core/features]: " << entry.path().string() << " includes " << hit << "\n";
+            ++failures;
+        }
+    }
+
     // 4. Verify pure domain rules execute without Win32 or SQLite
     if (!radium::domain::IsValidTimeFormat("14:30") || radium::domain::IsValidTimeFormat("25:99")) {
         std::cerr << "DOMAIN RULE FAILURE: IsValidTimeFormat\n";

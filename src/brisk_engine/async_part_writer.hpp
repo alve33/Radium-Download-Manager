@@ -24,6 +24,7 @@ public:
     explicit GlobalWriteBudget(uint64_t capacity_bytes = kDefaultCapacityBytes);
 
     static std::shared_ptr<GlobalWriteBudget> Shared();
+    static uint64_t ComputeSystemCappedCapacity() noexcept;
 
     bool Acquire(uint64_t bytes,
                  const std::atomic<bool>* cancel = nullptr,
@@ -50,6 +51,8 @@ struct AsyncPartWriterStats {
     uint64_t write_total_us{0};
     uint64_t write_max_us{0};
     uint64_t coalesced_ops{0};
+    uint64_t flush_syncs{0};
+    uint64_t flush_skipped{0};
 };
 
 struct AsyncPartWriterConfig {
@@ -89,6 +92,11 @@ public:
     Result<void> Close(bool complete, uint64_t final_size = 0);
 
     bool HasWriteError() const noexcept;
+    bool IsBackpressured() const noexcept;
+    bool ShouldFlushToDisk(uint64_t bytes_since_sync,
+                           std::chrono::milliseconds elapsed_since_sync,
+                           std::chrono::milliseconds last_sync_took,
+                           uint64_t covered_bytes_last_sync) const noexcept;
     Result<void> LastError() const;
     AsyncPartWriterStats Stats() const noexcept;
 
@@ -121,9 +129,12 @@ private:
     bool SyncFileToDisk();
     void RecordIoError(const std::string& code, const std::string& message);
     void CloseHandleOnly();
+    std::vector<uint8_t> AcquirePoolBuffer(size_t min_capacity);
+    void RecyclePoolBuffer(std::vector<uint8_t>&& buf);
 
     AsyncPartWriterConfig m_cfg;
     std::shared_ptr<GlobalWriteBudget> m_budget;
+    std::unique_ptr<GlobalWriteBudget> m_task_budget;
     std::filesystem::path m_path;
 
 #ifdef _WIN32
@@ -155,6 +166,18 @@ private:
     std::atomic<uint64_t> m_stat_write_total_us{0};
     std::atomic<uint64_t> m_stat_write_max_us{0};
     std::atomic<uint64_t> m_stat_coalesced_ops{0};
+    std::atomic<uint64_t> m_stat_flush_syncs{0};
+    std::atomic<uint64_t> m_stat_flush_skipped{0};
+
+    uint64_t m_bytes_since_sync{0};
+    std::chrono::steady_clock::time_point m_last_sync_tp{std::chrono::steady_clock::now()};
+    std::chrono::milliseconds m_last_sync_took{0};
+    uint64_t m_covered_bytes_last_sync{0};
+
+    static constexpr size_t kPoolBlockBytes = 262144;
+    static constexpr size_t kMaxSpareBlocks = 16;
+    mutable std::mutex m_pool_mu;
+    std::vector<std::vector<uint8_t>> m_spare_buffers;
 
     std::thread m_writer_thread;
 };

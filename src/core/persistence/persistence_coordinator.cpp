@@ -11,6 +11,7 @@
 #include "common/json_mini.hpp"
 #include "common/logger.hpp"
 #include "common/path_sanitizer.hpp"
+#include "common/settings_serializer.hpp"
 #include "common/startup_diagnostic.hpp"
 #include "platform/windows_integrations.hpp"
 
@@ -91,7 +92,7 @@ void DownloadController::LoadPersistedSettingsLocked() {
         m_settings.show_completion_notification = val["showCompletionNotification"].as_bool(true);
         m_settings.av_strict_mode = val["avStrictMode"].as_bool(false);
 
-        m_settings.proxy_mode = val["proxyMode"].as_string("direct");
+        m_settings.proxy_mode = val["proxyMode"].as_string("system");
         m_settings.proxy_server = val["proxyServer"].as_string("");
         m_settings.proxy_bypass = val["proxyBypass"].as_string("");
         m_settings.proxy_username = val["proxyUsername"].as_string("");
@@ -120,6 +121,26 @@ void DownloadController::LoadPersistedSettingsLocked() {
         m_settings.retry_interval_sec = std::clamp<uint32_t>(
             static_cast<uint32_t>(val["retryIntervalSec"].as_int64(15)), 1u, 3600u);
         m_settings.queue_completion_action = val["queueCompletionAction"].as_string("NONE");
+        m_settings.enable_bot_check_fallback = val["enableBotCheckFallback"].as_bool(true);
+        m_settings.mark_of_the_web = val["markOfTheWeb"].as_bool(true);
+        m_settings.prevent_sleep = val["preventSleep"].as_bool(true);
+        m_settings.run_at_login = val["runAtLogin"].as_bool(false);
+        m_settings.monitor_clipboard = val["monitorClipboard"].as_bool(false);
+        m_settings.show_drop_target = val["showDropTarget"].as_bool(false);
+        m_settings.quota_max_mb = static_cast<uint64_t>(std::max<int64_t>(0, val["quotaMaxMb"].as_int64(0)));
+        m_settings.quota_window_hours = std::clamp<uint32_t>(
+            static_cast<uint32_t>(val["quotaWindowHours"].as_int64(24)), 1u, 8760u);
+        m_settings.enable_category_subfolders = val["enableCategorySubfolders"].as_bool(false);
+        m_settings.remote_control_enabled = val["remoteControlEnabled"].as_bool(false);
+        m_settings.remote_control_port = static_cast<uint16_t>(std::clamp<int64_t>(val["remoteControlPort"].as_int64(8463), 1024, 65535));
+        m_settings.aria2_rpc_enabled = val["aria2RpcEnabled"].as_bool(false);
+        m_settings.aria2_rpc_port = static_cast<uint16_t>(std::clamp<int64_t>(val["aria2RpcPort"].as_int64(6800), 1024, 65535));
+        m_settings.aria2_rpc_secret = val["aria2RpcSecret"].as_string("");
+        m_settings.cnl2_enabled = val["cnl2Enabled"].as_bool(false);
+        m_settings.cnl2_port = static_cast<uint16_t>(std::clamp<int64_t>(val["cnl2Port"].as_int64(9666), 1024, 65535));
+        m_settings.debrid_enabled = val["debridEnabled"].as_bool(false);
+        m_settings.debrid_provider = static_cast<int>(std::clamp<int64_t>(val["debridProvider"].as_int64(0), 0, 4));
+        m_settings.debrid_api_key_encrypted = val["debridApiKeyEncrypted"].as_string("");
 
         if (migrate_legacy_conflict_default || migrate_legacy_download_default || migrate_legacy_system_language) SaveSettingsLocked();
 
@@ -131,49 +152,7 @@ void DownloadController::LoadPersistedSettingsLocked() {
 }
 
 std::string SerializeAppSettings(const AppSettings& settings) {
-    json::Value obj = json::Object{};
-    obj["theme"] = settings.theme;
-    obj["language"] = settings.language;
-    obj["maxConcurrentTasks"] = static_cast<int64_t>(settings.max_concurrent_tasks);
-    obj["speedLimitBps"] = static_cast<int64_t>(settings.speed_limit_bps);
-    obj["defaultConnectionsPerTask"] = static_cast<int64_t>(settings.default_connections_per_task);
-    obj["defaultDownloadDir"] = settings.default_download_dir;
-    obj["defaultDownloadDirUserSelected"] = settings.default_download_dir_user_selected;
-    obj["lastDownloadDir"] = settings.last_download_dir;
-    obj["conflictPolicy"] = ConflictPolicyToString(settings.conflict_policy);
-    obj["conflictPolicyVersion"] = static_cast<int64_t>(1);
-    obj["autoStartDownloads"] = settings.auto_start_downloads;
-    obj["stallTimeoutMs"] = static_cast<int64_t>(settings.stall_timeout_ms);
-    obj["minSplitBytes"] = static_cast<int64_t>(settings.min_split_bytes);
-    obj["browserCaptureEnabled"] = settings.browser_capture_enabled;
-    obj["minCaptureSizeBytes"] = static_cast<int64_t>(settings.min_capture_size_bytes);
-    obj["closeToTray"] = settings.close_to_tray;
-    obj["startMinimized"] = settings.start_minimized;
-    obj["reducedMotion"] = settings.reduced_motion;
-    obj["showCompletionNotification"] = settings.show_completion_notification;
-    obj["avStrictMode"] = settings.av_strict_mode;
-
-    obj["proxyMode"] = settings.proxy_mode;
-    obj["proxyServer"] = settings.proxy_server;
-    obj["proxyBypass"] = settings.proxy_bypass;
-    obj["proxyUsername"] = settings.proxy_username;
-    obj["proxyPasswordEncrypted"] = settings.proxy_password_encrypted;
-    obj["serverAuthUsername"] = settings.server_auth_username;
-    obj["serverAuthPasswordEncrypted"] = settings.server_auth_password_encrypted;
-
-    json::Value ext_cat_obj = json::Object{};
-    for (const auto& [k, v] : settings.custom_extension_categories) ext_cat_obj[k] = v;
-    obj["customExtensionCategories"] = ext_cat_obj;
-
-    json::Value site_rules_obj = json::Object{};
-    for (const auto& [k, v] : settings.site_rules) site_rules_obj[k] = v;
-    obj["siteRules"] = site_rules_obj;
-
-    obj["tableColumnWidths"] = settings.table_column_widths;
-    obj["maxAutoRetries"] = static_cast<int64_t>(settings.max_auto_retries);
-    obj["retryIntervalSec"] = static_cast<int64_t>(settings.retry_interval_sec);
-    obj["queueCompletionAction"] = settings.queue_completion_action;
-    return obj.dump();
+    return core::SettingsSerializer::SerializeFull(settings);
 }
 
 Result<void> DownloadController::SaveSettingsLocked() {
@@ -184,9 +163,8 @@ Result<void> DownloadController::SaveSettingsLocked() {
 void DownloadController::PersistLoop() {
     for (;;) {
         {
-            std::unique_lock<std::mutex> lock(m_persist_mu);
+            std::unique_lock<std::mutex> lock(m_mutex);
             m_persist_cv.wait_for(lock, std::chrono::milliseconds(2000), [&]() {
-                std::lock_guard<std::mutex> mlk(m_mutex);
                 return m_stopping;
             });
         }

@@ -185,6 +185,20 @@ Result<stream::StreamProbeResult> DesktopView::ProbeStreamForDialog(
     return res;
 }
 
+void DesktopView::ProbeStreamForDialogAsync(
+    const std::string& manifest_url,
+    const std::map<std::string, std::string>& headers,
+    const std::map<std::string, std::string>& auth_headers,
+    std::function<void(Result<stream::StreamProbeResult>)> on_done) {
+    auto* controller = &m_controller;
+    std::thread([controller, manifest_url, headers, auth_headers, on_done = std::move(on_done)]() {
+        auto res = controller->ProbeStream(manifest_url, headers, auth_headers);
+        if (on_done) {
+            on_done(std::move(res));
+        }
+    }).detach();
+}
+
 Result<TaskModel> DesktopView::ConfirmStreamSelectionDialog(
     const stream::StreamProbeResult& probe_result,
     const std::string& page_title,
@@ -375,7 +389,7 @@ Result<void> DesktopView::ActionCancelSelected() {
     if (ids.empty()) ids.insert(m_selected_task_id);
     Result<void> last_res = Result<void>::Ok();
     for (const auto& id : ids) {
-        auto r = m_controller.CancelTask(id);
+        auto r = m_controller.CancelTask(id, false);
         if (!r.ok()) last_res = r;
     }
     m_last_feedback_message = last_res.ok() ? "Canceled task(s)" : last_res.error->message;

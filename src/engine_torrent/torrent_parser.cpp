@@ -241,6 +241,11 @@ Result<TorrentInfo> TorrentParser::ParseTorrentBuffer(std::string_view data) {
         return Result<TorrentInfo>::Err("ERR_TORRENT_MALFORMED", "Missing piece length in torrent metainfo");
     }
 
+    const bool is_v2_only =
+        info_dict.contains("meta version") && info_dict["meta version"].is_int() &&
+        info_dict["meta version"].as_int() == 2 &&
+        info_dict.contains("file tree") && info_dict["file tree"].is_dict();
+
     // Pieces
     if (info_dict.contains("pieces") && info_dict["pieces"].is_string()) {
         const std::string& p_str = info_dict["pieces"].as_string();
@@ -253,9 +258,34 @@ Result<TorrentInfo> TorrentParser::ParseTorrentBuffer(std::string_view data) {
             const uint8_t* p = reinterpret_cast<const uint8_t*>(p_str.data() + (i * 20));
             info.pieces.emplace_back(p, p + 20);
         }
-    } else {
+    } else if (!is_v2_only) {
         return Result<TorrentInfo>::Err("ERR_TORRENT_PIECES", "Missing pieces in torrent metainfo");
     }
+
+    auto parse_file_tree = [&](auto& self_fn, const BencodeValue& node, const std::filesystem::path& prefix, uint64_t& cur_off) -> bool {
+        if (!node.is_dict()) return false;
+        for (const auto& [name, child] : node.as_dict()) {
+            if (!child.is_dict()) continue;
+            if (name.empty()) {
+                if (child.contains("length") && child["length"].is_int()) {
+                    int64_t flen = child["length"].as_int();
+                    if (flen < 0) return false;
+                    uint64_t len = static_cast<uint64_t>(flen);
+                    if (len > UINT64_MAX - cur_off) return false;
+                    TorrentFileEntry entry;
+                    entry.relative_path = prefix.empty() ? std::filesystem::path(info.name) : prefix;
+                    entry.length = len;
+                    entry.offset_in_torrent = cur_off;
+                    cur_off += len;
+                    info.files.push_back(std::move(entry));
+                }
+            } else {
+                std::filesystem::path next_prefix = prefix / PathSanitizer::SanitizeFileName(name);
+                if (!self_fn(self_fn, child, next_prefix, cur_off)) return false;
+            }
+        }
+        return true;
+    };
 
     // Files: single file vs multi-file
     if (info_dict.contains("files") && info_dict["files"].is_list()) {
@@ -303,6 +333,12 @@ Result<TorrentInfo> TorrentParser::ParseTorrentBuffer(std::string_view data) {
         entry.offset_in_torrent = 0;
         info.files.push_back(std::move(entry));
         info.total_length = len;
+    } else if (is_v2_only) {
+        uint64_t current_offset = 0;
+        if (!parse_file_tree(parse_file_tree, info_dict["file tree"], {}, current_offset)) {
+            return Result<TorrentInfo>::Err("ERR_TORRENT_MALFORMED", "Invalid BEP 52 file tree in torrent metainfo");
+        }
+        info.total_length = current_offset;
     } else {
         return Result<TorrentInfo>::Err("ERR_TORRENT_MALFORMED", "Missing file length in torrent metainfo");
     }
@@ -311,12 +347,14 @@ Result<TorrentInfo> TorrentParser::ParseTorrentBuffer(std::string_view data) {
         return Result<TorrentInfo>::Err("ERR_TORRENT_MALFORMED", "Total torrent length is 0 or no valid files found");
     }
 
-    // Verify pieces count against total_length and piece_length
-    size_t expected_pieces = static_cast<size_t>((info.total_length + info.piece_length - 1) / info.piece_length);
-    if (info.pieces.size() != expected_pieces) {
-        return Result<TorrentInfo>::Err("ERR_TORRENT_PIECES",
-            "Piece count mismatch: expected " + std::to_string(expected_pieces) +
-            ", got " + std::to_string(info.pieces.size()));
+    if (!is_v2_only) {
+        // Verify pieces count against total_length and piece_length
+        size_t expected_pieces = static_cast<size_t>((info.total_length + info.piece_length - 1) / info.piece_length);
+        if (info.pieces.size() != expected_pieces) {
+            return Result<TorrentInfo>::Err("ERR_TORRENT_PIECES",
+                "Piece count mismatch: expected " + std::to_string(expected_pieces) +
+                ", got " + std::to_string(info.pieces.size()));
+        }
     }
 
     return Result<TorrentInfo>::Ok(std::move(info));
@@ -355,6 +393,11 @@ Result<TorrentInfo> TorrentParser::ParseInfoDictionary(
         return Result<TorrentInfo>::Err("ERR_TORRENT_MALFORMED", "Missing piece length");
     }
 
+    const bool is_v2_only =
+        info_dict.contains("meta version") && info_dict["meta version"].is_int() &&
+        info_dict["meta version"].as_int() == 2 &&
+        info_dict.contains("file tree") && info_dict["file tree"].is_dict();
+
     if (info_dict.contains("pieces") && info_dict["pieces"].is_string()) {
         const std::string& p_str = info_dict["pieces"].as_string();
         if (p_str.empty() || p_str.size() % 20 != 0) return Result<TorrentInfo>::Err("ERR_TORRENT_PIECES", "Invalid pieces");
@@ -364,9 +407,30 @@ Result<TorrentInfo> TorrentParser::ParseInfoDictionary(
             const uint8_t* p = reinterpret_cast<const uint8_t*>(p_str.data() + (i * 20));
             info.pieces.emplace_back(p, p + 20);
         }
-    } else {
+    } else if (!is_v2_only) {
         return Result<TorrentInfo>::Err("ERR_TORRENT_PIECES", "Missing pieces");
     }
+
+    auto parse_file_tree = [&](auto& self_fn, const BencodeValue& node, const std::filesystem::path& prefix, uint64_t& cur_off) -> bool {
+        if (!node.is_dict()) return false;
+        for (const auto& [name, child] : node.as_dict()) {
+            if (!child.is_dict()) continue;
+            if (name.empty()) {
+                if (child.contains("length") && child["length"].is_int()) {
+                    int64_t flen = child["length"].as_int();
+                    if (flen < 0) return false;
+                    uint64_t len = static_cast<uint64_t>(flen);
+                    if (len > UINT64_MAX - cur_off) return false;
+                    TorrentFileEntry entry{prefix.empty() ? std::filesystem::path(info.name) : prefix, len, cur_off, true};
+                    cur_off += len;
+                    info.files.push_back(std::move(entry));
+                }
+            } else {
+                if (!self_fn(self_fn, child, prefix / PathSanitizer::SanitizeFileName(name), cur_off)) return false;
+            }
+        }
+        return true;
+    };
 
     if (info_dict.contains("files") && info_dict["files"].is_list()) {
         uint64_t current_offset = 0;
@@ -394,13 +458,21 @@ Result<TorrentInfo> TorrentParser::ParseInfoDictionary(
         TorrentFileEntry entry{info.name, len, 0, true};
         info.files.push_back(std::move(entry));
         info.total_length = len;
+    } else if (is_v2_only) {
+        uint64_t current_offset = 0;
+        if (!parse_file_tree(parse_file_tree, info_dict["file tree"], {}, current_offset)) {
+            return Result<TorrentInfo>::Err("ERR_TORRENT_MALFORMED", "Invalid BEP 52 file tree");
+        }
+        info.total_length = current_offset;
     } else {
         return Result<TorrentInfo>::Err("ERR_TORRENT_MALFORMED", "Missing length");
     }
 
     if (info.total_length == 0 || info.files.empty()) return Result<TorrentInfo>::Err("ERR_TORRENT_MALFORMED", "Zero length");
-    size_t expected_pieces = static_cast<size_t>((info.total_length + info.piece_length - 1) / info.piece_length);
-    if (info.pieces.size() != expected_pieces) return Result<TorrentInfo>::Err("ERR_TORRENT_PIECES", "Piece count mismatch");
+    if (!is_v2_only) {
+        size_t expected_pieces = static_cast<size_t>((info.total_length + info.piece_length - 1) / info.piece_length);
+        if (info.pieces.size() != expected_pieces) return Result<TorrentInfo>::Err("ERR_TORRENT_PIECES", "Piece count mismatch");
+    }
     return Result<TorrentInfo>::Ok(std::move(info));
 }
 

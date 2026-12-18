@@ -32,10 +32,12 @@ struct LiveSegment {
     // to keep-alive boundaries without cancelling healthy HTTP streams (UINT64_MAX = unset).
     std::atomic<uint64_t> request_end_hint{(std::numeric_limits<uint64_t>::max)()};
     std::atomic<int64_t> last_data_steady_ms{0};
+    std::atomic<uint64_t> last_speed_bps{0};
     // True while the current HTTP request still uses the pre-split end offset.
     // Prevents repeatedly shrinking one in-flight response before it observes
     // the first split and exits.
     std::atomic<bool> split_pending{false};
+    std::atomic<std::atomic<bool>*> active_cancel_flag{nullptr};
     mutable std::mutex write_mu;
     std::vector<std::pair<uint64_t, uint64_t>> extra_written_ranges;
 
@@ -49,6 +51,20 @@ struct LiveSegment {
 
     void SetRequestEndHint(uint64_t req_end) noexcept {
         request_end_hint.store(req_end, std::memory_order_release);
+    }
+
+    void AttachCancelFlag(std::atomic<bool>* flag) noexcept {
+        active_cancel_flag.store(flag, std::memory_order_release);
+    }
+
+    void DetachCancelFlag() noexcept {
+        active_cancel_flag.store(nullptr, std::memory_order_release);
+    }
+
+    void SignalPreemptCancel() noexcept {
+        if (auto* f = active_cancel_flag.load(std::memory_order_acquire)) {
+            f->store(true, std::memory_order_release);
+        }
     }
 
     void ClearRequestEndHint() noexcept {
@@ -88,6 +104,15 @@ public:
     // Pre-calculates balanced contiguous, non-overlapping partitions across initial_connections before workers launch
     void InitializeEquipartition(uint32_t initial_connections);
 
+    // Proportionally spreads existing open/resumed segments across target_connections
+    void SpreadOpenSegments(uint32_t target_connections);
+
+    // Converts damaged [start, end) byte intervals into a complete Segment partition with overlap prefix
+    static std::vector<Segment> SegmentsForDamagedRanges(
+        uint64_t total_bytes,
+        std::vector<std::pair<uint64_t, uint64_t>> bad_ranges,
+        uint64_t overlap_bytes = 64);
+
     // Validates that existing_segments forms a complete, non-overlapping partition of [0, total_bytes - 1]
     // with valid cursors, no gaps, no overlaps, and consistent completion flags (FDM-002, TG-01).
     static bool ValidateSegmentPartition(const std::vector<Segment>& segments, uint64_t total_bytes);
@@ -110,11 +135,14 @@ public:
     bool AllCompleted() const;
     bool AllWrittenAndCompleted() const;
     size_t ActiveWorkerCount() const;
+    size_t ActiveWorkerCountFast() const noexcept { return m_active_workers_approx.load(std::memory_order_relaxed); }
+    void RefreshActiveWorkerCountApprox() noexcept;
     bool CanSplitAnySegment() const;
     bool HasIncompleteUnassignedSegment() const;
 
-    // Event-driven worker wakeup & TTFB preemption (MDM planner.rs port)
+    // Event-driven worker wakeup & TTFB preemption
     void NotifyAll();
+    void CancelAllActiveSegments() const;
     void WaitForWork(int timeout_ms, const std::function<bool()>& stop_pred) const;
     void WaitForCompletionOrTick(int timeout_ms, const std::function<bool()>& stop_pred) const;
     void SetPreemptAfterMs(int64_t ms);
@@ -140,6 +168,7 @@ private:
     uint32_t m_next_segment_id{0};
     uint32_t m_consecutive_failures{0};
     uint32_t m_consecutive_successes{0};
+    std::atomic<uint32_t> m_active_workers_approx{0};
     std::vector<std::shared_ptr<LiveSegment>> m_segments;
 };
 

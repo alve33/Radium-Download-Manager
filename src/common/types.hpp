@@ -144,6 +144,7 @@ struct StreamSelectionOptions {
     std::string download_sections;        // Optional yt-dlp --download-sections (e.g. "*90-250")
     bool force_keyframes_at_cuts{false};  // Exact part cutting (--force-keyframes-at-cuts)
     bool download_danmaku{false};         // Optional Bilibili danmaku XML/ASS download
+    bool allow_playlist{false};           // Allow yt-dlp playlist expansion (--yes-playlist)
 };
 
 enum class PauseReason {
@@ -309,6 +310,18 @@ struct AppSettings {
     uint32_t quota_window_hours{24};
     bool enable_category_subfolders{false};
 
+    // Integrations, Remote Control, Aria2 RPC, Click'n'Load 2 & Debrid
+    bool remote_control_enabled{false};
+    uint16_t remote_control_port{8463};
+    bool aria2_rpc_enabled{false};
+    uint16_t aria2_rpc_port{6800};
+    std::string aria2_rpc_secret;
+    bool cnl2_enabled{false};
+    uint16_t cnl2_port{9666};
+    bool debrid_enabled{false};
+    int debrid_provider{0};
+    std::string debrid_api_key_encrypted;
+
     bool operator==(const AppSettings& other) const {
         return theme == other.theme &&
                language == other.language &&
@@ -341,7 +354,27 @@ struct AppSettings {
                max_auto_retries == other.max_auto_retries &&
                retry_interval_sec == other.retry_interval_sec &&
                queue_completion_action == other.queue_completion_action &&
-               table_column_widths == other.table_column_widths;
+               table_column_widths == other.table_column_widths &&
+               enable_bot_check_fallback == other.enable_bot_check_fallback &&
+               identity_presets == other.identity_presets &&
+               mark_of_the_web == other.mark_of_the_web &&
+               prevent_sleep == other.prevent_sleep &&
+               run_at_login == other.run_at_login &&
+               monitor_clipboard == other.monitor_clipboard &&
+               show_drop_target == other.show_drop_target &&
+               quota_max_mb == other.quota_max_mb &&
+               quota_window_hours == other.quota_window_hours &&
+               enable_category_subfolders == other.enable_category_subfolders &&
+               remote_control_enabled == other.remote_control_enabled &&
+               remote_control_port == other.remote_control_port &&
+               aria2_rpc_enabled == other.aria2_rpc_enabled &&
+               aria2_rpc_port == other.aria2_rpc_port &&
+               aria2_rpc_secret == other.aria2_rpc_secret &&
+               cnl2_enabled == other.cnl2_enabled &&
+               cnl2_port == other.cnl2_port &&
+               debrid_enabled == other.debrid_enabled &&
+               debrid_provider == other.debrid_provider &&
+               debrid_api_key_encrypted == other.debrid_api_key_encrypted;
     }
     bool operator!=(const AppSettings& other) const { return !(*this == other); }
 };

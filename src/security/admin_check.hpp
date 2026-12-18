@@ -5,6 +5,7 @@
 #pragma once
 
 #include <windows.h>
+#include <vector>
 
 namespace radium::security {
 
@@ -56,8 +57,8 @@ inline bool IsCurrentUserLocalAdmin() {
                         BOOL in_linked_admin = FALSE;
                         CheckTokenMembership(linked_token.LinkedToken, admin_sid, &in_linked_admin);
                         FreeSid(admin_sid);
-                        CloseHandle(linked_token.LinkedToken);
                         if (in_linked_admin) {
+                            CloseHandle(linked_token.LinkedToken);
                             CloseHandle(token);
                             return true;
                         }

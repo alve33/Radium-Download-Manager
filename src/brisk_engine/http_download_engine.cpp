@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "brisk_engine/http_download_engine.hpp"
+#include "brisk_engine/http_integrity_helpers.hpp"
+#include "brisk_engine/lightweight_thread.hpp"
+#include "brisk_engine/link_throughput_monitor.hpp"
+#include "brisk_engine/mirror_pool.hpp"
 
 #include "brisk_engine/async_part_writer.hpp"
 #include "brisk_engine/http_client.hpp"
@@ -14,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 #include <iomanip>
 #include <random>
 #include <sstream>
@@ -99,6 +104,62 @@ bool ReadPartFileSlice(const std::filesystem::path& path, uint8_t* data, size_t 
     return r == static_cast<ssize_t>(len);
 #endif
 }
+
+bool IsStrongEtag(const std::string& etag) noexcept {
+    if (etag.size() < 2 || etag.front() != '"' || etag.back() != '"') {
+        return false;
+    }
+    return etag.find('"', 1) == etag.size() - 1;
+}
+
+bool ValidateResponseValidators(const std::string& expected_etag,
+                                const std::string& expected_etag_host,
+                                const std::string& current_host,
+                                const std::string& expected_last_modified,
+                                uint64_t expected_total_bytes,
+                                const HttpResponseMeta& meta,
+                                std::string& mismatch_reason) {
+    if (!expected_etag.empty() && IsStrongEtag(expected_etag) &&
+        !meta.etag.empty() && IsStrongEtag(meta.etag)) {
+        if (expected_etag_host.empty() || expected_etag_host == current_host) {
+            if (expected_etag != meta.etag) {
+                mismatch_reason = "Remote ETag changed from " + expected_etag + " to " + meta.etag;
+                return false;
+            }
+        }
+    }
+    if (!expected_last_modified.empty() && !meta.last_modified.empty() &&
+        expected_last_modified != meta.last_modified) {
+        mismatch_reason = "Remote Last-Modified changed from " + expected_last_modified +
+                          " to " + meta.last_modified;
+        return false;
+    }
+    if (expected_total_bytes > 0 && meta.range_total > 0 && meta.range_total != expected_total_bytes) {
+        mismatch_reason = "Remote file size changed (expected " + std::to_string(expected_total_bytes) +
+                          ", got " + std::to_string(meta.range_total) + ")";
+        return false;
+    }
+    return true;
+}
+
+// Sliding-window aggregate link throughput meter backed by clean-room AggregateThroughputTracker.
+// Measures 1-second non-stalled intervals and applies 7/8 exponential decay to prevent
+// transient startup bursts from skewing slow-worker recycling thresholds.
+class SlidingLinkMeter {
+public:
+    static constexpr int64_t kWindowMs = 1000;
+
+    void Note(uint64_t total_received, bool disk_held_recently) {
+        m_tracker.RecordSample(total_received, disk_held_recently);
+    }
+
+    uint64_t BestBps() const {
+        return m_tracker.PeakBps();
+    }
+
+private:
+    throughput::AggregateThroughputTracker m_tracker;
+};
 
 } // namespace
 
@@ -242,45 +303,32 @@ HostLimits& HostLimits::Global() {
 }
 
 std::optional<uint32_t> HostLimits::GetCap(const std::string& host) {
-    if (host.empty()) return std::nullopt;
-    std::lock_guard<std::mutex> lk(m_mu);
-    auto it = m_hosts.find(host);
-    if (it == m_hosts.end()) return std::nullopt;
-    auto now = std::chrono::steady_clock::now();
-    if (now - it->second.at >= std::chrono::minutes(10)) {
-        m_hosts.erase(it);
-        return std::nullopt;
-    }
-    if (it->second.seen >= 2) {
-        return it->second.cap;
-    }
-    return std::nullopt;
+    return m_policy.QueryLimit(host);
 }
 
 std::optional<uint32_t> HostLimits::RecordRefusal(const std::string& host, uint32_t working) {
-    if (host.empty()) return std::nullopt;
-    uint32_t w = std::max<uint32_t>(1, working);
-    std::lock_guard<std::mutex> lk(m_mu);
-    auto now = std::chrono::steady_clock::now();
-    auto& l = m_hosts[host];
-    if (l.seen == 0 || (now - l.at >= std::chrono::minutes(10))) {
-        l = Learned{w, 0, now};
-    } else {
-        l.cap = std::min(l.cap, w);
-    }
-    l.seen += 1;
-    l.at = now;
-    if (l.seen >= 2) return l.cap;
-    return std::nullopt;
+    return m_policy.NotifyConnectionRefused(host, working);
 }
 
 void HostLimits::RecordWorking(const std::string& host, uint32_t working) {
-    if (host.empty()) return;
-    std::lock_guard<std::mutex> lk(m_mu);
-    auto it = m_hosts.find(host);
-    if (it != m_hosts.end() && working > it->second.cap) {
-        it->second.cap = working;
+    m_policy.NotifyActiveTransfers(host, working);
+}
+
+OwnConnection::OwnConnection(const std::string& server) {
+    if (!server.empty()) {
+        m_lease.emplace(server);
     }
+}
+
+OwnConnection::OwnConnection(OwnConnection&& other) noexcept = default;
+OwnConnection::~OwnConnection() = default;
+
+uint32_t OwnConnection::OpenCount(const std::string& server) {
+    return policy::ActiveEndpointRegistry::ActiveCount(server);
+}
+
+bool OwnConnection::WaitForEnd(const std::string& server, int timeout_ms) {
+    return policy::ActiveEndpointRegistry::WaitForSlotRelease(server, timeout_ms);
 }
 
 HttpDownloadEngine::HttpDownloadEngine(EngineConfig cfg) : m_cfg(cfg) {}
@@ -325,6 +373,13 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         if (global_limiter && global_speed_limit_bps && global_speed_limit_bps->load(std::memory_order_relaxed) > 0) {
             global_limiter->Consume(bytes, *global_speed_limit_bps, cancel_flag);
         }
+    };
+
+    auto is_rate_limited = [&]() -> bool {
+        if (task_speed_limit_bps.load(std::memory_order_relaxed) > 0) return true;
+        if (priority_speed_limit_bps && priority_speed_limit_bps->load(std::memory_order_relaxed) > 0) return true;
+        if (global_limiter && global_speed_limit_bps && global_speed_limit_bps->load(std::memory_order_relaxed) > 0) return true;
+        return false;
     };
 
     std::map<std::string, std::string> req_headers = task.headers;
@@ -402,7 +457,8 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
     std::atomic<uint32_t> running_workers{0};
     std::mutex err_mu;
     std::optional<Error> fatal_error;
-    std::vector<std::thread> secondary_workers;
+    std::vector<LightweightThread> secondary_workers;
+    std::unique_ptr<MirrorPool> mirror_pool;
     uint64_t single_stream_written = is_resume ? resume_start : 0;
     uint64_t single_stream_speed = 0;
     auto transfer_start_tp = std::chrono::steady_clock::now();
@@ -413,8 +469,10 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
     bool seg_first_progress_emitted = false;
     uint32_t base_max_conns = std::clamp(task.max_connections > 0 ? task.max_connections : 8u, 1u, 32u);
     std::string target_host;
+    std::string target_server;
     if (auto pu = HttpClient::ParseUrl(task.url); pu.ok()) {
         target_host = pu.value->host;
+        target_server = target_host + ":" + std::to_string(pu.value->port);
         if (auto learned_cap = HostLimits::Global().GetCap(target_host)) {
             base_max_conns = std::min(base_max_conns, *learned_cap);
         }
@@ -424,7 +482,11 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
     if (initial_prio == static_cast<int>(TaskPriority::kLow)) {
         max_conns = std::max<uint32_t>(1u, base_max_conns / 2);
     }
-    std::atomic<uint64_t> link_peak_single_bps{0};
+    std::atomic<uint64_t> best_single_bps{0};
+    std::atomic<uint64_t> total_net_rx_bytes{0};
+    std::atomic<uint32_t> active_receiving_workers{0};
+    std::atomic<int64_t> last_disk_held_ms{0};
+    SlidingLinkMeter link_meter;
     std::unique_ptr<SegmentScheduler> scheduler;
 
     auto make_writer_config = [&]() {
@@ -468,6 +530,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         ep.last_modified = task.last_modified;
         ep.status_detail = "Downloading (" + std::to_string(std::max<size_t>(1, scheduler->ActiveWorkerCount())) + " active connections)";
         ep.segments = scheduler->GetSnapshots();
+        ep.durable_segments = scheduler->GetDurableSnapshots();
         plk.unlock();
         on_progress(ep);
     };
@@ -577,12 +640,23 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                 }
                 seg->SetRequestEndHint(req_end);
 
+                // Byte-level overlap verification on resumed/stolen segments with >= 64 written bytes
+                const uint64_t worker_overlap_bytes =
+                    integrity::ComputeResumeOverlapWindow(curr, seg->start_offset);
+                uint64_t worker_overlap_rem = worker_overlap_bytes;
+                std::vector<uint8_t> worker_overlap_rx;
+                const uint64_t req_range_start = curr - worker_overlap_bytes;
+
                 std::atomic<bool> req_cancel{false};
+                bool worker_counted_receiving = false;
+                std::optional<OwnConnection> own_conn;
+                seg->AttachCancelFlag(&req_cancel);
                 bool server_ignored_range = false;
                 int captured_retry_after_sec_w = 0;
                 const uint64_t trace_request_id = http_trace_enabled
                     ? next_trace_request_id.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
                 const auto request_start_tp = std::chrono::steady_clock::now();
+                std::atomic<int64_t> first_header_steady_ms{0};
                 const uint32_t active_at_start = active_http_requests.fetch_add(1, std::memory_order_relaxed) + 1;
                 uint64_t client_bytes_received = 0;
                 uint64_t file_bytes_written = 0;
@@ -600,20 +674,28 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                 if (http_trace_enabled) {
                     EmitRuntimeTrace("{\"event\":\"request_start\",\"request_id\":" + std::to_string(trace_request_id) +
                         ",\"worker\":" + std::to_string(worker_idx) + ",\"segment\":" + std::to_string(seg->segment_id) +
-                        ",\"range_start\":" + std::to_string(curr) + ",\"range_end\":" + std::to_string(req_end) +
+                        ",\"range_start\":" + std::to_string(req_range_start) + ",\"range_end\":" + std::to_string(req_end) +
                         ",\"elapsed_us\":" + std::to_string(TraceElapsedMicroseconds(engine_start_tp)) +
                         ",\"active_requests\":" + std::to_string(active_at_start) + "}");
                 }
 
+                auto mirror_idx = mirror_pool ? mirror_pool->SourceForWorker(worker_idx) : std::nullopt;
+                const std::string active_url = mirror_idx.has_value() ? mirror_pool->UrlFor(*mirror_idx) : task.url;
+                const auto active_hdrs = mirror_idx.has_value() ? MirrorPool::BuildMirrorHeaders(req_headers) : req_headers;
+
                 auto res = HttpClient::PerformGet(
-                    task.url,
-                    req_headers,
-                    curr,
+                    active_url,
+                    active_hdrs,
+                    req_range_start,
                     req_end,
                     m_cfg.stall_timeout_ms,
                     m_cfg.allow_loopback_redirect,
                     req_cancel,
                     [&](const HttpResponseMeta& meta) -> HeaderAction {
+                        first_header_steady_ms.store(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count(),
+                            std::memory_order_relaxed);
                         response_status = meta.status_code;
                         response_content_length = meta.content_length;
                         response_range_start = meta.range_start;
@@ -648,12 +730,30 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                             fatal_abort.store(true);
                             return HeaderAction::kAbort;
                         }
-                        if (meta.range_start != curr) {
+                        if (meta.range_start != req_range_start) {
                             server_ignored_range = true;
                             disable_splitting.store(true);
                             RADIUM_LOG_WARN("BriskEngine", "Server range_start mismatch (got " +
-                                std::to_string(meta.range_start) + ", expected " + std::to_string(curr) + "); aborting secondary stream");
+                                std::to_string(meta.range_start) + ", expected " + std::to_string(req_range_start) + "); aborting secondary stream");
                             return HeaderAction::kAbort;
+                        }
+                        {
+                            if (mirror_idx.has_value()) {
+                                if (task.total_bytes > 0 && meta.has_range_total && meta.range_total != task.total_bytes) {
+                                    mirror_pool->RecordFailure(*mirror_idx, "ERR_HTTP_FILE_CHANGED", meta.status_code);
+                                    return HeaderAction::kAbort;
+                                }
+                            } else {
+                                std::string mismatch_reason;
+                                if (!ValidateResponseValidators(task.etag, target_host, target_host,
+                                                                task.last_modified, task.total_bytes,
+                                                                meta, mismatch_reason)) {
+                                    std::lock_guard<std::mutex> lk(err_mu);
+                                    fatal_error = Error{"ERR_HTTP_FILE_CHANGED", mismatch_reason, false, false};
+                                    fatal_abort.store(true);
+                                    return HeaderAction::kAbort;
+                                }
+                            }
                         }
                         if (meta.range_end < meta.range_start || (task.total_bytes > 0 && meta.range_end >= task.total_bytes)) {
                             std::lock_guard<std::mutex> lk(err_mu);
@@ -690,14 +790,59 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                     [&](const uint8_t* data, size_t len) -> bool {
                         RuntimeDurationAccumulator callback_timer(callback_processing_us, http_trace_enabled);
                         seg->receiving.store(true, std::memory_order_relaxed);
+                        if (!worker_counted_receiving) {
+                            worker_counted_receiving = true;
+                            if (!target_server.empty()) own_conn.emplace(target_server);
+                            const uint32_t rx_cnt = (std::max)(
+                                active_receiving_workers.fetch_add(1, std::memory_order_relaxed) + 1,
+                                OwnConnection::OpenCount(target_server));
+                            if (!target_host.empty()) {
+                                HostLimits::Global().RecordWorking(target_host, rx_cnt);
+                            }
+                        }
                         seg->TouchDataActivity();
                         client_bytes_received += static_cast<uint64_t>(len);
+                        const uint64_t agg_rx = total_net_rx_bytes.fetch_add(static_cast<uint64_t>(len), std::memory_order_relaxed) + static_cast<uint64_t>(len);
                         if (fatal_abort.load() || pause_requested.load() || cancel_requested.load() ||
                             seg->owner_generation.load(std::memory_order_acquire) != my_owner_gen) {
                             cancel_reason = pause_requested.load() ? "user_pause" :
                                 (cancel_requested.load() ? "user_cancel" : "fatal_abort");
                             req_cancel.store(true);
                             return false;
+                        }
+
+                        // Verify byte-level overlap before advancing/writing segment
+                        if (worker_overlap_rem > 0) {
+                            const size_t take = static_cast<size_t>(std::min<uint64_t>(worker_overlap_rem, static_cast<uint64_t>(len)));
+                            worker_overlap_rx.insert(worker_overlap_rx.end(), data, data + take);
+                            worker_overlap_rem -= take;
+                            data += take;
+                            len -= take;
+                            if (worker_overlap_rem == 0) {
+                                if (part_writer) {
+                                    part_writer->FlushSegment(static_cast<int>(seg->segment_id));
+                                }
+                                std::vector<uint8_t> disk_slice(worker_overlap_bytes);
+                                bool read_ok = ReadPartFileSlice(part_path, disk_slice.data(), worker_overlap_bytes, req_range_start);
+                                if ((!read_ok || std::memcmp(disk_slice.data(), worker_overlap_rx.data(), worker_overlap_bytes) != 0) && part_writer) {
+                                    part_writer->Flush(false);
+                                    read_ok = ReadPartFileSlice(part_path, disk_slice.data(), worker_overlap_bytes, req_range_start);
+                                }
+                                if (!read_ok || std::memcmp(disk_slice.data(), worker_overlap_rx.data(), worker_overlap_bytes) != 0) {
+                                    std::lock_guard<std::mutex> lk(err_mu);
+                                    fatal_error = Error{"ERR_HTTP_FILE_CHANGED",
+                                        "Remote file bytes changed on segment overlap verification", false, false};
+                                    fatal_abort.store(true);
+                                    scheduler->NotifyAll();
+                                    cancel_reason = "file_changed";
+                                    req_cancel.store(true);
+                                    return false;
+                                }
+                                std::vector<uint8_t>().swap(worker_overlap_rx);
+                            }
+                            if (len == 0) {
+                                return true;
+                            }
                         }
 
                         const auto limiter_started = std::chrono::steady_clock::now();
@@ -738,7 +883,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                         // Unlock segment write lock before enqueuing to AsyncPartWriter (64 MiB GlobalWriteBudget)
                         write_lk.Unlock();
 
-                        const auto file_write_start = http_trace_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                        const auto file_write_start = std::chrono::steady_clock::now();
                         const bool enqueue_ok = part_writer &&
                             part_writer->EnqueueWrite(
                                 static_cast<int>(seg->segment_id),
@@ -753,13 +898,19 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                                 "Segment worker " + std::to_string(worker_idx) + " queued " + std::to_string(to_write) +
                                 " bytes at offset " + std::to_string(write_pos));
                         }
-                        if (http_trace_enabled) {
+                        {
                             const auto file_write_end = std::chrono::steady_clock::now();
                             const uint64_t write_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                 file_write_end - file_write_start).count());
                             file_write_duration_us += write_us;
                             file_write_max_duration_us = std::max(file_write_max_duration_us, write_us);
                             ++file_write_count;
+                            if (write_us > 5000ULL || (part_writer && part_writer->IsBackpressured())) {
+                                last_disk_held_ms.store(
+                                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        file_write_end.time_since_epoch()).count(),
+                                    std::memory_order_relaxed);
+                            }
                         }
                         if (!enqueue_ok) {
                             if (pause_requested.load() || cancel_requested.load()) {
@@ -780,34 +931,58 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                         file_bytes_written += static_cast<uint64_t>(to_write);
 
                         if (!should_terminate_chunk && client_bytes_received > 0) {
-                            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                std::chrono::steady_clock::now() - request_start_tp).count();
-                            if (elapsed_ms >= 100 && client_bytes_received >= 262144ULL) {
-                                uint64_t cur_bps = client_bytes_received * 1000ULL / static_cast<uint64_t>(elapsed_ms);
-                                uint64_t prev_peak = link_peak_single_bps.load(std::memory_order_relaxed);
-                                while (cur_bps > prev_peak &&
-                                       !link_peak_single_bps.compare_exchange_weak(prev_peak, cur_bps, std::memory_order_relaxed)) {}
+                            const auto now_tp = std::chrono::steady_clock::now();
+                            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp.time_since_epoch()).count();
+                            const int64_t held_ms = last_disk_held_ms.load(std::memory_order_relaxed);
+                            const bool disk_held_recently = (held_ms > 0) && ((now_ms - held_ms) < 2000LL);
+                            link_meter.Note(agg_rx, disk_held_recently);
+
+                            const int64_t wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                now_tp - request_start_tp).count();
+                            // Throughput yardstick: require >= 500ms & >= 256 KiB before recording single-worker peak
+                            if (wall_ms >= 500 && client_bytes_received >= 262144ULL) {
+                                uint64_t yard_bps = client_bytes_received * 1000ULL / static_cast<uint64_t>(wall_ms);
+                                seg->last_speed_bps.store(yard_bps, std::memory_order_relaxed);
+                                uint64_t prev_best = best_single_bps.load(std::memory_order_relaxed);
+                                while (yard_bps > prev_best &&
+                                       !best_single_bps.compare_exchange_weak(prev_best, yard_bps, std::memory_order_relaxed)) {}
                             }
-                            // MDM SHED_GRACE=2s, SHED_RATIO=4, SHED_LEFT=2s: shed connections under 25% of expected share
-                            if (elapsed_ms >= 2000 && scheduler && scheduler->ActiveWorkerCount() > 1 &&
-                                scheduler->GetConsecutiveFailures() == 0) {
-                                uint64_t cur_bps = client_bytes_received * 1000ULL / static_cast<uint64_t>(elapsed_ms);
-                                uint64_t active_w = std::max<uint64_t>(1, scheduler->ActiveWorkerCount());
-                                uint64_t peak = link_peak_single_bps.load(std::memory_order_relaxed);
-                                uint64_t shed_bar = std::max<uint64_t>(8192ULL, (peak / active_w) / 4ULL);
-                                uint64_t rem_bytes = (seg->end_offset.load() > seg->current_offset.load())
-                                    ? (seg->end_offset.load() - seg->current_offset.load() + 1) : 0;
-                                if (cur_bps < shed_bar && cur_bps > 0 && (rem_bytes / cur_bps) >= 2ULL) {
-                                    cancel_reason = "trickle_recycle";
-                                    req_cancel.store(true);
-                                    return false;
-                                }
+
+                            const int64_t req_start_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                request_start_tp.time_since_epoch()).count();
+                            const int64_t hdr_ms = first_header_steady_ms.load(std::memory_order_relaxed);
+                            const int64_t connect_ms = (hdr_ms > req_start_ms) ? (hdr_ms - req_start_ms) : 0;
+                            const int64_t excluded_ms = connect_ms + static_cast<int64_t>((limiter_wait_us + file_write_duration_us) / 1000ULL);
+                            const int64_t on_net_ms = wall_ms - excluded_ms;
+                            const uint64_t rem_bytes = (seg->end_offset.load() > seg->current_offset.load())
+                                ? (seg->end_offset.load() - seg->current_offset.load() + 1) : 0;
+
+                            throughput::WorkerHealthInput health_in{};
+                            health_in.active_net_ms = on_net_ms;
+                            health_in.bytes_received = client_bytes_received;
+                            health_in.remaining_bytes = rem_bytes;
+                            health_in.single_worker_best_bps = best_single_bps.load(std::memory_order_relaxed);
+                            health_in.aggregate_best_bps = link_meter.BestBps();
+                            health_in.active_workers = scheduler ? static_cast<uint32_t>(scheduler->ActiveWorkerCount()) : 0U;
+                            health_in.consecutive_failures = scheduler ? static_cast<uint32_t>(scheduler->GetConsecutiveFailures()) : 0U;
+                            health_in.rate_limited = is_rate_limited();
+                            health_in.disk_stalled_recently = disk_held_recently;
+
+                            if (throughput::ShouldRecycleSlowWorker(health_in)) {
+                                cancel_reason = "trickle_recycle";
+                                req_cancel.store(true);
+                                return false;
                             }
                         }
                         return !should_terminate_chunk;
                     },
                     m_cfg.net_opts);
 
+                seg->DetachCancelFlag();
+                own_conn.reset();
+                if (worker_counted_receiving) {
+                    active_receiving_workers.fetch_sub(1, std::memory_order_relaxed);
+                }
                 const uint32_t active_after_request = active_http_requests.fetch_sub(1, std::memory_order_relaxed) - 1;
 
                 if (http_trace_enabled) {
@@ -893,6 +1068,10 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                 }
 
                 if (!res.ok()) {
+                    if (mirror_idx.has_value()) {
+                        mirror_pool->RecordFailure(*mirror_idx, res.error->code, response_status);
+                        continue;
+                    }
                     uint32_t fail_streak = scheduler->IncrementConsecutiveFailures();
                     int retry_after_ms = 0;
 
@@ -900,15 +1079,22 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                                                  (response_status == 503 && res.error->code == "ERR_HTTP_5XX_TRANSIENT"));
 
                     if (is_server_overloaded) {
-                        disable_splitting.store(true);
                         scheduler->ReduceConnectionsStepped();
                         uint32_t reduced_max = scheduler->GetMaxConnections();
+                        if (reduced_max <= 1) {
+                            disable_splitting.store(true);
+                        }
                         if (!target_host.empty()) {
-                            if (auto cap = HostLimits::Global().RecordRefusal(target_host, reduced_max)) {
+                            const uint32_t rx_cnt = (std::max)({
+                                1u,
+                                active_receiving_workers.load(std::memory_order_relaxed),
+                                OwnConnection::OpenCount(target_server)
+                            });
+                            if (auto cap = HostLimits::Global().RecordRefusal(target_host, rx_cnt)) {
                                 scheduler->SetMaxConnections(std::min(reduced_max, *cap));
                             }
                         }
-                        if (captured_retry_after_sec_w > 15) {
+                        if (captured_retry_after_sec_w > 60) {
                             seg->active_worker.store(false);
                             std::lock_guard<std::mutex> lk(err_mu);
                             fatal_error = Error{
@@ -987,6 +1173,9 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                             ",\"elapsed_us\":" + std::to_string(TraceElapsedMicroseconds(engine_start_tp)) + "}");
                     }
                 } else {
+                    if (mirror_idx.has_value()) {
+                        mirror_pool->RecordSuccess(*mirror_idx, client_bytes_received);
+                    }
                     scheduler->ResetConsecutiveFailures();
                 }
             }
@@ -1006,6 +1195,9 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
     int captured_retry_after_sec = 0;
     bool single_stream_resuming = false;
     bool restart_from_zero = false;
+    std::string captured_server_digest_algo;
+    std::string captured_server_digest_hex;
+    uint64_t seg0_owner_gen = 0;
 
     auto stop_attempt_workers = [&]() {
         if (!secondary_workers.empty()) {
@@ -1021,6 +1213,9 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
             secondary_workers.clear();
             fatal_abort.store(false);
         }
+        if (seg0) {
+            seg0->DetachCancelFlag();
+        }
         seg0.reset();
         scheduler.reset();
         is_segmented = false;
@@ -1030,14 +1225,40 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         captured_retry_after_sec = 0;
         restart_from_zero = false;
         std::atomic<bool> req_cancel{false};
+        seg0_owner_gen = 0;
+        std::atomic<bool> cancel_watch_stop{false};
+        std::thread cancel_watcher([&]() {
+            while (!cancel_watch_stop.load(std::memory_order_acquire)) {
+                if (pause_requested.load(std::memory_order_acquire) ||
+                    cancel_requested.load(std::memory_order_acquire) ||
+                    fatal_abort.load(std::memory_order_acquire)) {
+                    req_cancel.store(true, std::memory_order_release);
+                    if (scheduler) {
+                        scheduler->CancelAllActiveSegments();
+                        scheduler->NotifyAll();
+                    }
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        });
+        struct CancelWatchJoin {
+            std::atomic<bool>& stop;
+            std::thread& th;
+            ~CancelWatchJoin() {
+                stop.store(true, std::memory_order_release);
+                if (th.joinable()) th.join();
+            }
+        } cancel_watch_guard{cancel_watch_stop, cancel_watcher};
 
-        const bool has_strong_etag = (!task.etag.empty() && task.etag.rfind("W/", 0) != 0);
-        const uint64_t overlap_bytes = (!single_stream_resuming && is_resume && !has_strong_etag && resume_start >= 4096ULL) ? 4096ULL : 0ULL;
+        const uint64_t overlap_bytes = (!single_stream_resuming && is_resume && resume_start >= 64ULL)
+            ? std::min<uint64_t>(resume_start, 512ULL)
+            : 0ULL;
         uint64_t overlap_remaining = overlap_bytes;
         uint32_t pending_secondary_workers = 0;
         std::vector<uint8_t> overlap_rx_buf;
 
-        // Plain GET on fresh downloads (MDM download.rs / GD3 pattern); Range only on resume.
+        // Plain GET on fresh downloads; Range only on resume.
         std::optional<uint64_t> req_start = single_stream_resuming
             ? std::optional<uint64_t>(single_stream_written)
             : (is_resume ? std::optional<uint64_t>(resume_start - overlap_bytes) : std::nullopt);
@@ -1187,6 +1408,10 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                 }
                 if (task.file_name.empty()) task.file_name = "download.bin";
                 task.file_name = PathSanitizer::SanitizeFileName(task.file_name);
+                if (!meta.server_digest_hex.empty()) {
+                    captured_server_digest_algo = meta.server_digest_algo;
+                    captured_server_digest_hex = meta.server_digest_hex;
+                }
 
                 if (task.conflict_policy == ConflictPolicy::kPrompt || task.conflict_policy == ConflictPolicy::kFailIfExists) {
                     auto pre_dest = PathSanitizer::ResolveSafeOutputPath(task.save_dir, task.file_name, task.conflict_policy);
@@ -1278,6 +1503,10 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                         single_stream_written = 0;
                         single_stream_resuming = false;
                         speed_meter.Reset(0);
+                        if (!part_path.empty()) {
+                            std::error_code ec_trunc;
+                            std::filesystem::resize_file(part_path, 0, ec_trunc);
+                        }
                     }
                 }
 
@@ -1311,17 +1540,22 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
 
                 task.state = TaskState::kDownloading;
 
-                if (range_supported && total_bytes > m_cfg.min_split_bytes && max_conns > 1) {
+                if (!SegmentPlanner::ShouldFallbackToSingleStream(range_supported, total_bytes, m_cfg.min_split_bytes) &&
+                    max_conns > 1) {
                     is_segmented = true;
-                    uint32_t initial_conns = max_conns;
+                    uint32_t initial_conns = SegmentPlanner::ComputeAdaptiveConnectionCount(
+                        total_bytes, range_supported, max_conns, 0, m_cfg.min_split_bytes);
                     if (!is_resume) {
                         if (total_bytes <= 512ULL * 1024ULL) initial_conns = 1u;
-                        else if (total_bytes <= 2ULL * 1024ULL * 1024ULL) initial_conns = std::min(max_conns, 2u);
+                        else if (total_bytes <= 2ULL * 1024ULL * 1024ULL) initial_conns = std::min(initial_conns, 2u);
                     }
                     scheduler = std::make_unique<SegmentScheduler>(total_bytes, max_conns, m_cfg.min_split_bytes);
                     scheduler->SetPreemptAfterMs(std::max<int64_t>(1000, 4 * t_connect_ms.load(std::memory_order_relaxed)));
                     if (is_resume && !task.segments.empty()) {
                         scheduler->Initialize(task.segments);
+                        if (max_conns > 1) {
+                            scheduler->SpreadOpenSegments(max_conns);
+                        }
                     } else {
                         scheduler->InitializeEquipartition(initial_conns);
                     }
@@ -1333,6 +1567,8 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                     seg0 = scheduler->AcquireNextOrStealSegment(false);
                     if (seg0) {
                         seg0->active_worker.store(true);
+                        seg0->AttachCancelFlag(&req_cancel);
+                        seg0_owner_gen = seg0->owner_generation.load(std::memory_order_acquire);
                     }
                     task.status_detail = "Downloading (" + std::to_string(initial_conns) + " connections)";
                     task.segments = scheduler->GetSnapshots();
@@ -1350,10 +1586,21 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                         ep.last_modified = task.last_modified;
                         ep.status_detail = task.status_detail;
                         ep.segments = task.segments;
+                        ep.durable_segments = scheduler->GetDurableSnapshots();
                         on_progress(ep);
                     }
                     diagnostics::StartupDiagnosticRecorder::Instance().RecordEvent(
                         task.task_id, "Worker initialization begins", "Spawning " + std::to_string(initial_conns) + " download worker connections");
+
+                    if (!mirror_pool && !task.alternate_urls.empty() && total_bytes >= 1024ULL) {
+                        auto mp = std::make_unique<MirrorPool>(task.alternate_urls);
+                        mp->VerifyCandidates(task.url, total_bytes, captured_server_digest_hex,
+                                             req_headers, m_cfg.net_opts, m_cfg.allow_loopback_redirect,
+                                             cancel_requested);
+                        if (mp->ActiveMirrorCount() > 0) {
+                            mirror_pool = std::move(mp);
+                        }
+                    }
 
                     // Defer spawning secondary workers until resume overlap verification succeeds.
                     if (overlap_remaining == 0) {
@@ -1433,7 +1680,18 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                 consume_both_limiters(len, req_cancel);
 
                 if (is_segmented && seg0) {
+                    if (!seg0->receiving.exchange(true, std::memory_order_release)) {
+                        const uint32_t rx_cnt = active_receiving_workers.fetch_add(1, std::memory_order_relaxed) + 1;
+                        if (!target_host.empty()) {
+                            HostLimits::Global().RecordWorking(target_host, rx_cnt);
+                        }
+                    }
                     RuntimeTimedLock write_lk(seg0->write_mu, "segment_write", "worker0_body_write");
+                    if (seg0->owner_generation.load(std::memory_order_acquire) != seg0_owner_gen) {
+                        seg0->active_worker.store(false);
+                        req_cancel.store(true);
+                        return false;
+                    }
                     uint64_t write_pos = seg0->current_offset.load();
                     uint64_t current_end = seg0->end_offset.load();
                     if (write_pos > current_end) {
@@ -1645,13 +1903,18 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
 
     if (is_segmented && scheduler) {
         if (seg0) {
-            if (seg0->current_offset.load() > seg0->end_offset.load()) {
-                seg0->completed.store(true);
+            if (seg0->receiving.exchange(false, std::memory_order_acq_rel)) {
+                active_receiving_workers.fetch_sub(1, std::memory_order_relaxed);
             }
-            seg0->active_worker.store(false);
+            if (seg0->owner_generation.load(std::memory_order_acquire) == seg0_owner_gen) {
+                if (seg0->current_offset.load() > seg0->end_offset.load()) {
+                    seg0->completed.store(true);
+                }
+                seg0->active_worker.store(false);
+            }
             scheduler->NotifyAll();
         }
-        // Worker 0 transitions into the stealing pool if any segments remain (MDM download.rs pattern)
+        // Worker 0 transitions into the stealing pool if any segments remain
         if (!scheduler->AllCompleted() && !fatal_abort.load() && !pause_requested.load() && !cancel_requested.load()) {
             secondary_workers.emplace_back(worker_fn, 0);
         }
@@ -1701,6 +1964,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                     ep.last_modified = task.last_modified;
                     ep.status_detail = task.status_detail;
                     ep.segments = task.segments;
+                    ep.durable_segments = scheduler->GetDurableSnapshots();
                     on_progress(ep);
                 }
             }
@@ -1871,6 +2135,28 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
             return Result<std::filesystem::path>::Err("ERR_STORAGE_PART_CORRUPTED", task.error_message, false, true);
         }
     }
+    if (!captured_server_digest_hex.empty()) {
+        Result<std::string> srv_hash_res = Result<std::string>::Err("ERR_UNSUPPORTED", "Unsupported digest algorithm");
+        if (captured_server_digest_algo == "sha-512") {
+            srv_hash_res = CryptoUtils::ComputeFileSha512Hex(part_path);
+        } else if (captured_server_digest_algo == "sha-256") {
+            srv_hash_res = CryptoUtils::ComputeFileSha256Hex(part_path);
+        } else if (captured_server_digest_algo == "sha-1") {
+            srv_hash_res = CryptoUtils::ComputeFileSha1Hex(part_path);
+        } else if (captured_server_digest_algo == "md5") {
+            srv_hash_res = CryptoUtils::ComputeFileMd5Hex(part_path);
+        } else if (captured_server_digest_algo == "crc32" || captured_server_digest_algo == "crc32c") {
+            srv_hash_res = CryptoUtils::ComputeFileCrc32Hex(part_path);
+        }
+        if (srv_hash_res.ok() && *srv_hash_res.value != captured_server_digest_hex) {
+            task.state = TaskState::kFailed;
+            task.error_code = "ERR_HTTP_DIGEST_MISMATCH";
+            task.error_message = "Server " + captured_server_digest_algo + " digest mismatch: expected " +
+                                 captured_server_digest_hex + ", got " + *srv_hash_res.value;
+            task.status_detail = task.error_message;
+            return Result<std::filesystem::path>::Err("ERR_HTTP_DIGEST_MISMATCH", task.error_message, false, true);
+        }
+    }
 
     auto commit_res = PathSanitizer::CommitPartFile(part_path, task.save_dir, task.file_name, task.conflict_policy, task.total_bytes);
     if (!commit_res.ok()) {
@@ -1891,6 +2177,74 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
     task.auth_headers.clear();
     EmitHttpPhaseTrace("finalization_end", engine_start_tp);
     return Result<std::filesystem::path>::Ok(final_path);
+}
+
+Result<size_t> HttpDownloadEngine::RepairDamagedZipRanges(
+    const std::string& url,
+    const std::filesystem::path& target_path,
+    uint64_t total_bytes,
+    const std::vector<std::pair<uint64_t, uint64_t>>& damaged_ranges) {
+    auto segments = SegmentPlanner::SelectSegmentsForDamagedRanges(total_bytes, damaged_ranges);
+    if (segments.empty()) {
+        return Result<size_t>::Ok(0);
+    }
+
+    std::fstream file(target_path, std::ios::binary | std::ios::in | std::ios::out);
+    if (!file.is_open()) {
+        return Result<size_t>::Err("ERR_FILE_OPEN", "Failed to open target file for partial ZIP repair");
+    }
+
+    std::atomic<bool> cancel_flag{false};
+    size_t repaired = 0;
+    for (const auto& seg : segments) {
+        std::vector<uint8_t> buf;
+        const uint64_t expected_len = (seg.end_offset - seg.start_offset) + 1;
+        buf.reserve(static_cast<size_t>(std::min<uint64_t>(expected_len, 4ULL * 1024ULL * 1024ULL)));
+        auto res = HttpClient::PerformGet(
+            url, {}, seg.start_offset, seg.end_offset, 15000, m_cfg.allow_loopback_redirect,
+            cancel_flag,
+            [](const HttpResponseMeta& meta) { return meta.status_code == 206; },
+            [&](const uint8_t* data, size_t len) {
+                buf.insert(buf.end(), data, data + len);
+                return buf.size() <= expected_len;
+            },
+            m_cfg.net_opts);
+        if (!res.ok() || buf.size() != expected_len) {
+            return Result<size_t>::Err(
+                "ERR_PARTIAL_REPAIR_FAILED",
+                "Failed to re-fetch damaged byte range [" + std::to_string(seg.start_offset) + "-" +
+                    std::to_string(seg.end_offset) + "]");
+        }
+        file.seekp(static_cast<std::streamoff>(seg.start_offset), std::ios::beg);
+        file.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        if (!file.good()) {
+            return Result<size_t>::Err("ERR_PARTIAL_REPAIR_IO", "Failed to write repaired byte range to disk");
+        }
+        ++repaired;
+    }
+    file.flush();
+    return Result<size_t>::Ok(repaired);
+}
+
+Result<application::DownloadMetadata> HttpDownloadEngineAdapter::Inspect(
+    const application::DownloadRequest& request) {
+    auto probe = HttpClient::ProbeResource(
+        request.url, request.headers, request.auth_headers,
+        m_cfg.net_opts, m_cfg.allow_loopback_redirect);
+    if (!probe.ok()) {
+        return Result<application::DownloadMetadata>::Err(
+            probe.error ? probe.error->code : "ERR_PROBE_FAILED",
+            probe.error ? probe.error->message : "Resource probe failed");
+    }
+    application::DownloadMetadata meta;
+    std::string cd_name = PathSanitizer::ExtractFromContentDisposition(probe.value->content_disposition);
+    meta.file_name = cd_name.empty() ? PathSanitizer::SanitizeFileName("") : std::move(cd_name);
+    meta.total_bytes = probe.value->content_length;
+    meta.range_supported = probe.value->accept_ranges_bytes;
+    meta.etag = probe.value->etag;
+    meta.last_modified = probe.value->last_modified;
+    meta.content_type = probe.value->content_type;
+    return Result<application::DownloadMetadata>::Ok(std::move(meta));
 }
 
 } // namespace radium::brisk

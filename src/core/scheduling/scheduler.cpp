@@ -391,7 +391,6 @@ void DownloadController::ScheduleLoop() {
                         if (t.state == TaskState::kDownloading || t.state == TaskState::kProbing || t.state == TaskState::kQueued) {
                             if (auto act = m_active.find(tid); act != m_active.end()) {
                                 act->second->pause_requested.store(true);
-                                act->second->cancel_requested.store(true);
                             }
                             t.pause_reason = PauseReason::kQuota;
                             t.state = TaskState::kPaused;
@@ -492,18 +491,24 @@ void DownloadController::ScheduleLoop() {
 void SlidingWindowQuota::Record(
     std::chrono::steady_clock::time_point now,
     const std::vector<std::pair<std::string, uint64_t>>& progress) {
-    uint64_t delta = 0;
-    for (const auto& [id, bytes] : progress) {
-        auto it = m_last_bytes.find(id);
-        uint64_t prev = (it == m_last_bytes.end()) ? bytes : it->second;
-        m_last_bytes[id] = bytes;
-        if (bytes > prev) delta += (bytes - prev);
+    uint64_t total_delta = 0;
+    for (const auto& [task_id, current_bytes] : progress) {
+        auto it = m_last_bytes.find(task_id);
+        uint64_t prev = (it == m_last_bytes.end()) ? current_bytes : it->second;
+        m_last_bytes[task_id] = current_bytes;
+        if (current_bytes > prev) {
+            total_delta += (current_bytes - prev);
+        }
     }
-    if (delta == 0) return;
-    if (!m_samples.empty() && (now - m_samples.back().first) < std::chrono::seconds(1)) {
-        m_samples.back().second += delta;
+    if (total_delta == 0) {
+        return;
+    }
+    if (!m_samples.empty() &&
+        now >= m_samples.back().first &&
+        (now - m_samples.back().first) < std::chrono::seconds(1)) {
+        m_samples.back().second += total_delta;
     } else {
-        m_samples.emplace_back(now, delta);
+        m_samples.emplace_back(now, total_delta);
     }
 }
 
@@ -514,7 +519,10 @@ uint64_t SlidingWindowQuota::Used(
         m_samples.pop_front();
     }
     uint64_t total = 0;
-    for (const auto& [_, n] : m_samples) total += n;
+    for (const auto& [ts, bytes] : m_samples) {
+        (void)ts;
+        total += bytes;
+    }
     return total;
 }
 
@@ -522,7 +530,7 @@ std::optional<bool> SlidingWindowQuota::Check(
     std::chrono::steady_clock::time_point now,
     uint64_t limit_bytes,
     std::chrono::steady_clock::duration window) {
-    uint64_t used = Used(now, window);
+    const uint64_t used = Used(now, window);
     if (!blocked && used >= limit_bytes) {
         blocked = true;
         return true;
@@ -539,12 +547,14 @@ std::chrono::steady_clock::duration SlidingWindowQuota::RoomIn(
     uint64_t limit_bytes,
     std::chrono::steady_clock::duration window) {
     uint64_t used = Used(now, window);
-    for (const auto& [at, n] : m_samples) {
-        if (used < limit_bytes) break;
-        used = (used > n) ? (used - n) : 0;
+    if (used < limit_bytes) {
+        return std::chrono::steady_clock::duration::zero();
+    }
+    for (const auto& [ts, bytes] : m_samples) {
+        used = (bytes >= used) ? 0 : (used - bytes);
         if (used < limit_bytes) {
-            auto expires = at + window;
-            return (expires > now) ? (expires - now) : std::chrono::steady_clock::duration::zero();
+            const auto expiry = ts + window;
+            return (expiry > now) ? (expiry - now) : std::chrono::steady_clock::duration::zero();
         }
     }
     return std::chrono::steady_clock::duration::zero();

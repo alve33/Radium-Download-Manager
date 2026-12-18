@@ -39,9 +39,13 @@
 #include "storage/sqlite_store.hpp"
 #include "common/central_config.hpp"
 
+namespace radium::torrent {
+class TorrentWatchFolder;
+}
+
 namespace radium {
 
-// Sliding-window download quota (ported from MDM quota.rs: "Download no more than N MBytes every H hours")
+// Sliding-window download quota ("Download no more than N MBytes every H hours")
 class SlidingWindowQuota {
 public:
     void Record(std::chrono::steady_clock::time_point now, const std::vector<std::pair<std::string, uint64_t>>& progress);
@@ -72,6 +76,9 @@ struct ControllerConfig {
     std::function<std::string()> local_time_override;
     std::function<Result<security::ScanReport>(const std::filesystem::path&)> av_scan_override;
     std::function<bool()> av_available_override;
+    uint32_t torrent_cleanup_max_attempts{5};
+    uint32_t torrent_cleanup_retry_delay_ms{250};
+    uint32_t torrent_cleanup_initial_delay_ms{0};
     core::FeatureModuleConfig features;
 };
 
@@ -202,7 +209,7 @@ public:
     Result<void> StartTask(const std::string& task_id);
     Result<void> PauseTask(const std::string& task_id);
     Result<void> ResumeTask(const std::string& task_id);
-    Result<void> CancelTask(const std::string& task_id);
+    Result<void> CancelTask(const std::string& task_id, bool wait_for_exit = true);
     Result<void> RetryTask(const std::string& task_id);
     Result<void> RemoveTask(const std::string& task_id, bool delete_file = false);
     Result<void> UpdateTask(const TaskModel& task);
@@ -219,7 +226,7 @@ public:
         const std::map<std::string, std::string>& new_headers = {},
         const std::map<std::string, std::string>& new_auth_headers = {});
 
-    // Automatic expired-URL freshlink matching (MDM freshlink.rs port)
+    // Automatic expired-URL freshlink matching
     static std::string ExtractRegistrableDomain(const std::string& url);
     static bool IsExpiringSiteUrl(const std::string& url);
     std::optional<TaskModel> TryMatchFreshLink(const TaskModel& offer);
@@ -297,6 +304,15 @@ public:
     Result<torrent::TorrentSwarmDetails> GetTorrentSwarmDetails(const std::string& task_id);
     Result<void> SetTorrentSequentialMode(const std::string& task_id, bool enable);
 
+    // Torrent Watch-Folder, RSS Feed Auto-Import & Container Trimming
+    void ConfigureTorrentWatchFolder(const std::filesystem::path& watch_dir);
+    Result<int> ImportRssTorrentFeed(const std::string& xml_body, const std::string& filter_regex = "", bool auto_start = true);
+    static std::vector<std::string> BuildTrimmedStreamCommand(
+        const std::string& input_url,
+        const std::filesystem::path& output_path,
+        double start_sec,
+        double end_sec);
+
     std::vector<TaskModel> ListTasks() const;
     std::vector<TaskSummary> ListTaskSummaries() const;
     uint64_t MetadataGeneration() const noexcept { return m_metadata_gen.load(std::memory_order_acquire); }
@@ -328,6 +344,20 @@ public:
 
     // Waits until a specific task reaches a terminal/paused state (useful for CLI & integration tests)
     Result<TaskModel> WaitForTaskCompletion(const std::string& task_id, int timeout_ms = 30000);
+
+    // Post-completion torrent leftover cleanup (removes 0-byte extensionless ADS-created phantoms)
+    enum class LeftoverCleanupOutcome {
+        kRemoved = 0,
+        kNotFound = 1,
+        kSkipped = 2,
+        kRetryableError = 3,
+        kPermanentError = 4
+    };
+
+    static bool IsTorrentLeftoverZoneIdentifier(std::string_view ads_content, const TaskModel& task);
+    void ScheduleTorrentLeftoverCleanup(const std::string& task_id, uint32_t delay_ms = 0);
+    LeftoverCleanupOutcome ProcessTorrentLeftoverCleanup(const std::string& task_id, std::string* out_reason = nullptr);
+    bool IsTorrentLeftoverCleanupIdle() const;
 
     // Speculative background download transactions for intercepted browser offers
     enum class SpeculativeTxState {
@@ -421,12 +451,21 @@ private:
     void RebalanceActivePrioritiesLocked();
     void ScheduleLoop();
     void RunTaskWorker(std::string task_id, std::shared_ptr<ActiveTaskControl> ctrl);
+    void FinalizeAndScanCompletedTask(const std::string& task_id, TaskModel& local_task);
     static std::string DetermineCategoryImpl(const AppSettings& settings, const std::string& filename, const std::string& url);
     static std::filesystem::path ResolveCategorySaveDirImpl(const AppSettings& settings, const std::filesystem::path& default_dir, const std::string& category, const std::string& url);
     void LoadPersistedSettingsLocked();
     Result<void> SaveSettingsLocked();
+    brisk::EngineConfig BuildHttpEngineConfig(const TaskModel& task, int stall_timeout_ms, uint64_t min_split_bytes) const;
     void PersistLoop();
     void FlushDirtyProgressOnce();
+
+    struct TorrentCleanupJob {
+        std::string task_id;
+        uint32_t attempt{0};
+        std::chrono::steady_clock::time_point not_before;
+    };
+    void TorrentCleanupLoop();
 
     ControllerConfig m_cfg;
     mutable std::mutex m_mutex;
@@ -448,11 +487,19 @@ private:
     TaskNotificationCallback m_task_notification_callback;
     std::set<std::string> m_notified_task_ids;
     std::thread m_scheduler_thread;
-    mutable std::mutex m_persist_mu;
     std::condition_variable m_persist_cv;
     std::thread m_persist_thread;
+    mutable std::mutex m_cleanup_mu;
+    std::condition_variable m_cleanup_cv;
+    std::vector<TorrentCleanupJob> m_cleanup_queue;
+    bool m_cleanup_stopping{false};
+    bool m_cleanup_in_flight{false};
+    std::thread m_cleanup_thread;
     SlidingWindowQuota m_quota;
     application::FeatureRegistry m_features;
+    std::unique_ptr<torrent::TorrentWatchFolder> m_watch_folder;
+    mutable std::atomic<bool> m_workers_available_cached{false};
+    mutable std::atomic<int64_t> m_workers_checked_ms{0};
 };
 
 } // namespace radium

@@ -24,3 +24,14 @@ This product incorporates or interacts with the following open-source software:
 - FFmpeg (https://ffmpeg.org/)
   Copyright (c) 2000-2026 the FFmpeg developers
   Invoked out-of-process under LGPL-2.1-or-later / LGPL-3.0.
+
+- cat-catch (https://github.com/xifangczy/cat-catch)
+  Licensed under the GNU General Public License v3.0 (GPL-3.0).
+  Browser extension components under extension/ are adapted from cat-catch and
+  Brisk Browser Extension and communicate with radium-nmh.exe out-of-process via
+  Native Messaging JSON IPC.
+
+- Brisk Browser Extension (https://github.com/BrisklyDev/brisk)
+  Licensed under the GNU General Public License v3.0 (GPL-3.0).
+  Browser extension components under extension/ communicate with radium-nmh.exe
+  out-of-process via Native Messaging JSON IPC.

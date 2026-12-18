@@ -15,6 +15,7 @@
 
 #include "common/logger.hpp"
 #include "common/path_sanitizer.hpp"
+#include "security/binary_verifier.hpp"
 
 namespace radium::security {
 
@@ -257,6 +258,10 @@ Result<ScanReport> AntivirusScanner::ScanWithCustomExecutable(
     }
 
 #ifdef _WIN32
+    auto ver_res = BinaryVerifier::VerifyBeforeLaunch(custom_exe, PathSanitizer::GetExecutableDir());
+    if (!ver_res.ok()) {
+        return Result<ScanReport>::Err(ver_res.error->code, ver_res.error->message);
+    }
     std::wstring wtarget = target_file.wstring();
     std::wstring wtempl = Utf8ToWide(args_template);
     std::wstring wplaceholder = L"{file}";

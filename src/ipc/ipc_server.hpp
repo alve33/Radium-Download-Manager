@@ -47,6 +47,10 @@ public:
     void SetHeadlessDaemonMode(bool headless) { m_is_headless.store(headless); }
     bool IsHeadlessDaemonMode() const { return m_is_headless.load(); }
 
+    void SetRequireSessionToken(bool require) { m_require_session_token.store(require); }
+    const std::string& SessionToken() const { return m_session_token; }
+    static std::filesystem::path DefaultTokenFilePath();
+
     void ResolvePendingOffer(const std::string& task_id) {
         std::lock_guard<std::mutex> lock(m_offer_mutex);
         auto it = m_gui_pending_offers.find(task_id);
@@ -100,6 +104,9 @@ private:
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_capture_enabled{true};
     std::atomic<bool> m_is_headless{false};
+    std::atomic<bool> m_require_session_token{false};
+    std::string m_session_token;
+    std::filesystem::path m_token_file_path;
     std::mutex m_offer_mutex;
     OfferNotificationCallback m_offer_cb;
     SpeculativeDecisionCallback m_speculative_cb;
@@ -121,7 +128,7 @@ private:
     std::mutex m_clients_mutex;
     std::vector<ClientWorkerEntry> m_client_threads;
 #ifdef _WIN32
-    HANDLE m_first_pipe_handle{INVALID_HANDLE_VALUE};
+    std::atomic<HANDLE> m_first_pipe_handle{INVALID_HANDLE_VALUE};
     std::vector<HANDLE> m_active_pipe_handles;
 #else
     std::vector<int> m_active_client_fds;

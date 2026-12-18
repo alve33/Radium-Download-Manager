@@ -16,6 +16,9 @@ RemoteControlFeatureModule::~RemoteControlFeatureModule() = default;
 Result<void> RemoteControlFeatureModule::Initialize() {
     if (!m_enabled || m_port == 0) return Result<void>::Ok();
     m_server = std::make_unique<remote::RemoteControlServer>(m_controller);
+    if (!m_token.empty()) {
+        m_server->SetStaticToken(m_token);
+    }
     if (!m_server->Start(m_port)) {
         m_server.reset();
         return Result<void>::Err(ErrorCategory::kNetwork, "ERR_REMOTE_BIND", "Failed to start RemoteControlServer");
@@ -38,6 +41,10 @@ Aria2RpcFeatureModule::~Aria2RpcFeatureModule() = default;
 
 Result<void> Aria2RpcFeatureModule::Initialize() {
     if (!m_enabled || m_port == 0) return Result<void>::Ok();
+    if (m_secret.empty()) {
+        return Result<void>::Err(ErrorCategory::kSecurity, "ERR_ARIA2_NO_SECRET",
+                                 "Aria2RpcServer requires a non-empty secret token");
+    }
     m_server = std::make_unique<remote::Aria2RpcServer>(m_controller, m_secret);
     if (!m_server->Start(m_port)) {
         m_server.reset();
@@ -81,6 +88,88 @@ void Cnl2FeatureModule::Shutdown() {
         m_server->Stop();
         m_server.reset();
     }
+}
+
+bool SpecializedPacksFeatureModule::CanHandleUrl(std::string_view url) const noexcept {
+    if (!m_enabled || url.empty()) return false;
+    std::string s(url);
+    return s.rfind("thunder://", 0) == 0 ||
+           s.rfind("flashget://", 0) == 0 ||
+           s.rfind("qqdl://", 0) == 0 ||
+           packs::SpecializedUrlPacks::ParseArxivId(s).has_value() ||
+           packs::SpecializedUrlPacks::ParseHuggingFaceUrl(s).has_value() ||
+           packs::SpecializedUrlPacks::IsSupportedCloudHostUrl(s) ||
+           s.find("github.com/") != std::string::npos;
+}
+
+bool SpecializedPacksFeatureModule::ParseTaskUrl(std::string_view url, TaskModel& out_task) const {
+    if (!CanHandleUrl(url)) return false;
+    std::string s(url);
+    if (s.rfind("thunder://", 0) == 0 || s.rfind("flashget://", 0) == 0 || s.rfind("qqdl://", 0) == 0) {
+        auto decoded = packs::SpecializedUrlPacks::DecodeWrappedLink(s);
+        if (decoded.ok() && decoded.value && !decoded.value->empty()) {
+            out_task.url = *decoded.value;
+            return true;
+        }
+    }
+    if (packs::SpecializedUrlPacks::IsSupportedCloudHostUrl(s)) {
+        std::atomic<bool> cancel_flag{false};
+        auto resolved = packs::SpecializedUrlPacks::ResolveCloudHostUrl(s, cancel_flag);
+        if (resolved.ok() && resolved.value && !resolved.value->empty()) {
+            out_task.url = *resolved.value;
+            return true;
+        }
+    }
+    out_task.url = s;
+    return true;
+}
+
+bool DebridFeatureModule::CanHandleUrl(std::string_view url) const noexcept {
+    if (!m_enabled || url.empty()) return false;
+    std::string s(url);
+    return s.find("real-debrid.com/") != std::string::npos ||
+           s.find("alldebrid.com/") != std::string::npos ||
+           s.find("premiumize.me/") != std::string::npos ||
+           s.find("torbox.app/") != std::string::npos ||
+           s.find("mega-debrid.eu/") != std::string::npos ||
+           (!m_api_token.empty() && s.rfind("magnet:?", 0) == 0);
+}
+
+bool DebridFeatureModule::ParseTaskUrl(std::string_view url, TaskModel& out_task) const {
+    if (!CanHandleUrl(url)) return false;
+    out_task.url = std::string(url);
+    return true;
+}
+
+void DebridFeatureModule::ConfigureProvider(int provider_kind, std::string api_token) {
+    m_provider_kind = provider_kind;
+    m_api_token = std::move(api_token);
+}
+
+Result<std::string> DebridFeatureModule::ResolveUrl(
+    const std::string& url,
+    std::atomic<bool>& cancel_flag) const {
+    if (m_api_token.empty()) {
+        return Result<std::string>::Err("ERR_DEBRID_NO_TOKEN", "Debrid API token not configured");
+    }
+    const auto kind = static_cast<packs::DebridServiceKind>(m_provider_kind);
+    auto unlocked = packs::DebridManager::UnlockLink(kind, m_api_token, url, cancel_flag);
+    if (!unlocked.ok()) {
+        return Result<std::string>::Err(
+            unlocked.error ? unlocked.error->code : "ERR_DEBRID_UNLOCK",
+            unlocked.error ? unlocked.error->message : "Failed to unlock link via DebridManager");
+    }
+    return Result<std::string>::Ok(unlocked.value->direct_url);
+}
+
+Result<std::string> DebridFeatureModule::ResolveMagnet(
+    const std::string& magnet_url,
+    std::atomic<bool>& cancel_flag) const {
+    if (m_api_token.empty()) {
+        return Result<std::string>::Err("ERR_DEBRID_NO_TOKEN", "Debrid API token not configured");
+    }
+    const auto kind = static_cast<packs::DebridServiceKind>(m_provider_kind);
+    return packs::DebridManager::AddMagnet(kind, m_api_token, magnet_url, cancel_flag);
 }
 
 } // namespace radium::core

@@ -23,6 +23,7 @@
 
 #include "common/logger.hpp"
 #include "common/path_sanitizer.hpp"
+#include "common/process_utils.hpp"
 #include "common/speed_meter.hpp"
 
 namespace radium::stream {
@@ -137,8 +138,9 @@ Result<std::filesystem::path> RtspMmsAdapter::ExecuteStreamCapture(
         SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
     }
 
-    // Pipes for stderr capture
+    // Pipes for stderr capture and graceful stdin 'q' shutdown
     HANDLE hStdErrRead = nullptr, hStdErrWrite = nullptr;
+    HANDLE hStdInRead = nullptr, hStdInWrite = nullptr;
     SECURITY_ATTRIBUTES sa;
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
@@ -146,11 +148,13 @@ Result<std::filesystem::path> RtspMmsAdapter::ExecuteStreamCapture(
 
     CreatePipe(&hStdErrRead, &hStdErrWrite, &sa, 0);
     SetHandleInformation(hStdErrRead, HANDLE_FLAG_INHERIT, 0);
+    CreatePipe(&hStdInRead, &hStdInWrite, &sa, 0);
+    SetHandleInformation(hStdInWrite, HANDLE_FLAG_INHERIT, 0);
 
     STARTUPINFOEXW si{};
     si.StartupInfo.cb = sizeof(si);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    si.StartupInfo.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.StartupInfo.hStdInput = hStdInRead ? hStdInRead : GetStdHandle(STD_INPUT_HANDLE);
     si.StartupInfo.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
     si.StartupInfo.hStdError = hStdErrWrite;
 
@@ -158,11 +162,12 @@ Result<std::filesystem::path> RtspMmsAdapter::ExecuteStreamCapture(
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_list_size);
     std::vector<uint8_t> attr_buf(attr_list_size);
     LPPROC_THREAD_ATTRIBUTE_LIST attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
-    HANDLE inherit_handles[1] = {hStdErrWrite};
+    HANDLE inherit_handles[2] = {hStdErrWrite, hStdInRead};
+    DWORD inherit_count = hStdInRead ? 2 : 1;
     bool has_attr_list = false;
     if (attr_list_size > 0 && InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_list_size)) {
         if (UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                      inherit_handles, sizeof(inherit_handles), nullptr, nullptr)) {
+                                      inherit_handles, inherit_count * sizeof(HANDLE), nullptr, nullptr)) {
             si.lpAttributeList = attr_list;
             has_attr_list = true;
         } else {
@@ -172,10 +177,30 @@ Result<std::filesystem::path> RtspMmsAdapter::ExecuteStreamCapture(
 
     PROCESS_INFORMATION pi = {0};
 
+    auto infer_muxer_format = [](const std::string& name) -> std::wstring {
+        auto dot = name.rfind('.');
+        std::string ext = (dot == std::string::npos) ? "" : name.substr(dot);
+        for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (ext == ".mp4" || ext == ".m4a" || ext == ".mov") return L"mp4";
+        if (ext == ".ts") return L"mpegts";
+        if (ext == ".webm") return L"webm";
+        if (ext == ".flv") return L"flv";
+        return L"matroska";
+    };
+
     // Non-destructive capture: never overwrite prior temp_part on resume
-    std::wstring cmd = L"\"" + m_ffmpeg_path.wstring() + L"\" -nostdin -y -i \"" +
-                       std::wstring(task.url.begin(), task.url.end()) + L"\" -c copy \"" +
-                       capture_target.wstring() + L"\"";
+    std::vector<std::wstring> argv = {
+        m_ffmpeg_path.wstring(),
+        L"-y",
+        L"-i",
+        PathSanitizer::Utf8ToPath(task.url).wstring(),
+        L"-c",
+        L"copy",
+        L"-f",
+        infer_muxer_format(out_name),
+        capture_target.wstring()
+    };
+    std::wstring cmd = radium::process::BuildWindowsCommandLine(argv);
 
     std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
     cmd_buf.push_back(L'\0');
@@ -189,9 +214,11 @@ Result<std::filesystem::path> RtspMmsAdapter::ExecuteStreamCapture(
         DeleteProcThreadAttributeList(attr_list);
     }
     CloseHandle(hStdErrWrite);
+    if (hStdInRead) CloseHandle(hStdInRead);
 
     if (!ok) {
         if (hStdErrRead) CloseHandle(hStdErrRead);
+        if (hStdInWrite) CloseHandle(hStdInWrite);
         if (hJob) CloseHandle(hJob);
         task.state = TaskState::kFailed;
         task.error_code = "ERR_PROCESS_SPAWN";
@@ -212,7 +239,16 @@ Result<std::filesystem::path> RtspMmsAdapter::ExecuteStreamCapture(
     rtsp_speed_meter.Reset(task.downloaded_bytes);
     while (true) {
         if (pause_requested.load() || cancel_requested.load()) {
-            TerminateProcess(pi.hProcess, 1);
+            if (hStdInWrite) {
+                DWORD wr = 0;
+                const char quit_cmd[] = "q\n";
+                WriteFile(hStdInWrite, quit_cmd, 2, &wr, nullptr);
+                CloseHandle(hStdInWrite);
+                hStdInWrite = nullptr;
+            }
+            if (WaitForSingleObject(pi.hProcess, 3000) != WAIT_OBJECT_0) {
+                TerminateProcess(pi.hProcess, 1);
+            }
             break;
         }
 
@@ -263,6 +299,10 @@ Result<std::filesystem::path> RtspMmsAdapter::ExecuteStreamCapture(
     WaitForSingleObject(pi.hProcess, 1000);
     GetExitCodeProcess(pi.hProcess, &exit_code);
 
+    if (hStdInWrite) {
+        CloseHandle(hStdInWrite);
+        hStdInWrite = nullptr;
+    }
     CloseHandle(hStdErrRead);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);

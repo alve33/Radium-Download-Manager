@@ -22,6 +22,8 @@
 #include "common/json_mini.hpp"
 #include "common/logger.hpp"
 #include "common/path_sanitizer.hpp"
+#include "common/process_utils.hpp"
+#include "engine_stream/nm3u8dl_re_adapter.hpp"
 
 namespace radium::stream {
 
@@ -62,6 +64,18 @@ public:
         return s_instance;
     }
 
+    ~YouTubeStreamPrewarmer() {
+        m_shutting_down.store(true, std::memory_order_release);
+        std::vector<std::thread> to_join;
+        {
+            std::lock_guard<std::mutex> lock(m_workers_mu);
+            to_join.swap(m_workers);
+        }
+        for (auto& t : to_join) {
+            if (t.joinable()) t.join();
+        }
+    }
+
     void PrewarmAsync(const std::string& video_id_in, const std::string& watch_url_in, const std::string& cookie_str = "") {
         std::string vid = video_id_in;
         std::string url = watch_url_in;
@@ -94,7 +108,13 @@ public:
         }
 
         RADIUM_LOG_INFO("Prewarmer", "Starting background stream resolution for YouTube videoId: " + vid);
-        std::thread([this, vid, url, cookie_str]() {
+        if (m_shutting_down.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_cache[vid].is_fetching = false;
+            return;
+        }
+        std::lock_guard<std::mutex> wlk(m_workers_mu);
+        m_workers.emplace_back([this, vid, url, cookie_str]() {
             try {
                 ExecuteResolution(vid, url, cookie_str);
             } catch (const std::exception& e) {
@@ -112,7 +132,17 @@ public:
                 }
                 m_cv.notify_all();
             }
-        }).detach();
+        });
+    }
+
+    void Invalidate(const std::string& video_id_or_url) {
+        if (video_id_or_url.empty()) return;
+        std::string vid = (video_id_or_url.find("://") != std::string::npos)
+            ? ExtractVideoId(video_id_or_url)
+            : video_id_or_url;
+        if (vid.empty()) return;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_cache.erase(vid);
     }
 
     std::string GetTitle(const std::string& video_id_in) {
@@ -324,35 +354,41 @@ private:
 
             std::filesystem::path cache_dir = PathSanitizer::GetDefaultAppDataDir() / "cache" / "yt-dlp";
             std::filesystem::create_directories(cache_dir, ec);
-            std::wstring wcmd = L"\"" + ytdlp.wstring() +
-                L"\" -J --skip-download --no-warnings --no-playlist --socket-timeout 10 --cache-dir \"" +
-                cache_dir.wstring() + L"\"";
+            std::vector<std::wstring> argv = {
+                ytdlp.wstring(),
+                L"-J",
+                L"--skip-download",
+                L"--no-warnings",
+                L"--no-playlist",
+                L"--socket-timeout",
+                L"10",
+                L"--cache-dir",
+                cache_dir.wstring()
+            };
             std::filesystem::path node_bin = PathSanitizer::FindWorkerBinary("node", PathSanitizer::GetExecutableDir());
             if (std::filesystem::exists(node_bin, ec)) {
-                wcmd += L" --js-runtimes \"node:" + node_bin.wstring() + L"\"";
+                argv.push_back(L"--js-runtimes");
+                argv.push_back(L"node:" + node_bin.wstring());
             }
-            std::filesystem::path tmp_cookies = std::filesystem::temp_directory_path(ec) / ("ytdlp_prewarm_cookies_" + vid + ".txt");
-            if (!ck_str.empty()) {
-                std::ofstream cfs(tmp_cookies, std::ios::binary | std::ios::trunc);
-                if (cfs.is_open()) {
-                    cfs << "# Netscape HTTP Cookie File\n";
-                    std::string_view sv = ck_str;
-                    while (!sv.empty()) {
-                        auto semi = sv.find(';');
-                        auto token = sv.substr(0, semi);
-                        sv = (semi == std::string_view::npos) ? "" : sv.substr(semi + 1);
-                        while (!token.empty() && (token.front() == ' ' || token.front() == '\t')) token.remove_prefix(1);
-                        while (!token.empty() && (token.back() == ' ' || token.back() == '\t' || token.back() == '\r' || token.back() == '\n')) token.remove_suffix(1);
-                        auto eq = token.find('=');
-                        if (eq != std::string_view::npos && eq > 0) {
-                            std::string name(token.substr(0, eq));
-                            std::string val(token.substr(eq + 1));
-                            cfs << ".youtube.com\tTRUE\t/\tTRUE\t2147483647\t" << name << "\t" << val << "\n";
-                            cfs << ".google.com\tTRUE\t/\tTRUE\t2147483647\t" << name << "\t" << val << "\n";
-                        }
+            std::filesystem::path prewarm_dir = PathSanitizer::GetDefaultAppDataDir() / "tmp" / "prewarm";
+            std::filesystem::path tmp_cookies;
+            struct CookieCleanupGuard {
+                std::filesystem::path path;
+                ~CookieCleanupGuard() {
+                    if (!path.empty()) {
+                        std::error_code del_ec;
+                        std::filesystem::remove(path, del_ec);
                     }
-                    cfs.close();
-                    wcmd += L" --cookies \"" + tmp_cookies.wstring() + L"\"";
+                }
+            } cookie_guard;
+            if (!ck_str.empty()) {
+                auto ck_res = Nm3u8dlReAdapter::WriteNetscapeCookieFile(
+                    prewarm_dir, "ytdlp_prewarm_cookies_" + vid + ".txt", ck_str, ".youtube.com");
+                if (ck_res.ok() && ck_res.value) {
+                    tmp_cookies = *ck_res.value;
+                    cookie_guard.path = tmp_cookies;
+                    argv.push_back(L"--cookies");
+                    argv.push_back(tmp_cookies.wstring());
                 }
             }
             int url_wlen = MultiByteToWideChar(CP_UTF8, 0, url.data(), static_cast<int>(url.size()), nullptr, 0);
@@ -360,7 +396,8 @@ private:
             if (url_wlen > 0) {
                 MultiByteToWideChar(CP_UTF8, 0, url.data(), static_cast<int>(url.size()), w_url.data(), url_wlen);
             }
-            wcmd += L" \"" + w_url + L"\"";
+            argv.push_back(w_url);
+            std::wstring wcmd = radium::process::BuildWindowsCommandLine(argv);
 
             SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
             HANDLE hOutRead = nullptr, hOutWrite = nullptr;
@@ -570,6 +607,10 @@ private:
             m_cv.notify_all();
         }
     }
+
+    std::atomic<bool> m_shutting_down{false};
+    std::mutex m_workers_mu;
+    std::vector<std::thread> m_workers;
 };
 
 } // namespace radium::stream

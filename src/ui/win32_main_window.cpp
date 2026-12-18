@@ -20,6 +20,7 @@
 #include "core/extension_installer.hpp"
 #include "core/update_manager.hpp"
 #include "platform/windows_integrations.hpp"
+#include "remote/remote_control.hpp"
 #include "storage/import_export.hpp"
 
 #include <algorithm>
@@ -107,10 +108,24 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 platform::WindowsIntegrations::RegisterWindowDropTarget(hwnd, [hwnd, ctx](const std::string& dropped) {
                     if (dropped.rfind("http://", 0) == 0 || dropped.rfind("https://", 0) == 0 ||
                         dropped.rfind("ftp://", 0) == 0 || dropped.rfind("ftps://", 0) == 0 ||
-                        dropped.rfind("magnet:?", 0) == 0) {
-                        TaskModel t;
-                        t.url = dropped;
-                        ctx->controller->AddTask(std::move(t), true);
+                        dropped.rfind("magnet:?", 0) == 0 ||
+                        platform::WindowsIntegrations::IsTorrentFilePath(dropped)) {
+                        if (!ctx || !ctx->controller) return;
+                        auto alive = ctx->alive_flag;
+                        auto* controller = ctx->controller;
+                        std::thread([hwnd, alive, controller, dropped]() {
+                            if (!alive || !alive->load(std::memory_order_acquire)) return;
+                            TaskModel t;
+                            t.url = dropped;
+                            controller->AddTask(std::move(t), true);
+                            if (alive->load(std::memory_order_acquire) && IsWindow(hwnd)) {
+                                InvalidateRect(hwnd, nullptr, FALSE);
+                            }
+                        }).detach();
+                    }
+                }, [hwnd, ctx](bool active) {
+                    if (ctx && ctx->view) {
+                        ctx->view->SetDragOverlayActive(active);
                         InvalidateRect(hwnd, nullptr, FALSE);
                     }
                 });
@@ -582,6 +597,45 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         ShellExecuteW(hwnd, L"open", L"https://github.com/alve33/Radium-Download-Manager", nullptr, nullptr, SW_SHOWNORMAL);
                         return 0;
                     }
+                    if (clicked_itm && clicked_itm->control_type == SettingControlType::kActionButton &&
+                        hit.task_id == "remote_generate_pair_code") {
+                        remote::RemoteControlServer rc(*ctx->controller);
+                        std::string code = rc.GeneratePairingCode();
+                        std::wstring pair_msg = L"6-Digit Remote Pairing Code (valid 5 min):\n\n" + Utf8ToW(code);
+                        MessageBoxW(hwnd, pair_msg.c_str(), L"Remote Control Pairing", MB_OK | MB_ICONINFORMATION);
+                        return 0;
+                    }
+                    if (clicked_itm && clicked_itm->control_type == SettingControlType::kActionButton &&
+                        hit.task_id == "aria2_set_secret") {
+                        std::wstring val;
+                        if (ShowSimpleInputDialogWin32(hwnd, L"Aria2 JSON-RPC Secret", L"Enter Aria2 RPC secret token:", L"", val)) {
+                            ctx->view->SetDraftSettingByKey("aria2_rpc_secret", WToUtf8(val));
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        }
+                        return 0;
+                    }
+                    if (clicked_itm && clicked_itm->control_type == SettingControlType::kActionButton &&
+                        hit.task_id == "debrid_set_key") {
+                        std::wstring val;
+                        if (ShowSimpleInputDialogWin32(hwnd, L"Debrid API Key", L"Enter API key for selected Debrid provider:", L"", val)) {
+                            std::string plain = WToUtf8(val);
+                            if (plain.empty()) {
+                                auto d = ctx->view->GetDraftSettings();
+                                d.debrid_api_key_encrypted.clear();
+                                (void)ctx->controller->UpdateSettings(d);
+                            } else {
+                                auto enc = CryptoUtils::ProtectSecret(plain);
+                                if (enc.ok()) {
+                                    auto d = ctx->view->GetDraftSettings();
+                                    d.debrid_api_key_encrypted = CryptoUtils::Base64Encode(
+                                        std::string_view(reinterpret_cast<const char*>(enc.value->data()), enc.value->size()));
+                                    (void)ctx->controller->UpdateSettings(d);
+                                }
+                            }
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        }
+                        return 0;
+                    }
                     if (clicked_itm && clicked_itm->control_type == SettingControlType::kDropdown) {
                         RECT ctrl_rc = ToWinRect(clicked_itm->control_rect);
                         POINT pt{ctrl_rc.left, ctrl_rc.bottom + 2};
@@ -929,8 +983,24 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_ANTIVIRUS, L"Scan with Antivirus...");
             std::string lower_name = ToLower(sel_task->file_name);
             bool is_zip = (lower_name.size() >= 4 && lower_name.compare(lower_name.size() - 4, 4, ".zip") == 0);
+            bool is_archive = is_zip ||
+                              (lower_name.size() >= 3 && lower_name.compare(lower_name.size() - 3, 3, ".7z") == 0) ||
+                              (lower_name.size() >= 4 && lower_name.compare(lower_name.size() - 4, 4, ".rar") == 0) ||
+                              (lower_name.size() >= 4 && lower_name.compare(lower_name.size() - 4, 4, ".tar") == 0) ||
+                              (lower_name.size() >= 7 && lower_name.compare(lower_name.size() - 7, 7, ".tar.gz") == 0) ||
+                              (lower_name.size() >= 4 && lower_name.compare(lower_name.size() - 4, 4, ".tgz") == 0);
             if (is_zip) {
                 AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_ZIP_PREVIEW, L"Preview Archive Contents (ZIP)...");
+            }
+            if (is_archive) {
+                AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_EXTRACT_ARCHIVE, L"Extract Archive Here...");
+            }
+            bool is_video = (lower_name.size() >= 4 && (lower_name.compare(lower_name.size() - 4, 4, ".mp4") == 0 ||
+                                                       lower_name.compare(lower_name.size() - 4, 4, ".mkv") == 0 ||
+                                                       lower_name.compare(lower_name.size() - 4, 4, ".mov") == 0)) ||
+                            (lower_name.size() >= 5 && lower_name.compare(lower_name.size() - 5, 5, ".webm") == 0);
+            if (is_video) {
+                AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_TRIM_VIDEO, L"Trim Video Segment (FFmpeg)...");
             }
             AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hToolsSub), L"More Tools");
 
@@ -1097,15 +1167,24 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     !ctx->notified_failure_task_ids.insert(notice->task_id).second) {
                     return 0;
                 }
-                NOTIFYICONDATAW nid{};
-                nid.cbSize = sizeof(NOTIFYICONDATAW);
-                nid.hWnd = hwnd;
-                nid.uID = 1;
-                nid.uFlags = NIF_INFO;
-                nid.dwInfoFlags = (notice->success ? NIIF_INFO : NIIF_ERROR) | NIIF_RESPECT_QUIET_TIME;
-                wcsncpy_s(nid.szInfoTitle, notice->title.c_str(), _TRUNCATE);
-                wcsncpy_s(nid.szInfo, notice->message.c_str(), _TRUNCATE);
-                Shell_NotifyIconW(NIM_MODIFY, &nid);
+                QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
+                if (SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
+                    quns != QUNS_ACCEPTS_NOTIFICATIONS &&
+                    quns != QUNS_APP) {
+                    // Focus Assist / Full-screen D3D / Presentation mode active: do not interrupt user
+                    return 0;
+                }
+                if (!radium::platform::WindowsIntegrations::ShowToastNotification(notice->title, notice->message)) {
+                    NOTIFYICONDATAW nid{};
+                    nid.cbSize = sizeof(NOTIFYICONDATAW);
+                    nid.hWnd = hwnd;
+                    nid.uID = 1;
+                    nid.uFlags = NIF_INFO;
+                    nid.dwInfoFlags = (notice->success ? NIIF_INFO : NIIF_ERROR) | NIIF_RESPECT_QUIET_TIME;
+                    wcsncpy_s(nid.szInfoTitle, notice->title.c_str(), _TRUNCATE);
+                    wcsncpy_s(nid.szInfo, notice->message.c_str(), _TRUNCATE);
+                    Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
             }
             return 0;
         }
@@ -1458,7 +1537,31 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         case WM_GETOBJECT: {
             if (static_cast<long>(lParam) == UiaRootObjectId) {
                 if (!ctx->pUiaProvider) {
-                    ctx->pUiaProvider = new RadiumTaskListUiaProvider(hwnd, ctx->view);
+                    auto* uia = new RadiumTaskListUiaProvider(hwnd, ctx->view);
+                    if (ctx->view) {
+                        auto* view_ptr = ctx->view;
+                        uia->SetCallbacks(
+                            [view_ptr]() {
+                                std::vector<UiaRowSnapshot> out;
+                                const auto rows = view_ptr->BuildVisibleTaskRows(view_ptr->GetScrollOffset(), 100);
+                                out.reserve(rows.size());
+                                for (size_t i = 0; i < rows.size(); ++i) {
+                                    UiaRowSnapshot snap;
+                                    snap.task_id = rows[i].task_id;
+                                    snap.name = Utf8ToW(rows[i].display_filename);
+                                    snap.status = Utf8ToW(rows[i].status_text);
+                                    snap.bounds = ToWinRect(view_ptr->GetRowRect(i));
+                                    snap.selected = rows[i].selected;
+                                    out.push_back(std::move(snap));
+                                }
+                                return out;
+                            },
+                            [view_ptr, hwnd](const std::string& tid) {
+                                view_ptr->SelectTask(tid);
+                                InvalidateRect(hwnd, nullptr, FALSE);
+                            });
+                    }
+                    ctx->pUiaProvider = uia;
                 }
                 return UiaReturnRawElementProvider(hwnd, wParam, lParam, ctx->pUiaProvider);
             }
@@ -1556,10 +1659,17 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
         case WM_SETTINGCHANGE:
         case WM_THEMECHANGED: {
-            if (ctx && ctx->view && ctx->controller->GetSettings().theme == "system") {
-                ctx->view->RefreshSystemTheme(IsWindowsAppThemeLight());
-                ApplyNativeWindowTheme(hwnd, ctx->view->GetPalette());
-                InvalidateRect(hwnd, nullptr, TRUE);
+            if (ctx && ctx->view && ctx->controller) {
+                const bool is_theme_setting = (msg == WM_THEMECHANGED) ||
+                    (lParam == 0) ||
+                    (_wcsicmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0);
+                if (is_theme_setting) {
+                    if (ctx->controller->GetSettings().theme == "system") {
+                        ctx->view->RefreshSystemTheme(IsWindowsAppThemeLight());
+                    }
+                    ApplyNativeWindowTheme(hwnd, ctx->view->GetPalette());
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                }
             }
             break;
         }
@@ -1622,6 +1732,9 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return 0;
         }
         case WM_DESTROY: {
+            if (ctx && ctx->alive_flag) {
+                ctx->alive_flag->store(false, std::memory_order_release);
+            }
             if (ctx->hEditFont) {
                 DeleteObject(ctx->hEditFont);
                 ctx->hEditFont = nullptr;
@@ -1723,6 +1836,8 @@ int DesktopView::RunWin32MessageLoop() {
     wc.hIconSm = hAppIcon;
     wc.lpszClassName = L"Radium_MainWindowClass";
     RegisterClassExW(&wc);
+
+    ApplyWin32AppDarkModePreference(GetPalette().mode != ThemeMode::kLight);
 
     Win32WindowContext ctx{this, &m_controller, nullptr, nullptr, {}, false};
     ctx.ipc_server = m_ipc_server;

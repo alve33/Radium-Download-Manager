@@ -14,6 +14,8 @@
 // Professional Settings Center + Validation + Persistence, UI Interactions + Redaction, and Keyboard Navigation.
 
 #include "brisk_engine/http_client.hpp"
+#include "brisk_engine/http_download_engine.hpp"
+#include "brisk_engine/segment_planner.hpp"
 #include "brisk_engine/segment_scheduler.hpp"
 #include "common/crypto_utils.hpp"
 #include "common/json_mini.hpp"
@@ -23,8 +25,14 @@
 #include "common/speed_meter.hpp"
 #include "common/version.hpp"
 #include "core/download_controller.hpp"
+#include "core/features/feature_modules.hpp"
+#include "packs/specialized_packs.hpp"
+#include "remote/remote_control.hpp"
+#include "platform/windows_integrations.hpp"
+#include "ui/views/uia_provider.hpp"
 #include "core/extension_installer.hpp"
 #include "engine_stream/nm3u8dl_re_adapter.hpp"
+#include "engine_stream/video_extractor.hpp"
 #include "archive/zip_preview.hpp"
 #include "crawler/site_grabber.hpp"
 #include "engine_ftp/ftp_client.hpp"
@@ -50,6 +58,7 @@ bool TestMultiPeerTransferAndSeedingControls();
 #include "mock_peer_server.hpp"
 #include "engine_torrent/tracker_client.hpp"
 #include "ipc/ipc_server.hpp"
+#include "platform/windows_integrations.hpp"
 #include "security/antivirus_scanner.hpp"
 #include "storage/import_export.hpp"
 #include "storage/sqlite_store.hpp"
@@ -4581,7 +4590,16 @@ bool TestAuditBehaviorImprovements() {
             spd_limit,
             nullptr,
             nullptr,
-            &global_limit
+            &global_limit,
+            32,
+            false,
+            1.0,
+            0,
+            nullptr,
+            false,
+            nullptr,
+            nullptr,
+            2
         );
         ASSERT_TRUE(!mag_res.ok(), "Magnet download execution rejected");
         ASSERT_TRUE(mag_res.error->code == "ERR_MAGNET_METADATA_UNSUPPORTED", "Error code is ERR_MAGNET_METADATA_UNSUPPORTED");
@@ -9500,6 +9518,899 @@ bool TestTransferSpeedMeterComprehensive() {
     return true;
 }
 
+bool TestTorrentLeftoverZeroByteCleanup() {
+    using namespace radium;
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("radium_torrent_cleanup_test_" + std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+
+    struct ScopedCleanup {
+        fs::path dir;
+        ~ScopedCleanup() {
+            std::error_code rem_ec;
+            fs::remove_all(dir, rem_ec);
+        }
+    } root_guard{root};
+
+    const fs::path dl_dir = root / "downloads";
+    const fs::path tmp_dir = root / "tmp";
+    const fs::path db_path = root / "state.db";
+    fs::create_directories(dl_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    auto create_zero_byte_with_zone_id = [](const fs::path& file_path,
+                                            const std::string& host_url,
+                                            const std::string& referrer_url) -> bool {
+        std::error_code p_ec;
+        fs::create_directories(file_path.parent_path(), p_ec);
+        {
+            std::ofstream ofs(file_path, std::ios::binary | std::ios::trunc);
+            if (!ofs) return false;
+        }
+#ifdef _WIN32
+        std::wstring ads_path = file_path.wstring() + L":Zone.Identifier";
+        HANDLE h = CreateFileW(
+            ads_path.c_str(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        std::string content = "[ZoneTransfer]\r\nZoneId=3\r\n";
+        if (!referrer_url.empty()) content += "ReferrerUrl=" + referrer_url + "\r\n";
+        if (!host_url.empty()) content += "HostUrl=" + host_url + "\r\n";
+        DWORD written = 0;
+        BOOL ok = WriteFile(h, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
+        CloseHandle(h);
+        return ok != FALSE && written == content.size();
+#else
+        (void)host_url;
+        (void)referrer_url;
+        return true;
+#endif
+    };
+
+    auto wait_cleanup_idle = [](DownloadController& ctrl, int timeout_ms = 5000) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (ctrl.IsTorrentLeftoverCleanupIdle()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return ctrl.IsTorrentLeftoverCleanupIdle();
+    };
+
+    auto make_cfg = [&]() {
+        ControllerConfig cfg;
+        cfg.state_db_path = db_path;
+        cfg.default_download_dir = dl_dir;
+        cfg.temp_root_dir = tmp_dir;
+        cfg.torrent_cleanup_max_attempts = 15;
+        cfg.torrent_cleanup_retry_delay_ms = 25;
+        cfg.torrent_cleanup_initial_delay_ms = 0;
+        cfg.av_available_override = []() { return false; };
+        return cfg;
+    };
+
+    // 1. Source-fix verification: WriteZoneIdentifier must never create a 0-byte file on missing path or directory
+    {
+        const fs::path missing_p = dl_dir / "NonExistentTorrentRoot";
+        ASSERT_TRUE(!platform::WindowsIntegrations::WriteZoneIdentifier(
+            missing_p, "C:\\tmp\\metainfo.torrent", "https://nyaa.si/view/1398172", true),
+            "WriteZoneIdentifier must fail on nonexistent path");
+        ASSERT_TRUE(!fs::exists(missing_p, ec),
+            "WriteZoneIdentifier must NOT create a 0-byte placeholder file");
+
+        const fs::path dir_p = dl_dir / "ExistingFolder";
+        fs::create_directories(dir_p, ec);
+        ASSERT_TRUE(!platform::WindowsIntegrations::WriteZoneIdentifier(
+            dir_p, "C:\\tmp\\metainfo.torrent", "", true),
+            "WriteZoneIdentifier must fail on directory");
+        ASSERT_TRUE(fs::is_directory(dir_p, ec), "Directory must remain a directory");
+
+        const fs::path real_p = dl_dir / "real_file.mkv";
+        {
+            std::ofstream ofs(real_p, std::ios::binary);
+            ofs << "payload";
+        }
+        bool wrote = platform::WindowsIntegrations::WriteZoneIdentifier(
+            real_p, "https://example.com/file.mkv", "", true);
+        if (wrote) {
+            auto ads = platform::WindowsIntegrations::ReadZoneIdentifier(real_p);
+            ASSERT_TRUE(ads.has_value() && ads->find("[ZoneTransfer]") != std::string::npos,
+                        "ReadZoneIdentifier reads written ADS on existing regular file");
+        }
+        ASSERT_TRUE(fs::file_size(real_p, ec) == 7, "Existing regular file payload untouched");
+    }
+
+    // 2. Multi-file torrent leftover & (1) variant removed while real payload and metainfo preserved
+    {
+        DownloadController ctrl(make_cfg());
+        ASSERT_TRUE(ctrl.Initialize().ok(), "Controller Initialize succeeds");
+
+        const fs::path meta_dir = tmp_dir / "torrents" / "F17F09E2";
+        fs::create_directories(meta_dir, ec);
+        const fs::path metainfo = meta_dir / "metainfo.torrent";
+        {
+            std::ofstream ofs(metainfo, std::ios::binary);
+            ofs << "d8:announce18:http://127.0.0.1/a4:infod6:lengthi10e4:name4:test12:piece lengthi16384e6:pieces20:01234567890123456789ee";
+        }
+        const fs::path payload_ep = dl_dir / "Season 1" / "ep01.mkv";
+        fs::create_directories(payload_ep.parent_path(), ec);
+        {
+            std::ofstream ofs(payload_ep, std::ios::binary);
+            ofs << "video-data";
+        }
+
+        const std::string base_name = "[Tenrai-Sensei] Parasyte -the maxim- [BD][1080p][HEVC 10bit x265][Dual Audio]";
+        const fs::path leftover1 = dl_dir / base_name;
+        const fs::path leftover2 = dl_dir / (base_name + " (1)");
+        ASSERT_TRUE(create_zero_byte_with_zone_id(leftover1, PathSanitizer::PathToUtf8(metainfo), "https://nyaa.si/view/1398172"),
+                    "Create leftover1 with Zone.Identifier");
+        ASSERT_TRUE(create_zero_byte_with_zone_id(leftover2, PathSanitizer::PathToUtf8(metainfo), "https://nyaa.si/view/1398172"),
+                    "Create leftover2 with Zone.Identifier");
+
+        auto make_completed_torrent = [&](const std::string& id, const std::string& fname) {
+            TaskModel t;
+            t.task_id = id;
+            t.task_type = TaskType::kTorrent;
+            t.state = TaskState::kCompleted;
+            t.url = PathSanitizer::PathToUtf8(metainfo);
+            t.part_path = PathSanitizer::PathToUtf8(meta_dir);
+            t.save_dir = PathSanitizer::PathToUtf8(dl_dir);
+            t.file_name = fname;
+            t.total_bytes = 3919770662ULL;
+            t.downloaded_bytes = 3919770662ULL;
+            t.status_detail = "Completed";
+            t.torrent_file_paths = {"Season 1/ep01.mkv"};
+            t.torrent_file_selection = {1};
+            return t;
+        };
+
+        ASSERT_TRUE(ctrl.AddTask(make_completed_torrent("parasyte-1", base_name), false, true).ok(), "Add parasyte-1");
+        ASSERT_TRUE(ctrl.AddTask(make_completed_torrent("parasyte-2", base_name + " (1)"), false, true).ok(), "Add parasyte-2");
+
+        ctrl.ScheduleTorrentLeftoverCleanup("parasyte-1");
+        ctrl.ScheduleTorrentLeftoverCleanup("parasyte-2");
+        ASSERT_TRUE(wait_cleanup_idle(ctrl), "Cleanup worker reaches idle");
+
+        ASSERT_TRUE(!fs::exists(leftover1, ec), "Multi-file torrent leftover1 removed");
+        ASSERT_TRUE(!fs::exists(leftover2, ec), "Multi-file torrent leftover2 (1) removed");
+        ASSERT_TRUE(fs::exists(payload_ep, ec) && fs::file_size(payload_ep, ec) == 10, "Actual torrent payload preserved");
+        ASSERT_TRUE(fs::exists(metainfo, ec), "metainfo.torrent preserved");
+
+        // 3. Legitimate 0-byte & extensionless files that MUST be preserved
+        // 3a. User-created 0-byte extensionless file without Zone.Identifier ADS
+        const fs::path user_zero = dl_dir / "user_empty_marker";
+        {
+            std::ofstream ofs(user_zero, std::ios::binary);
+        }
+        auto t_user = make_completed_torrent("preserve-no-ads", "user_empty_marker");
+        ASSERT_TRUE(ctrl.AddTask(t_user, false, true).ok(), "Add preserve-no-ads");
+        ASSERT_TRUE(ctrl.ProcessTorrentLeftoverCleanup("preserve-no-ads") == DownloadController::LeftoverCleanupOutcome::kSkipped,
+                    "0-byte file without Zone.Identifier must be skipped");
+        ASSERT_TRUE(fs::exists(user_zero, ec), "User 0-byte extensionless file preserved");
+
+        // 3b. HTTP-downloaded 0-byte extensionless file (HostUrl is https://..., not torrent)
+        const fs::path http_zero = dl_dir / "http_empty_file";
+        ASSERT_TRUE(create_zero_byte_with_zone_id(http_zero, "https://example.com/readme", ""), "Create http_zero");
+        auto t_http_ads = make_completed_torrent("preserve-http-ads", "http_empty_file");
+        ASSERT_TRUE(ctrl.AddTask(t_http_ads, false, true).ok(), "Add preserve-http-ads");
+        ASSERT_TRUE(ctrl.ProcessTorrentLeftoverCleanup("preserve-http-ads") == DownloadController::LeftoverCleanupOutcome::kSkipped,
+                    "0-byte file with HTTP HostUrl must be skipped");
+        ASSERT_TRUE(fs::exists(http_zero, ec), "HTTP-tagged 0-byte extensionless file preserved");
+
+        // 3c. Legitimate 0-byte file listed in torrent_file_paths
+        const fs::path listed_zero = dl_dir / "KEEP_EMPTY";
+        ASSERT_TRUE(create_zero_byte_with_zone_id(listed_zero, PathSanitizer::PathToUtf8(metainfo), ""), "Create listed_zero");
+        auto t_listed = make_completed_torrent("preserve-listed-zero", "KEEP_EMPTY");
+        t_listed.torrent_file_paths = {"KEEP_EMPTY"};
+        t_listed.torrent_file_selection = {1};
+        ASSERT_TRUE(ctrl.AddTask(t_listed, false, true).ok(), "Add preserve-listed-zero");
+        ASSERT_TRUE(ctrl.ProcessTorrentLeftoverCleanup("preserve-listed-zero") == DownloadController::LeftoverCleanupOutcome::kSkipped,
+                    "0-byte file listed in torrent_file_paths must be skipped");
+        ASSERT_TRUE(fs::exists(listed_zero, ec), "Listed 0-byte torrent file preserved");
+
+        // 3d. Legitimate 0-byte file WITH an extension
+        const fs::path ext_zero = dl_dir / "empty.mkv";
+        ASSERT_TRUE(create_zero_byte_with_zone_id(ext_zero, PathSanitizer::PathToUtf8(metainfo), ""), "Create ext_zero");
+        auto t_ext = make_completed_torrent("preserve-has-ext", "empty.mkv");
+        ASSERT_TRUE(ctrl.AddTask(t_ext, false, true).ok(), "Add preserve-has-ext");
+        ASSERT_TRUE(ctrl.ProcessTorrentLeftoverCleanup("preserve-has-ext") == DownloadController::LeftoverCleanupOutcome::kSkipped,
+                    "0-byte file with extension must be skipped");
+        ASSERT_TRUE(fs::exists(ext_zero, ec), "0-byte file with extension preserved");
+
+        // 3e. 0-byte dotfile (.fastresume)
+        const fs::path dot_zero = dl_dir / ".fastresume";
+        ASSERT_TRUE(create_zero_byte_with_zone_id(dot_zero, PathSanitizer::PathToUtf8(metainfo), ""), "Create dot_zero");
+        auto t_dot = make_completed_torrent("preserve-dotfile", ".fastresume");
+        ASSERT_TRUE(ctrl.AddTask(t_dot, false, true).ok(), "Add preserve-dotfile");
+        ASSERT_TRUE(ctrl.UpdateTask(t_dot).ok(), "Preserve leading dot in file_name for dotfile guard test");
+        ASSERT_TRUE(ctrl.ProcessTorrentLeftoverCleanup("preserve-dotfile") == DownloadController::LeftoverCleanupOutcome::kSkipped,
+                    "0-byte dotfile must be skipped");
+        ASSERT_TRUE(fs::exists(dot_zero, ec), "0-byte dotfile preserved");
+
+        // 3f. Non-zero-byte legitimate extensionless file
+        const fs::path real_extless = dl_dir / "README";
+        ASSERT_TRUE(create_zero_byte_with_zone_id(real_extless, PathSanitizer::PathToUtf8(metainfo), ""), "Create real_extless");
+        {
+            std::ofstream ofs(real_extless, std::ios::binary | std::ios::trunc);
+            ofs << "hello";
+        }
+        auto t_nonempty = make_completed_torrent("preserve-nonempty", "README");
+        ASSERT_TRUE(ctrl.AddTask(t_nonempty, false, true).ok(), "Add preserve-nonempty");
+        ASSERT_TRUE(ctrl.ProcessTorrentLeftoverCleanup("preserve-nonempty") == DownloadController::LeftoverCleanupOutcome::kSkipped,
+                    "Non-zero extensionless file must be skipped");
+        ASSERT_TRUE(fs::exists(real_extless, ec) && fs::file_size(real_extless, ec) == 5,
+                    "Non-zero extensionless file preserved");
+
+        // 3g. Directory matching file_name
+        const fs::path folder_p = dl_dir / "TorrentFolder";
+        fs::create_directories(folder_p, ec);
+        {
+            std::ofstream ofs(folder_p / "track.flac", std::ios::binary);
+            ofs << "audio";
+        }
+        auto t_dir = make_completed_torrent("preserve-dir", "TorrentFolder");
+        ASSERT_TRUE(ctrl.AddTask(t_dir, false, true).ok(), "Add preserve-dir");
+        ASSERT_TRUE(ctrl.ProcessTorrentLeftoverCleanup("preserve-dir") == DownloadController::LeftoverCleanupOutcome::kSkipped,
+                    "Directory matching file_name must be skipped");
+        ASSERT_TRUE(fs::is_directory(folder_p, ec) && fs::exists(folder_p / "track.flac", ec),
+                    "Directory and contents preserved");
+
+        // 4. Single-file torrent scenarios
+        // 4a. Single-file torrent whose real payload is extensionless -> preserved
+        const fs::path sf_real = dl_dir / "linux_iso_blob";
+        ASSERT_TRUE(create_zero_byte_with_zone_id(sf_real, "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", ""),
+                    "Create sf_real");
+        auto t_sf_real = make_completed_torrent("single-real-extless", "linux_iso_blob");
+        t_sf_real.url = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+        t_sf_real.torrent_file_paths = {"linux_iso_blob"};
+        t_sf_real.torrent_file_selection = {1};
+        ASSERT_TRUE(ctrl.AddTask(t_sf_real, false, true).ok(), "Add single-real-extless");
+        ASSERT_TRUE(ctrl.ProcessTorrentLeftoverCleanup("single-real-extless") == DownloadController::LeftoverCleanupOutcome::kSkipped,
+                    "Single-file extensionless torrent payload must be preserved");
+        ASSERT_TRUE(fs::exists(sf_real, ec), "Single-file extensionless payload preserved");
+
+        // 4b. Single-file torrent where auto-rename produced 0-byte extensionless phantom while real movie.mkv exists
+        const fs::path sf_mkv = dl_dir / "movie.mkv";
+        {
+            std::ofstream ofs(sf_mkv, std::ios::binary);
+            ofs << "real-movie";
+        }
+        const fs::path sf_phantom = dl_dir / "movie (1)";
+        ASSERT_TRUE(create_zero_byte_with_zone_id(sf_phantom, PathSanitizer::PathToUtf8(metainfo), ""), "Create sf_phantom");
+        auto t_sf_phantom = make_completed_torrent("single-phantom", "movie (1)");
+        t_sf_phantom.torrent_file_paths = {"movie.mkv"};
+        t_sf_phantom.torrent_file_selection = {1};
+        ASSERT_TRUE(ctrl.AddTask(t_sf_phantom, false, true).ok(), "Add single-phantom");
+        ASSERT_TRUE(ctrl.ProcessTorrentLeftoverCleanup("single-phantom") == DownloadController::LeftoverCleanupOutcome::kRemoved,
+                    "Single-file torrent 0-byte extensionless phantom removed");
+        ASSERT_TRUE(!fs::exists(sf_phantom, ec), "Single-file phantom deleted");
+        ASSERT_TRUE(fs::exists(sf_mkv, ec) && fs::file_size(sf_mkv, ec) == 10, "Single-file real mkv preserved");
+
+        // 5. Lifecycle states: downloading, paused, queued, verifying, finalizing, failed, canceled, seeding
+        auto check_state_preserved = [&](const std::string& id, TaskState st, const std::string& detail) -> bool {
+            const fs::path p = dl_dir / ("state_" + id);
+            ASSERT_TRUE(create_zero_byte_with_zone_id(p, PathSanitizer::PathToUtf8(metainfo), ""), "Create state test file");
+            auto t = make_completed_torrent(id, "state_" + id);
+            t.state = st;
+            t.status_detail = detail;
+            ASSERT_TRUE(ctrl.AddTask(t, false, true).ok(), "Add state task");
+            ASSERT_TRUE(ctrl.ProcessTorrentLeftoverCleanup(id) == DownloadController::LeftoverCleanupOutcome::kSkipped,
+                        "Non-final/seeding torrent state must be skipped: " + id);
+            ASSERT_TRUE(fs::exists(p, ec), "File preserved for state: " + id);
+            return true;
+        };
+        if (!check_state_preserved("dl", TaskState::kDownloading, "Downloading (4 peers)")) return false;
+        if (!check_state_preserved("paused", TaskState::kPaused, "Paused")) return false;
+        if (!check_state_preserved("queued", TaskState::kQueued, "Queued")) return false;
+        if (!check_state_preserved("verifying", TaskState::kVerifying, "Checking existing pieces...")) return false;
+        if (!check_state_preserved("finalizing", TaskState::kFinalizing, "Finalizing output...")) return false;
+        if (!check_state_preserved("failed", TaskState::kFailed, "Failed")) return false;
+        if (!check_state_preserved("canceled", TaskState::kCanceled, "Canceled")) return false;
+        if (!check_state_preserved("seeding", TaskState::kCompleted, "Seeding to BitTorrent swarm...")) return false;
+
+        // 6. Resumed download: paused -> completed -> cleanup removes leftover
+        const fs::path resumed_p = dl_dir / "ResumedTorrent";
+        ASSERT_TRUE(create_zero_byte_with_zone_id(resumed_p, PathSanitizer::PathToUtf8(metainfo), ""), "Create resumed_p");
+        auto t_res = make_completed_torrent("resumed-task", "ResumedTorrent");
+        t_res.state = TaskState::kPaused;
+        t_res.status_detail = "Paused";
+        ASSERT_TRUE(ctrl.AddTask(t_res, false, true).ok(), "Add paused task");
+        ASSERT_TRUE(ctrl.ProcessTorrentLeftoverCleanup("resumed-task") == DownloadController::LeftoverCleanupOutcome::kSkipped,
+                    "Paused task skipped");
+        ASSERT_TRUE(fs::exists(resumed_p, ec), "Paused leftover still present");
+
+        t_res.state = TaskState::kCompleted;
+        t_res.status_detail = "Completed";
+        ASSERT_TRUE(ctrl.UpdateTask(t_res).ok(), "Transition resumed task to Completed");
+        ctrl.ScheduleTorrentLeftoverCleanup("resumed-task");
+        ASSERT_TRUE(wait_cleanup_idle(ctrl), "Resumed cleanup finishes");
+        ASSERT_TRUE(!fs::exists(resumed_p, ec), "Resumed torrent leftover removed after completion");
+
+        // 7. Windows file lock retry + async non-blocking behavior
+#ifdef _WIN32
+        const fs::path locked_p = dl_dir / "LockedTorrentLeftover";
+        ASSERT_TRUE(create_zero_byte_with_zone_id(locked_p, PathSanitizer::PathToUtf8(metainfo), ""), "Create locked_p");
+        auto t_lock = make_completed_torrent("locked-task", "LockedTorrentLeftover");
+        ASSERT_TRUE(ctrl.AddTask(t_lock, false, true).ok(), "Add locked-task");
+
+        // Open without FILE_SHARE_DELETE so DeleteFileW fails with ERROR_SHARING_VIOLATION
+        HANDLE lock_h = CreateFileW(
+            locked_p.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        ASSERT_TRUE(lock_h != INVALID_HANDLE_VALUE, "Open lock handle on leftover");
+
+        const auto t_sched_start = std::chrono::steady_clock::now();
+        ctrl.ScheduleTorrentLeftoverCleanup("locked-task");
+        const auto sched_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_sched_start).count();
+        ASSERT_TRUE(sched_ms < 50, "ScheduleTorrentLeftoverCleanup is non-blocking");
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        ASSERT_TRUE(fs::exists(locked_p, ec), "Locked leftover still exists while handle is held");
+
+        CloseHandle(lock_h);
+        ASSERT_TRUE(wait_cleanup_idle(ctrl), "Cleanup retries and finishes after lock release");
+        ASSERT_TRUE(!fs::exists(locked_p, ec), "Locked leftover removed after lock release");
+#endif
+
+        ctrl.Shutdown();
+    }
+
+    // 8. Application restart: completed torrent persisted in SQLite is cleaned on next Initialize()
+    {
+        const fs::path restart_leftover = dl_dir / "RestartLeftover";
+        const fs::path metainfo_restart = tmp_dir / "torrents" / "F17F09E2" / "metainfo.torrent";
+        {
+            DownloadController ctrl1(make_cfg());
+            ASSERT_TRUE(ctrl1.Initialize().ok(), "ctrl1 Initialize");
+            TaskModel t;
+            t.task_id = "restart-cleanup-task";
+            t.task_type = TaskType::kTorrent;
+            t.state = TaskState::kCompleted;
+            t.url = PathSanitizer::PathToUtf8(metainfo_restart);
+            t.save_dir = PathSanitizer::PathToUtf8(dl_dir);
+            t.file_name = "RestartLeftover";
+            t.total_bytes = 1048576ULL;
+            t.downloaded_bytes = 1048576ULL;
+            t.status_detail = "Completed";
+            t.torrent_file_paths = {"Season 1/ep01.mkv"};
+            t.torrent_file_selection = {1};
+            ASSERT_TRUE(ctrl1.AddTask(t, false, true).ok(), "ctrl1 AddTask");
+            ctrl1.Shutdown();
+        }
+        // Simulate leftover present on disk when app starts up
+        ASSERT_TRUE(create_zero_byte_with_zone_id(restart_leftover, PathSanitizer::PathToUtf8(metainfo_restart), ""),
+                    "Create restart_leftover before restart");
+        {
+            DownloadController ctrl2(make_cfg());
+            ASSERT_TRUE(ctrl2.Initialize().ok(), "ctrl2 Initialize");
+            ASSERT_TRUE(wait_cleanup_idle(ctrl2), "ctrl2 cleanup finishes on startup");
+            ASSERT_TRUE(!fs::exists(restart_leftover, ec), "Restart leftover cleaned automatically on startup");
+            ctrl2.Shutdown();
+        }
+    }
+
+    return true;
+}
+
+bool TestTestfilesPortedInvariants() {
+    // 1. HostLimits (hosts.rs): RecordWorking before first refusal sets floor; RecordRefusal uses max, never min
+    {
+        auto& hl = radium::brisk::HostLimits::Global();
+        const std::string h1 = "hosts-rs-floor-test.example";
+        hl.RecordWorking(h1, 2);
+        ASSERT_TRUE(!hl.RecordRefusal(h1, 1).has_value(), "First refusal can be a hiccup");
+        auto cap1 = hl.RecordRefusal(h1, 1);
+        ASSERT_TRUE(cap1.has_value() && *cap1 == 2, "Refusal after working(2) learns cap 2, not 1");
+
+        const std::string h2 = "hosts-rs-max-test.example";
+        ASSERT_TRUE(!hl.RecordRefusal(h2, 1).has_value(), "First refusal returns nullopt");
+        auto cap2 = hl.RecordRefusal(h2, 2);
+        ASSERT_TRUE(cap2.has_value() && *cap2 == 2, "Second refusal with working=2 learns cap 2");
+        auto cap3 = hl.RecordRefusal(h2, 1);
+        ASSERT_TRUE(cap3.has_value() && *cap3 == 2, "Third refusal with working=1 keeps cap 2");
+    }
+
+    // 2. OwnConnection RAII + WaitForEnd
+    {
+        const std::string srv = "own-conn-test.example:443";
+        ASSERT_TRUE(radium::brisk::OwnConnection::OpenCount(srv) == 0, "OwnConnection starts at 0");
+        {
+            radium::brisk::OwnConnection c1(srv);
+            radium::brisk::OwnConnection c2(srv);
+            ASSERT_TRUE(radium::brisk::OwnConnection::OpenCount(srv) == 2, "OwnConnection counts 2 open");
+        }
+        ASSERT_TRUE(radium::brisk::OwnConnection::OpenCount(srv) == 0, "OwnConnection decrements on drop");
+    }
+
+    // 3. SegmentScheduler::SpreadOpenSegments (planner.rs:spread)
+    {
+        const uint64_t total = 8ULL * 1024ULL * 1024ULL;
+        radium::brisk::SegmentScheduler sched(total, 4, 262144);
+        sched.Initialize({radium::Segment{0, 0, 0, total - 1, false}});
+        sched.SpreadOpenSegments(4);
+        auto snaps = sched.GetSnapshots();
+        ASSERT_TRUE(snaps.size() == 4, "SpreadOpenSegments splits 8 MiB into 4 segments");
+        ASSERT_TRUE(snaps[0].segment_id == 0, "SpreadOpenSegments preserves original segment_id 0");
+        ASSERT_TRUE(radium::brisk::SegmentScheduler::ValidateSegmentPartition(snaps, total),
+                    "SpreadOpenSegments produces valid complete partition");
+    }
+
+    // 4. SegmentScheduler::SegmentsForDamagedRanges (repair.rs:segments_for)
+    {
+        auto segs = radium::brisk::SegmentScheduler::SegmentsForDamagedRanges(
+            10000, {{1000, 2000}, {1500, 3000}}, 64);
+        ASSERT_TRUE(segs.size() == 3, "Merged overlapping bad ranges produce 3 segments");
+        ASSERT_TRUE(segs[0].start_offset == 0 && segs[0].end_offset == 935 && segs[0].completed,
+                    "Clean prefix ends before overlap");
+        ASSERT_TRUE(segs[1].start_offset == 936 && segs[1].current_offset == 1000 &&
+                    segs[1].end_offset == 2999 && !segs[1].completed,
+                    "Damaged segment carries 64-byte overlap prefix");
+        ASSERT_TRUE(segs[2].start_offset == 3000 && segs[2].end_offset == 9999 && segs[2].completed,
+                    "Clean tail completes partition");
+        ASSERT_TRUE(radium::brisk::SegmentScheduler::ValidateSegmentPartition(segs, 10000),
+                    "SegmentsForDamagedRanges passes ValidateSegmentPartition");
+    }
+
+    // 5. CryptoUtils::ConstantTimeEquals, Logger redaction, json_mini value cap
+    {
+        ASSERT_TRUE(radium::CryptoUtils::ConstantTimeEquals("secret123", "secret123"), "ConstantTimeEquals equal");
+        ASSERT_TRUE(!radium::CryptoUtils::ConstantTimeEquals("secret123", "secret124"), "ConstantTimeEquals diff");
+        ASSERT_TRUE(!radium::CryptoUtils::ConstantTimeEquals("secret12", "secret123"), "ConstantTimeEquals len");
+
+        std::string red_url = radium::Logger::RedactSensitiveData("https://alice:s3cr3t@example.com/a.zip");
+        ASSERT_TRUE(red_url == "https://[REDACTED]@example.com/a.zip", "Logger redacts URL userinfo");
+        std::string red_json = radium::Logger::RedactSensitiveData(R"({"token":"abc","secret":"xyz"})");
+        ASSERT_TRUE(red_json.find("abc") == std::string::npos && red_json.find("xyz") == std::string::npos,
+                    "Logger redacts JSON token and secret");
+
+        std::string big_arr = "[";
+        for (int i = 0; i < 100005; ++i) {
+            if (i > 0) big_arr += ',';
+            big_arr += '1';
+        }
+        big_arr += ']';
+        bool threw = false;
+        try {
+            (void)radium::json::Parse(big_arr);
+        } catch (...) {
+            threw = true;
+        }
+        ASSERT_TRUE(threw, "json::Parse rejects >100000 values");
+    }
+
+    // 6. Atomic SettingsSerializer, UpdateManager fallback URL trust, Reparse check, HLS AES-128 vs DRM
+    {
+        namespace fs = std::filesystem;
+        fs::path tmp_dir = fs::temp_directory_path() / ("radium_test_" + radium::GenerateUuidV4());
+        fs::create_directories(tmp_dir);
+        fs::path cfg_file = tmp_dir / "settings.json";
+        radium::AppSettings s;
+        s.max_concurrent_tasks = 5;
+        auto exp_res = radium::core::SettingsSerializer::ExportToFile(cfg_file, s);
+        ASSERT_TRUE(exp_res.ok(), "SettingsSerializer::ExportToFile atomic write succeeds");
+        ASSERT_TRUE(!fs::exists(fs::path(cfg_file).concat(".tmp")), "No leftover .tmp file after atomic write");
+        auto imp_res = radium::core::SettingsSerializer::ImportFromFile(cfg_file);
+        ASSERT_TRUE(imp_res.ok() && imp_res.value->max_concurrent_tasks == 5, "SettingsSerializer round-trip");
+        ASSERT_TRUE(!radium::PathSanitizer::HasReparsePointOrSymlinkComponent(tmp_dir, cfg_file),
+                    "Regular file inside temp_dir has no reparse point");
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+
+        auto man_res = radium::core::UpdateManager::ParseReleaseManifest(
+            R"({"tag_name":"v9.9.9","browser_download_url":"https://evil.example/radium.exe"})");
+        ASSERT_TRUE(man_res.ok() && man_res.value->download_url.empty(),
+                    "UpdateManager clears untrusted fallback download_url");
+
+        const std::string hls_aes128 =
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1200000\n"
+            "https://example.com/720p.m3u8\n"
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"https://example.com/key\"\n";
+        auto aes_res = radium::engine_stream::VideoExtractionManager::ParseHlsMasterPlaylist(
+            hls_aes128, "https://example.com/list.m3u8");
+        ASSERT_TRUE(aes_res.ok(), "ParseHlsMasterPlaylist allows METHOD=AES-128");
+
+        const std::string hls_drm =
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1200000\n"
+            "https://example.com/720p.m3u8\n"
+            "#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"skd://key\"\n";
+        auto drm_res = radium::engine_stream::VideoExtractionManager::ParseHlsMasterPlaylist(
+            hls_drm, "https://example.com/drm.m3u8");
+        ASSERT_TRUE(!drm_res.ok() && drm_res.error && drm_res.error->code == "ERR_STREAM_DRM_PROTECTED",
+                    "ParseHlsMasterPlaylist rejects SAMPLE-AES-CTR with ERR_STREAM_DRM_PROTECTED");
+    }
+
+    return true;
+}
+
+bool TestSevenGapRemediationInvariants() {
+    // 1. Video Codec Ranking & Display Name (resolve.rs:1038-1104)
+    {
+        using VEM = radium::engine_stream::VideoExtractionManager;
+        ASSERT_TRUE(VEM::PictureRank("av01.0.13M.08") == 10, "AV1 picture rank is 10");
+        ASSERT_TRUE(VEM::PictureRank("vp09.02.51.10") == 9, "VP9 profile 2 rank is 9");
+        ASSERT_TRUE(VEM::PictureRank("vp9") == 8, "VP9 rank is 8");
+        ASSERT_TRUE(VEM::PictureRank("hev1.1.6.L150") == 7, "H.265 rank is 7");
+        ASSERT_TRUE(VEM::PictureRank("avc1.640028") == 6, "H.264 rank is 6");
+        ASSERT_TRUE(VEM::SoundRank("flac") == 13 && VEM::SoundRank("opus") == 11 && VEM::SoundRank("aac") == 9,
+                    "SoundRank orders FLAC > Opus > AAC");
+        ASSERT_TRUE(VEM::CodecDisplayName("dvh1.05.06") == "H.265", "Dolby Vision dvh1 maps to H.265");
+        ASSERT_TRUE(VEM::CodecDisplayName("av01.0.08M.08") == "AV1", "av01 maps to AV1");
+
+        auto pot = VEM::DetectBgutilPotProvider();
+        (void)pot.available();
+    }
+
+    // 2. DebridManager rate-limit budget & FeatureModule (debrid_lib.rs)
+    {
+        using DM = radium::packs::DebridManager;
+        using DK = radium::packs::DebridServiceKind;
+        ASSERT_TRUE(DM::PerMinuteLimit(DK::kAllDebrid) == 300, "AllDebrid limit 300/min");
+        ASSERT_TRUE(DM::PerMinuteLimit(DK::kRealDebrid) == 120, "Real-Debrid limit 120/min");
+        ASSERT_TRUE(DM::SignsInByCode(DK::kRealDebrid) && !DM::SignsInByCode(DK::kPremiumize),
+                    "SignsInByCode matches debrid_lib.rs");
+        ASSERT_TRUE(DM::SignsInWithPassword(DK::kMegaDebrid) && !DM::SignsInWithPassword(DK::kTorBox),
+                    "SignsInWithPassword matches debrid_lib.rs");
+
+        DM::PauseService(DK::kMegaDebrid, 5);
+        auto slot_res = DM::AcquireRateLimitSlot(DK::kMegaDebrid);
+        ASSERT_TRUE(!slot_res.ok() && slot_res.error && slot_res.error->code == "ERR_DEBRID_RATE_LIMITED",
+                    "Paused debrid service rejects slot with ERR_DEBRID_RATE_LIMITED");
+
+        radium::application::FeatureRegistry reg;
+        auto mod = std::make_unique<radium::core::DebridFeatureModule>(true);
+        auto* raw_mod = mod.get();
+        reg.Register(std::move(mod));
+        ASSERT_TRUE(reg.InitializeAll().ok() && raw_mod->IsInitialized(), "DebridFeatureModule initializes");
+        reg.ShutdownAll();
+        ASSERT_TRUE(!raw_mod->IsInitialized(), "DebridFeatureModule shuts down");
+    }
+
+#ifdef _WIN32
+    // 3. UIA Child-Row Navigation & Selection (uia_provider.hpp)
+    {
+        std::string selected_id;
+        auto* list_prov = new radium::ui::RadiumTaskListUiaProvider(nullptr, nullptr);
+        list_prov->SetCallbacks(
+            [&]() {
+                return std::vector<radium::ui::UiaRowSnapshot>{
+                    {"t1", L"file1.zip", L"Downloading", RECT{0, 0, 400, 40}, selected_id == "t1"},
+                    {"t2", L"file2.mp4", L"Completed", RECT{0, 40, 400, 80}, selected_id == "t2"}
+                };
+            },
+            [&](const std::string& id) { selected_id = id; });
+
+        IRawElementProviderFragment* first = nullptr;
+        ASSERT_TRUE(SUCCEEDED(list_prov->Navigate(NavigateDirection_FirstChild, &first)) && first != nullptr,
+                    "UIA Navigate FirstChild returns row provider");
+        IRawElementProviderSimple* first_simple = nullptr;
+        ASSERT_TRUE(SUCCEEDED(first->QueryInterface(__uuidof(IRawElementProviderSimple), reinterpret_cast<void**>(&first_simple))) && first_simple != nullptr,
+                    "UIA row implements IRawElementProviderSimple");
+        VARIANT vname{};
+        ASSERT_TRUE(SUCCEEDED(first_simple->GetPropertyValue(UIA_NamePropertyId, &vname)) &&
+                    vname.vt == VT_BSTR && std::wcscmp(vname.bstrVal, L"file1.zip") == 0,
+                    "UIA row name matches file1.zip");
+        VariantClear(&vname);
+        first_simple->Release();
+
+        IRawElementProviderFragment* second = nullptr;
+        ASSERT_TRUE(SUCCEEDED(first->Navigate(NavigateDirection_NextSibling, &second)) && second != nullptr,
+                    "UIA Navigate NextSibling returns second row");
+        ISelectionItemProvider* sel_item = nullptr;
+        ASSERT_TRUE(SUCCEEDED(second->QueryInterface(__uuidof(ISelectionItemProvider), reinterpret_cast<void**>(&sel_item))) && sel_item != nullptr,
+                    "UIA row implements ISelectionItemProvider");
+        ASSERT_TRUE(SUCCEEDED(sel_item->Select()) && selected_id == "t2",
+                    "UIA row Select() invokes selection callback");
+        sel_item->Release();
+        second->Release();
+        first->Release();
+        list_prov->Release();
+    }
+#endif
+
+    // 4. LabServer fail_first + retry_after_sec + no_length_chunked (faults.rs)
+    {
+        radium::test::LabFaults faults;
+        faults.fail_first = 1;
+        faults.retry_after_sec = 1;
+        faults.no_length_chunked = true;
+        radium::test::LabServer srv("CHUNKED_OK_DATA", faults);
+        ASSERT_TRUE(srv.Start(), "LabServer starts with new fault modes");
+
+        std::atomic<bool> cancel{false};
+        std::string body1;
+        auto r1 = radium::brisk::HttpClient::PerformGet(
+            srv.BaseUrl() + "/a.bin", {}, std::nullopt, std::nullopt, 5000, true, cancel,
+            radium::brisk::HeaderCallback{}, [&](const uint8_t* d, size_t n) {
+                body1.append(reinterpret_cast<const char*>(d), n);
+                return true;
+            });
+        ASSERT_TRUE(!r1.ok() || srv.RequestCount() == 1, "First request hits fail_first=1");
+
+        std::string body2;
+        auto r2 = radium::brisk::HttpClient::PerformGet(
+            srv.BaseUrl() + "/a.bin", {}, std::nullopt, std::nullopt, 5000, true, cancel,
+            radium::brisk::HeaderCallback{}, [&](const uint8_t* d, size_t n) {
+                body2.append(reinterpret_cast<const char*>(d), n);
+                return true;
+            });
+        ASSERT_TRUE(r2.ok() && body2 == "CHUNKED_OK_DATA", "Second request receives chunked payload cleanly");
+        srv.Stop();
+    }
+
+    // 5. Aria2RpcServer auth-gate invariant (aria2_rpc.rs)
+    {
+        namespace fs = std::filesystem;
+        fs::path tmp_dir = fs::temp_directory_path() / ("radium_rpc_test_" + radium::GenerateUuidV4());
+        fs::create_directories(tmp_dir);
+        radium::ControllerConfig cfg;
+        cfg.state_db_path = tmp_dir / "state.db";
+        cfg.default_download_dir = tmp_dir / "dl";
+        cfg.temp_root_dir = tmp_dir / "tmp";
+        radium::DownloadController ctrl(cfg);
+        ASSERT_TRUE(ctrl.Initialize().ok(), "Controller init for Aria2RpcServer test");
+        radium::remote::Aria2RpcServer rpc(ctrl, "topsecret");
+        const std::string bad = rpc.HandleJsonRpc(
+            R"({"jsonrpc":"2.0","id":"1","method":"aria2.getVersion","params":["token:wrong"]})");
+        ASSERT_TRUE(bad.find("Unauthorized") != std::string::npos, "Aria2RpcServer rejects wrong secret");
+        const std::string good = rpc.HandleJsonRpc(
+            R"({"jsonrpc":"2.0","id":"2","method":"aria2.getVersion","params":["token:topsecret"]})");
+        ASSERT_TRUE(good.find("\"result\"") != std::string::npos, "Aria2RpcServer accepts valid secret");
+        ctrl.Shutdown();
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+    }
+
+    return true;
+}
+
+bool TestSixGapFinalPolishInvariants() {
+    // 1. ReadRegistryStringWow64 missing-key & WOW64 view safety (win32.rs::reg_string)
+#ifdef _WIN32
+    {
+        auto missing = radium::platform::WindowsIntegrations::ReadRegistryStringWow64(
+            HKEY_CURRENT_USER, L"Software\\RadiumNonExistentKey_Test94", L"NoSuchValue", 64);
+        ASSERT_TRUE(!missing.has_value(), "ReadRegistryStringWow64 returns nullopt for missing key");
+
+        auto missing32 = radium::platform::WindowsIntegrations::ReadRegistryStringWow64(
+            HKEY_CURRENT_USER, L"Software\\RadiumNonExistentKey_Test94", L"NoSuchValue", 32);
+        ASSERT_TRUE(!missing32.has_value(), "ReadRegistryStringWow64 32-bit view returns nullopt for missing key");
+
+        // ShowToastNotification rejects empty payloads cleanly
+        ASSERT_TRUE(!radium::platform::WindowsIntegrations::ShowToastNotification(L"", L""),
+                    "ShowToastNotification returns false on empty title+body");
+    }
+
+    // 2. RadiumTaskListUiaProvider ISelectionProvider contract
+    {
+        auto* list_prov = new radium::ui::RadiumTaskListUiaProvider(nullptr, nullptr);
+        list_prov->SetCallbacks(
+            []() {
+                std::vector<radium::ui::UiaRowSnapshot> rows;
+                radium::ui::UiaRowSnapshot r1;
+                r1.task_id = "t1";
+                r1.name = L"file1.zip";
+                r1.selected = false;
+                radium::ui::UiaRowSnapshot r2;
+                r2.task_id = "t2";
+                r2.name = L"file2.zip";
+                r2.selected = true;
+                rows.push_back(std::move(r1));
+                rows.push_back(std::move(r2));
+                return rows;
+            },
+            nullptr);
+
+        IUnknown* unk = nullptr;
+        HRESULT hr = list_prov->GetPatternProvider(UIA_SelectionPatternId, &unk);
+        ASSERT_TRUE(SUCCEEDED(hr) && unk != nullptr, "UIA list exposes UIA_SelectionPatternId");
+        ISelectionProvider* sel = nullptr;
+        hr = unk->QueryInterface(__uuidof(ISelectionProvider), reinterpret_cast<void**>(&sel));
+        unk->Release();
+        ASSERT_TRUE(SUCCEEDED(hr) && sel != nullptr, "ISelectionProvider QI succeeds");
+
+        BOOL multi = TRUE;
+        ASSERT_TRUE(SUCCEEDED(sel->get_CanSelectMultiple(&multi)) && multi == FALSE,
+                    "CanSelectMultiple is FALSE");
+
+        SAFEARRAY* sa = nullptr;
+        ASSERT_TRUE(SUCCEEDED(sel->GetSelection(&sa)) && sa != nullptr, "GetSelection returns SAFEARRAY");
+        LONG lb = 0, ub = -1;
+        SafeArrayGetLBound(sa, 1, &lb);
+        SafeArrayGetUBound(sa, 1, &ub);
+        ASSERT_TRUE((ub - lb + 1) == 1, "GetSelection returns exactly 1 selected row");
+        SafeArrayDestroy(sa);
+        sel->Release();
+        list_prov->Release();
+    }
+#endif
+
+    // 3. FeatureRegistry matching + DebridFeatureModule descriptor & initialization
+    {
+        radium::application::FeatureRegistry registry;
+        registry.Register(std::make_unique<radium::core::SpecializedPacksFeatureModule>(true));
+        registry.Register(std::make_unique<radium::core::DebridFeatureModule>(true));
+        ASSERT_TRUE(registry.Modules().size() == 2, "FeatureRegistry registers specialized + debrid modules");
+        ASSERT_TRUE(registry.InitializeAll().ok(), "FeatureRegistry initializes modules");
+
+        const auto* arxiv = registry.FindMatchingPack("https://arxiv.org/abs/2301.00001");
+        ASSERT_TRUE(arxiv != nullptr && arxiv->Descriptor().id == "specialized_url_packs",
+                    "FeatureRegistry matches arxiv.org to specialized_url_packs");
+        radium::TaskModel parsed_task;
+        ASSERT_TRUE(arxiv->ParseTaskUrl("https://arxiv.org/abs/2301.00001", parsed_task),
+                    "SpecializedPacksFeatureModule parses arxiv.org URL");
+        registry.ShutdownAll();
+    }
+
+    return true;
+}
+
+bool TestRemainingGapClosureInvariants() {
+    // 1. SegmentPlanner pure-logic sizing, equipartition & fallback
+    {
+        ASSERT_TRUE(radium::brisk::SegmentPlanner::ShouldFallbackToSingleStream(false, 10000000ULL, 131072ULL),
+                    "ShouldFallbackToSingleStream true when range_supported=false");
+        ASSERT_TRUE(!radium::brisk::SegmentPlanner::ShouldFallbackToSingleStream(true, 10000000ULL, 131072ULL),
+                    "ShouldFallbackToSingleStream false for 10MB range-capable file");
+        const uint32_t capped = radium::brisk::SegmentPlanner::ComputeAdaptiveConnectionCount(
+            10000000ULL, true, 16, 4, 131072ULL);
+        ASSERT_TRUE(capped == 4, "ComputeAdaptiveConnectionCount respects host_cap");
+
+        radium::brisk::SegmentPlanInput in;
+        in.total_bytes = 8 * 1024 * 1024;
+        in.range_supported = true;
+        in.requested_connections = 4;
+        auto plan = radium::brisk::SegmentPlanner::PlanInitialSegments(in);
+        ASSERT_TRUE(plan.use_segmented_mode && plan.initial_segments.size() == 4,
+                    "SegmentPlanner produces 4 initial equipartition segments");
+    }
+
+    // 2. Concrete IDownloadEngine & IPlatformServices implementations
+    {
+        radium::brisk::HttpDownloadEngineAdapter engine_adapter;
+        radium::application::IDownloadEngine* eng_iface = &engine_adapter;
+        ASSERT_TRUE(eng_iface->Name() == "BriskHttpDownloadEngine", "IDownloadEngine live impl exists");
+#ifdef _WIN32
+        radium::platform::WindowsPlatformServices plat;
+        radium::application::IPlatformServices* plat_iface = &plat;
+        (void)plat_iface->IsElevatedOrAdmin();
+#endif
+    }
+
+    // 3. DoH JSON Happy Eyeballs ordering + SSRF filtering
+    {
+        const std::string doh_json =
+            R"({"Answer":[{"type":1,"data":"127.0.0.1"},{"type":1,"data":"93.184.216.34"},{"type":28,"data":"::1"},{"type":28,"data":"2606:2800:220:1:248:1893:25c8:1946"}]})";
+        auto ips = radium::brisk::HttpClient::ParseDohJsonAnswerIps(doh_json);
+        ASSERT_TRUE(ips.size() == 2 &&
+                        ips[0] == "2606:2800:220:1:248:1893:25c8:1946" &&
+                        ips[1] == "93.184.216.34",
+                    "ParseDohJsonAnswerIps filters loopback and interleaves IPv6 then IPv4");
+        auto ssrf_res = radium::brisk::HttpClient::ResolveHostViaDoH("example.com", "http://127.0.0.1/dns-query");
+        ASSERT_TRUE(!ssrf_res.ok(), "ResolveHostViaDoH rejects non-HTTPS/loopback DoH endpoint");
+    }
+
+    // 4. Expanded Aria2RpcServer + RemoteControlServer Radium-Sig HMAC auth + RSS + ContainerTrimmer
+    {
+        namespace fs = std::filesystem;
+        fs::path tmp_dir = fs::temp_directory_path() / ("radium_gap95_" + radium::GenerateUuidV4());
+        fs::create_directories(tmp_dir);
+        radium::ControllerConfig cfg;
+        cfg.state_db_path = tmp_dir / "state.db";
+        cfg.default_download_dir = tmp_dir / "dl";
+        cfg.temp_root_dir = tmp_dir / "tmp";
+        radium::DownloadController ctrl(cfg);
+        ASSERT_TRUE(ctrl.Initialize().ok(), "Controller init for Suite 95");
+
+        radium::remote::Aria2RpcServer rpc(ctrl, "s3cr3t");
+        auto methods_resp = radium::json::Parse(rpc.HandleJsonRpc(
+            R"({"jsonrpc":"2.0","id":"1","method":"system.listMethods","params":["token:s3cr3t"]})"));
+        ASSERT_TRUE(methods_resp["result"].is_array() && methods_resp["result"].as_array().size() >= 25,
+                    "Aria2RpcServer system.listMethods exposes >= 25 RPC methods");
+
+        auto stat_resp = radium::json::Parse(rpc.HandleJsonRpc(
+            R"({"jsonrpc":"2.0","id":"2","method":"aria2.getGlobalStat","params":["token:s3cr3t"]})"));
+        ASSERT_TRUE(stat_resp["result"].is_object(), "Aria2RpcServer getGlobalStat works");
+
+        // RemoteControlServer Radium-Sig keyed challenge-response
+        radium::remote::RemoteControlServer rc(ctrl);
+        const std::string code = rc.GeneratePairingCode();
+        auto paired = rc.PairWithCode(code, "TestPhone");
+        ASSERT_TRUE(paired.ok(), "RemoteControlServer pairs with 6-digit code");
+        const std::string nonce = "n12345";
+        const std::string sig = radium::CryptoUtils::ComputeBufferSha256Hex(
+            paired.value->token + "|" + nonce + "|GET /api/tasks");
+        int status = 0;
+        std::string ct;
+        (void)rc.HandleHttpRequest("GET", "/api/tasks", "Radium-Sig " + nonce + ":" + sig, "", status, ct);
+        ASSERT_TRUE(status == 200, "RemoteControlServer accepts valid Radium-Sig auth");
+
+        // RssTorrentFeedParser & ContainerTrimmer live wiring on DownloadController
+        const std::string rss_xml =
+            R"(<rss><channel><item><title>Ubuntu.ISO</title><link>magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567</link></item></channel></rss>)";
+        auto rss_res = ctrl.ImportRssTorrentFeed(rss_xml, "", false);
+        ASSERT_TRUE(rss_res.ok() && *rss_res.value == 1, "DownloadController::ImportRssTorrentFeed imports magnet");
+        auto trim_args = radium::DownloadController::BuildTrimmedStreamCommand(
+            "https://example.com/v.mp4", tmp_dir / "out.mp4", 10.0, 20.0);
+        ASSERT_TRUE(!trim_args.empty(), "DownloadController::BuildTrimmedStreamCommand builds FFmpeg args");
+
+        ctrl.Shutdown();
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+    }
+
+    return true;
+}
+
+bool TestUiIntegrationsAndCloudHosts() {
+    // 1. CRC32 multi-hash verification + Base64 Repr-Digest parity
+    {
+        const std::string payload = "123456789";
+        const std::string crc_hex = radium::CryptoUtils::ComputeBufferCrc32Hex(payload);
+        ASSERT_TRUE(crc_hex == "cbf43926", "ComputeBufferCrc32Hex matches IEEE 802.3 CRC32 (cbf43926)");
+    }
+
+    // 2. Cloud host extractors (Google Drive, Internet Archive, MediaFire, Gofile, WeTransfer, Rapidgator)
+    {
+        ASSERT_TRUE(radium::packs::SpecializedUrlPacks::IsSupportedCloudHostUrl(
+                        "https://drive.google.com/file/d/0B9P1L--7Wd2vU3VUVlFnbTgtS2c/view"),
+                    "Recognizes Google Drive /file/d/ URL");
+        ASSERT_TRUE(radium::packs::SpecializedUrlPacks::IsSupportedCloudHostUrl(
+                        "https://archive.org/details/BigBuckBunny_328"),
+                    "Recognizes Internet Archive /details/ URL");
+        ASSERT_TRUE(radium::packs::SpecializedUrlPacks::IsBrowserOnlyHostPage("https://gofile.io/d/AbC123") &&
+                        !radium::packs::SpecializedUrlPacks::IsBrowserOnlyHostPage("https://store1.gofile.io/download/web/abc/archive.rar"),
+                    "gofile.rs::not_a_file distinguishes share page from direct file link");
+        std::atomic<bool> cancel_flag{false};
+        auto gd = radium::packs::SpecializedUrlPacks::ResolveCloudHostUrl(
+            "https://drive.google.com/file/d/0B9P1L--7Wd2vU3VUVlFnbTgtS2c/view", cancel_flag);
+        ASSERT_TRUE(gd.ok() &&
+                        *gd.value == "https://drive.google.com/uc?export=download&confirm=t&id=0B9P1L--7Wd2vU3VUVlFnbTgtS2c",
+                    "Resolves Google Drive file URL to direct export URL");
+        auto ia = radium::packs::SpecializedUrlPacks::ResolveCloudHostUrl(
+            "https://archive.org/details/BigBuckBunny_328", cancel_flag);
+        ASSERT_TRUE(ia.ok() && *ia.value == "https://archive.org/download/BigBuckBunny_328",
+                    "Resolves Internet Archive details URL to download URL");
+    }
+
+    // 3. AppSettings integration fields round-trip in SettingsSerializer::SerializeFull
+    {
+        radium::AppSettings s;
+        s.remote_control_enabled = true;
+        s.remote_control_port = 8464;
+        s.aria2_rpc_enabled = true;
+        s.aria2_rpc_port = 6801;
+        s.cnl2_enabled = true;
+        s.debrid_enabled = true;
+        s.debrid_provider = 2;
+        const std::string dumped = radium::core::SettingsSerializer::SerializeFull(s);
+        auto parsed = radium::json::Parse(dumped);
+        ASSERT_TRUE(parsed["remoteControlEnabled"].as_bool(false) &&
+                        parsed["remoteControlPort"].as_int64(0) == 8464 &&
+                        parsed["aria2RpcEnabled"].as_bool(false) &&
+                        parsed["cnl2Enabled"].as_bool(false) &&
+                        parsed["debridEnabled"].as_bool(false) &&
+                        parsed["debridProvider"].as_int64(0) == 2,
+                    "SettingsSerializer::SerializeFull persists all Integration & Remote settings");
+    }
+
+    return true;
+}
+
 int main(int argc, char** argv) {
     int passed = 0;
     std::string filter;
@@ -9616,6 +10527,12 @@ int main(int argc, char** argv) {
     run(88, "TestDownloadResumePersistenceAcrossRestart", TestDownloadResumePersistenceAcrossRestart);
     run(89, "TestVideoSpeculativeBackgroundDownloadAndConfirmation", TestVideoSpeculativeBackgroundDownloadAndConfirmation);
     run(90, "TestTransferSpeedMeterComprehensive", TestTransferSpeedMeterComprehensive);
+    run(91, "TestTorrentLeftoverZeroByteCleanup", TestTorrentLeftoverZeroByteCleanup);
+    run(92, "TestTestfilesPortedInvariants", TestTestfilesPortedInvariants);
+    run(93, "TestSevenGapRemediationInvariants", TestSevenGapRemediationInvariants);
+    run(94, "TestSixGapFinalPolishInvariants", TestSixGapFinalPolishInvariants);
+    run(95, "TestRemainingGapClosureInvariants", TestRemainingGapClosureInvariants);
+    run(96, "TestUiIntegrationsAndCloudHosts", TestUiIntegrationsAndCloudHosts);
 
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;

@@ -118,3 +118,19 @@ Anyone is free to copy, modify, publish, use, compile, sell, or
 distribute this software, either in source code form or as a compiled
 binary, for any purpose, commercial or non-commercial, and by any
 means.
+
+---
+
+## 5. cat-catch (Browser Extension)
+- **Repository:** https://github.com/xifangczy/cat-catch
+- **License:** GNU General Public License v3.0 (GPL-3.0)
+- **Usage:** Browser media detection and popup UI adaptations under `extension/` (`extension/catch-script/catch.js`, `extension/js/{background,content-script,function,init,popup}.js`, `extension/src/01-state.js`).
+- **Architectural Isolation:** Runs strictly inside the browser WebExtension sandbox as a separate GPL-3.0-or-later component and communicates with `radium-nmh.exe` out-of-process via standard browser Native Messaging JSON IPC.
+
+---
+
+## 6. Brisk Browser Extension
+- **Repository:** https://github.com/BrisklyDev/brisk
+- **License:** GNU General Public License v3.0 (GPL-3.0)
+- **Usage:** Browser download interception and content-script adaptations under `extension/`.
+- **Architectural Isolation:** Runs strictly inside the browser WebExtension sandbox as a separate GPL-3.0-or-later component communicating out-of-process via Native Messaging JSON IPC.

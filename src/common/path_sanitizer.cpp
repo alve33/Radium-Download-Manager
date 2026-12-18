@@ -34,8 +34,6 @@ std::string PathSanitizer::UrlDecode(std::string_view in) {
             char hex[3] = {in[i + 1], in[i + 2], 0};
             out.push_back(static_cast<char>(std::strtol(hex, nullptr, 16)));
             i += 2;
-        } else if (in[i] == '+') {
-            out.push_back(' ');
         } else {
             out.push_back(in[i]);
         }
@@ -299,10 +297,27 @@ std::string PathSanitizer::ExtractFromContentDisposition(std::string_view header
             val = val.substr(1, val.size() - 2);
         }
         auto quote2 = val.find("''");
+        bool is_latin1 = false;
         if (quote2 != std::string_view::npos) {
+            std::string charset_low(val.substr(0, quote2));
+            for (char& c : charset_low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            is_latin1 = (charset_low == "iso-8859-1" || charset_low == "latin1" || charset_low == "iso_8859-1");
             val = val.substr(quote2 + 2);
         }
         std::string decoded = UrlDecode(val);
+        if (is_latin1) {
+            std::string utf8_out;
+            utf8_out.reserve(decoded.size() * 2);
+            for (unsigned char b : decoded) {
+                if (b < 0x80) {
+                    utf8_out.push_back(static_cast<char>(b));
+                } else {
+                    utf8_out.push_back(static_cast<char>(0xC0 | (b >> 6)));
+                    utf8_out.push_back(static_cast<char>(0x80 | (b & 0x3F)));
+                }
+            }
+            decoded = std::move(utf8_out);
+        }
         if (!decoded.empty()) return SanitizeFileName(decoded);
     }
 
@@ -457,14 +472,30 @@ Result<std::filesystem::path> PathSanitizer::CommitPartFile(
     std::filesystem::path initial_target = canonical_dir / safe_name;
 #endif
 
+    // Helper for attempting an atomic non-replacing move with transient AV/indexer sharing retry
+    auto move_with_retry = [](const wchar_t* src, const wchar_t* dst, DWORD flags) -> BOOL {
+        constexpr int kDelaysMs[] = {50, 100, 150, 200, 250};
+        for (int attempt = 0; attempt <= 5; ++attempt) {
+            if (MoveFileExW(src, dst, flags)) {
+                return TRUE;
+            }
+            DWORD err = GetLastError();
+            if ((err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) || attempt == 5) {
+                return FALSE;
+            }
+            Sleep(static_cast<DWORD>(kDelaysMs[attempt]));
+        }
+        return FALSE;
+    };
+
     // Helper for attempting an atomic non-replacing move
-    auto try_atomic_move_no_replace = [](const std::filesystem::path& src, const std::filesystem::path& dst) -> int {
+    auto try_atomic_move_no_replace = [&move_with_retry](const std::filesystem::path& src, const std::filesystem::path& dst) -> int {
         // Return 0 on success, 1 on destination already exists, -1 on other failure
 #ifdef _WIN32
         std::wstring wsrc = src.wstring();
         std::wstring wdst = dst.wstring();
         // MoveFileExW with flag 0 does NOT overwrite existing destination
-        if (MoveFileExW(wsrc.c_str(), wdst.c_str(), 0)) {
+        if (move_with_retry(wsrc.c_str(), wdst.c_str(), 0)) {
             return 0;
         }
         DWORD err = GetLastError();
@@ -554,7 +585,7 @@ Result<std::filesystem::path> PathSanitizer::CommitPartFile(
 #ifdef _WIN32
         std::wstring wsrc = part_file.wstring();
         std::wstring wdst = initial_target.wstring();
-        if (MoveFileExW(wsrc.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        if (move_with_retry(wsrc.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
             return Result<std::filesystem::path>::Ok(initial_target);
         }
         DWORD move_err = GetLastError();
@@ -820,14 +851,18 @@ std::filesystem::path PathSanitizer::FindWorkerBinary(
     // Prioritize architecture-specific tools directory (tools/win-arm64 or tools/win-x64),
     // followed by tools/win-x64 and tools/ for compatibility.
     std::vector<std::filesystem::path> search_dirs;
+    if (base == "N_m3u8DL-RE") {
+        search_dirs.push_back(exe_dir);
+    }
 #if defined(_M_ARM64) || defined(__aarch64__)
     search_dirs.push_back(exe_dir / "tools" / "win-arm64");
 #endif
     search_dirs.push_back(exe_dir / "tools" / "win-x64");
     search_dirs.push_back(exe_dir / "tools");
 
-    // Check AppData tools directories (for portable or user-level stream workers)
+    // Check AppData bin & tools directories (for portable or user-level stream workers)
     auto app_data_dir = GetDefaultAppDataDir();
+    search_dirs.push_back(app_data_dir / "bin");
 #if defined(_M_ARM64) || defined(__aarch64__)
     search_dirs.push_back(app_data_dir / "tools" / "win-arm64");
 #endif
@@ -859,11 +894,6 @@ std::filesystem::path PathSanitizer::FindWorkerBinary(
         search_dirs.push_back(cur / "tools");
     }
 
-#if defined(_M_ARM64) || defined(__aarch64__)
-    search_dirs.push_back(std::filesystem::current_path(ec) / "tools" / "win-arm64");
-#endif
-    search_dirs.push_back(std::filesystem::current_path(ec) / "tools" / "win-x64");
-    search_dirs.push_back(std::filesystem::current_path(ec) / "tools");
     search_dirs.push_back(exe_dir);
 
     for (const auto& dir : search_dirs) {
@@ -1096,6 +1126,75 @@ bool PathSanitizer::PathsEquivalent(const std::filesystem::path& p1, const std::
 #else
     return c1 == c2;
 #endif
+}
+
+Result<void> PathSanitizer::AtomicWriteFile(const std::filesystem::path& target, std::string_view content) {
+    std::error_code ec;
+    if (target.has_parent_path()) {
+        std::filesystem::create_directories(target.parent_path(), ec);
+    }
+    std::filesystem::path tmp = target;
+    tmp += ".tmp";
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return Result<void>::Err("ERR_FILE_WRITE", "Cannot open temp file for atomic write");
+        }
+        if (!content.empty()) {
+            ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+        }
+        ofs.flush();
+        if (!ofs.good()) {
+            ofs.close();
+            std::filesystem::remove(tmp, ec);
+            return Result<void>::Err("ERR_FILE_WRITE", "Failed writing temp file");
+        }
+    }
+#ifdef _WIN32
+    if (!MoveFileExW(tmp.wstring().c_str(), target.wstring().c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(tmp, ec);
+        return Result<void>::Err("ERR_FILE_WRITE", "Atomic rename failed");
+    }
+#else
+    std::filesystem::rename(tmp, target, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return Result<void>::Err("ERR_FILE_WRITE", "Atomic rename failed: " + ec.message());
+    }
+#endif
+    return Result<void>::Ok();
+}
+
+bool PathSanitizer::HasReparsePointOrSymlinkComponent(
+    const std::filesystem::path& base_dir,
+    const std::filesystem::path& candidate_path) {
+    auto is_link = [](const std::filesystem::path& p) -> bool {
+#ifdef _WIN32
+        DWORD attrs = GetFileAttributesW(p.wstring().c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) return false;
+        return (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+        std::error_code ec;
+        auto st = std::filesystem::symlink_status(p, ec);
+        return !ec && std::filesystem::is_symlink(st);
+#endif
+    };
+
+    if (is_link(base_dir)) return true;
+    std::error_code ec;
+    std::filesystem::path rel = candidate_path.lexically_relative(base_dir);
+    if (rel.empty()) {
+        return is_link(candidate_path);
+    }
+    std::filesystem::path cur = base_dir;
+    for (const auto& comp : rel) {
+        if (comp.empty() || comp == ".") continue;
+        if (comp == "..") return true;
+        cur /= comp;
+        if (is_link(cur)) return true;
+    }
+    return false;
 }
 
 } // namespace radium

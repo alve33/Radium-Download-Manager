@@ -64,6 +64,7 @@ enum class SettingsCategory {
     kConnectionsAndSpeed,
     kBrowserIntegration,
     kNotifications,
+    kIntegrations,
     kAboutAndDiagnostics,
     kKeyboardShortcuts
 };
@@ -283,6 +284,8 @@ struct TaskDetailsViewModel {
     std::string priority_summary;
     std::string alternate_urls_summary;
     std::string schedule_summary;
+    std::vector<Segment> segments;
+    uint64_t total_bytes{0};
 };
 
 struct StatusBarViewModel {
@@ -543,6 +546,11 @@ public:
         const std::string& manifest_url,
         const std::map<std::string, std::string>& headers = {},
         const std::map<std::string, std::string>& auth_headers = {});
+    void ProbeStreamForDialogAsync(
+        const std::string& manifest_url,
+        const std::map<std::string, std::string>& headers,
+        const std::map<std::string, std::string>& auth_headers,
+        std::function<void(Result<stream::StreamProbeResult>)> on_done);
     Result<TaskModel> ConfirmStreamSelectionDialog(
         const stream::StreamProbeResult& probe_result,
         const std::string& page_title,
@@ -613,6 +621,8 @@ public:
     AboutDialogView GetAboutDialogView() const;
     const std::string& GetLastFeedbackMessage() const { return m_last_feedback_message; }
     void SetFeedbackMessage(std::string msg) { m_last_feedback_message = std::move(msg); }
+    void SetDragOverlayActive(bool active) { m_drag_overlay_active = active; }
+    bool IsDragOverlayActive() const { return m_drag_overlay_active; }
 
     std::string RenderQueueTableText() const;
     std::string RenderFullDesktopSnapshotText() const;
@@ -653,6 +663,7 @@ private:
     std::string m_last_feedback_message{"Ready"};
 
     bool m_settings_center_open{false};
+    bool m_drag_overlay_active{false};
     SettingsCategory m_settings_category{SettingsCategory::kGeneral};
     int m_settings_scroll_offset{0};
     std::string m_settings_search_query;

@@ -7,9 +7,11 @@
 #include <shobjidl.h>
 #include <uiautomation.h>
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -131,6 +133,8 @@ constexpr int IDM_CTX_DROP_TARGET         = 3033;
 constexpr int IDM_CTX_BATCH_URL           = 3034;
 constexpr int IDM_CTX_TRAY_PROGRESS       = 3035;
 constexpr int IDM_CTX_EXPORT_EF2          = 3036;
+constexpr int IDM_CTX_EXTRACT_ARCHIVE     = 3037;
+constexpr int IDM_CTX_TRIM_VIDEO          = 3038;
 constexpr int IDM_CTX_IMPORT_EF2          = 3037;
 constexpr int IDM_CTX_PRIORITY_HIGH       = 3038;
 constexpr int IDM_CTX_PRIORITY_NORMAL     = 3039;
@@ -189,6 +193,7 @@ struct Win32WindowContext {
     uint64_t last_timer_prog_gen{0};
     win32::UniqueHBrush search_edit_brush;
     COLORREF last_search_brush_color{CLR_INVALID};
+    std::shared_ptr<std::atomic<bool>> alive_flag{std::make_shared<std::atomic<bool>>(true)};
 };
 
 constexpr int IDC_CONFLICT_RENAME_EDIT = 1199;

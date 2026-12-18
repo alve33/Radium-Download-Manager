@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "application/interfaces.hpp"
 #include "common/types.hpp"
 
 #ifdef _WIN32
@@ -32,9 +33,13 @@ public:
         const std::string& url,
         const std::string& referrer = "",
         bool user_option_enabled = true);
+    // Reads the :Zone.Identifier NTFS ADS for an existing regular file (returns std::nullopt if absent or non-Windows).
+    static std::optional<std::string> ReadZoneIdentifier(const std::filesystem::path& file_path);
 
     // System Sleep Inhibition while downloads are active
     static void SetDownloadKeepAlive(bool active);
+    // Returns true when the active Windows network connection is metered (fixed/variable/roaming/over-limit).
+    static bool IsMeteredNetwork();
 
     // Run-at-Login (HKCU\Software\Microsoft\Windows\CurrentVersion\Run)
     static bool SetRunAtLogin(bool enable);
@@ -64,10 +69,42 @@ public:
         const std::filesystem::path& target_path);
 
 #ifdef _WIN32
+    // Query a REG_SZ value with optional WOW64 view (0 = default, 32 = WOW64_32KEY, 64 = WOW64_64KEY).
+    static std::optional<std::wstring> ReadRegistryStringWow64(
+        HKEY root,
+        const std::wstring& subkey,
+        const std::wstring& value_name,
+        int wow64_bits = 0);
+
+    // Native Windows WinRT Toast Notification (returns false if Toast API/AppID is unavailable
+    // so callers can fall back to Shell_NotifyIconW balloon notifications).
+    static bool ShowToastNotification(
+        const std::wstring& title,
+        const std::wstring& body,
+        const std::wstring& app_id = L"Radium.DownloadManager");
+
     // COM OLE IDropTarget supporting UniformResourceLocatorW, CF_UNICODETEXT, and CF_HDROP
-    static bool RegisterWindowDropTarget(HWND hwnd, std::function<void(const std::string&)> on_drop);
+    static bool RegisterWindowDropTarget(
+        HWND hwnd,
+        std::function<void(const std::string&)> on_drop,
+        std::function<void(bool)> on_drag_state = nullptr);
+    static bool IsProcessElevated();
     static void RevokeWindowDropTarget(HWND hwnd);
 #endif
+};
+
+// Concrete implementation of application::IPlatformServices for Win32
+class WindowsPlatformServices final : public application::IPlatformServices {
+public:
+    void TriggerSystemShutdown() override {
+        WindowsIntegrations::ExecutePostCompletionAction(PostCompletionAction::kRestartSystem, {});
+    }
+    void TriggerSystemSleep() override {
+        WindowsIntegrations::SetDownloadKeepAlive(false);
+    }
+    bool IsElevatedOrAdmin() const override {
+        return WindowsIntegrations::IsProcessElevated();
+    }
 };
 
 } // namespace radium::platform

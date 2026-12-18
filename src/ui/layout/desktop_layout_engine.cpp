@@ -1972,6 +1972,8 @@ TaskDetailsViewModel DesktopView::BuildSelectedTaskDetails() const {
     const auto& t = *sel;
     vm.has_selection = true;
     vm.task_id = t.task_id;
+    vm.segments = t.segments;
+    vm.total_bytes = t.total_bytes;
     vm.file_name = StripLeadingOrphanCombiningMarks(t.file_name);
     vm.category = t.category;
     vm.redacted_source_url = Logger::RedactSensitiveData(t.url);

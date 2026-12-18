@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <string>
 
-extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+extern "C" int FuzzJsonMiniOneInput(const uint8_t* data, size_t size) {
     if (!data || size > 1024 * 1024) return 0;
     std::string s(reinterpret_cast<const char*>(data), size);
     try {
@@ -14,3 +14,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     }
     return 0;
 }
+
+#ifndef RADIUM_FUZZ_NO_MAIN
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+    return FuzzJsonMiniOneInput(data, size);
+}
+#endif

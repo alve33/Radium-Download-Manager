@@ -586,31 +586,33 @@ void ApplyWindowGlassBackdropWin32(HWND hwnd, const ThemePalette& palette, bool 
     if (!hwnd || !IsWindow(hwnd)) return;
 
     // Match native title bars and non-client controls to the active Radium theme.
-    BOOL use_dark = palette.mode != ThemeMode::kLight;
-    DwmSetWindowAttribute(hwnd, 20, &use_dark, sizeof(use_dark));
+    const bool use_dark = palette.mode != ThemeMode::kLight;
+    ApplyDwmDarkModeAttribute(hwnd, use_dark);
 
-    // 2. Windows 11 rounded corners (DWMWA_WINDOW_CORNER_PREFERENCE = 33, 2 = DWMWCP_ROUND)
-    int corner_pref = 2;
-    DwmSetWindowAttribute(hwnd, 33, &corner_pref, sizeof(corner_pref));
-    if (use_dark) {
-        COLORREF border_col = RGB(0x2E, 0x2E, 0x36);
-        DwmSetWindowAttribute(hwnd, 34, &border_col, sizeof(border_col));
-    }
+    if (IsWindows11OrGreater()) {
+        // 2. Windows 11 rounded corners (DWMWA_WINDOW_CORNER_PREFERENCE = 33, 2 = DWMWCP_ROUND)
+        int corner_pref = 2;
+        DwmSetWindowAttribute(hwnd, 33, &corner_pref, sizeof(corner_pref));
+        if (use_dark) {
+            COLORREF border_col = RGB(0x2E, 0x2E, 0x36);
+            DwmSetWindowAttribute(hwnd, 34, &border_col, sizeof(border_col));
+        }
 
-    // 3. Titlebar styling
-    COLORREF titlebar_col = palette.app_background.ToWin32ColorRef();
-    DwmSetWindowAttribute(hwnd, 35, &titlebar_col, sizeof(titlebar_col));
-    COLORREF titletext_col = palette.text_primary.ToWin32ColorRef();
-    DwmSetWindowAttribute(hwnd, 36, &titletext_col, sizeof(titletext_col));
+        // 3. Titlebar styling
+        COLORREF titlebar_col = palette.app_background.ToWin32ColorRef();
+        DwmSetWindowAttribute(hwnd, 35, &titlebar_col, sizeof(titlebar_col));
+        COLORREF titletext_col = palette.text_primary.ToWin32ColorRef();
+        DwmSetWindowAttribute(hwnd, 36, &titletext_col, sizeof(titletext_col));
 
-    // 4. Windows 11 Mica / Acrylic backdrop (DWMWA_SYSTEMBACKDROP_TYPE = 38)
-    // 2 = DWMSBT_MAINWINDOW (Mica), 3 = DWMSBT_TRANSIENTWINDOW (Acrylic)
-    int backdrop_type = is_transient_dialog ? 3 : 2;
-    HRESULT hr = DwmSetWindowAttribute(hwnd, 38, &backdrop_type, sizeof(backdrop_type));
-    if (FAILED(hr)) {
-        // Fallback for Windows 11 21H2 (Build 22000): DWMWA_MICA_EFFECT = 1029
-        BOOL mica_on = TRUE;
-        DwmSetWindowAttribute(hwnd, 1029, &mica_on, sizeof(mica_on));
+        // 4. Windows 11 Mica / Acrylic backdrop (DWMWA_SYSTEMBACKDROP_TYPE = 38)
+        // 2 = DWMSBT_MAINWINDOW (Mica), 3 = DWMSBT_TRANSIENTWINDOW (Acrylic)
+        int backdrop_type = is_transient_dialog ? 3 : 2;
+        HRESULT hr = DwmSetWindowAttribute(hwnd, 38, &backdrop_type, sizeof(backdrop_type));
+        if (FAILED(hr)) {
+            // Fallback for Windows 11 21H2 (Build 22000): DWMWA_MICA_EFFECT = 1029
+            BOOL mica_on = TRUE;
+            DwmSetWindowAttribute(hwnd, 1029, &mica_on, sizeof(mica_on));
+        }
     }
     ApplyNativeWindowTheme(hwnd, palette);
 }

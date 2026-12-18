@@ -259,14 +259,7 @@ Result<std::string> DownloadController::BeginSpeculativeOffer(
                     }
                 };
 
-                bool is_yt = (local_task.url.find("googlevideo.com") != std::string::npos ||
-                              local_task.url.find("youtube.com/watch") != std::string::npos ||
-                              local_task.url.find("youtu.be/") != std::string::npos ||
-                              local_task.url.find("youtube.com/shorts/") != std::string::npos ||
-                              PathSanitizer::IsWebpageWatchUrl(local_task.url) ||
-                              local_task.stream_options.cached_manifest_body.find("\"radiumType\":\"YOUTUBE_STREAM\"") != std::string::npos ||
-                              local_task.stream_options.cached_manifest_body.find("\"fluxType\":\"YOUTUBE_STREAM\"") != std::string::npos ||
-                              local_task.stream_options.cached_manifest_body.find("\"fluxType\": \"YOUTUBE_STREAM\"") != std::string::npos);
+                bool is_yt = detail::IsYouTubeOrSiteVideoTask(local_task);
                 if (is_yt) {
                     res = adapter.ExecuteYouTubeExtraction(
                         local_task,
@@ -285,9 +278,8 @@ Result<std::string> DownloadController::BeginSpeculativeOffer(
                         &shooks);
                 }
             } else {
-                brisk::EngineConfig ecfg;
-                ecfg.stall_timeout_ms = settings_copy.stall_timeout_ms;
-                ecfg.min_split_bytes = settings_copy.min_split_bytes;
+                brisk::EngineConfig ecfg = BuildHttpEngineConfig(
+                    local_task, settings_copy.stall_timeout_ms, settings_copy.min_split_bytes);
                 ecfg.allow_loopback_redirect = allow_loopback;
 
                 brisk::HttpDownloadEngine::SpeculativeHooks hooks;
