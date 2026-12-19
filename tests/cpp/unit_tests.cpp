@@ -11065,6 +11065,27 @@ int main(int argc, char** argv) {
         std::filesystem::remove_all(tmp_dir, ec);
         return secret_protected && running && code_ok && stopped;
     });
+    run(105, "TestPhase10AllowlistRedactionAndSecurityAudit", []() -> bool {
+        using radium::brisk::handoff::RedactSensitiveQueryParams;
+        using radium::brisk::handoff::PortablePartManifest;
+        using radium::brisk::handoff::SerializeManifest;
+        // Unknown token parameter names must be stripped by allowlist redaction.
+        const std::string raw =
+            "https://user:pass@cdn.example.com/archive.zip?v=3&x_mystery_secret=abc&custom_auth_blob=xyz&keep=1#section";
+        const std::string clean = RedactSensitiveQueryParams(raw);
+        if (clean != "https://cdn.example.com/archive.zip?v=3&keep=1") return false;
+        if (clean.find("mystery") != std::string::npos ||
+            clean.find("custom_auth") != std::string::npos ||
+            clean.find("user:pass") != std::string::npos ||
+            clean.find("#section") != std::string::npos) {
+            return false;
+        }
+        PortablePartManifest m;
+        m.url = raw;
+        m.file_name = "archive.zip";
+        const std::string dumped = SerializeManifest(m);
+        return dumped.find("abc") == std::string::npos && dumped.find("xyz") == std::string::npos;
+    });
 
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;

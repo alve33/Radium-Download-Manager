@@ -1672,7 +1672,10 @@ Result<void> DownloadController::UpdateSettings(const AppSettings& settings) {
             settings.aria2_rpc_port != m_settings.aria2_rpc_port ||
             settings.aria2_rpc_secret != m_settings.aria2_rpc_secret ||
             settings.cnl2_enabled != m_settings.cnl2_enabled ||
-            settings.cnl2_port != m_settings.cnl2_port;
+            settings.cnl2_port != m_settings.cnl2_port ||
+            settings.debrid_enabled != m_settings.debrid_enabled ||
+            settings.debrid_provider != m_settings.debrid_provider ||
+            settings.debrid_api_key_encrypted != m_settings.debrid_api_key_encrypted;
         m_settings = settings;
         // Transparently DPAPI-protect plaintext aria2_rpc_secret at rest.
         if (!m_settings.aria2_rpc_secret.empty() &&
@@ -2217,7 +2220,17 @@ void DownloadController::SyncFeatureModulesFromSettings() {
     m_remote_module = nullptr;
     m_features.Clear();
     m_features.Register(std::make_unique<core::SpecializedPacksFeatureModule>(fcfg.enable_specialized_packs));
-    m_features.Register(std::make_unique<core::DebridFeatureModule>(fcfg.enable_debrid));
+    auto debrid_mod = std::make_unique<core::DebridFeatureModule>(fcfg.enable_debrid || m_settings.debrid_enabled);
+    if (m_settings.debrid_enabled && !m_settings.debrid_api_key_encrypted.empty()) {
+        auto blob = CryptoUtils::Base64Decode(m_settings.debrid_api_key_encrypted);
+        if (!blob.empty()) {
+            auto dec = CryptoUtils::UnprotectSecret(blob);
+            if (dec.ok()) {
+                debrid_mod->ConfigureProvider(m_settings.debrid_provider, *dec.value);
+            }
+        }
+    }
+    m_features.Register(std::move(debrid_mod));
     auto rc_mod = std::make_unique<core::RemoteControlFeatureModule>(
         *this, fcfg.remote_control_port, fcfg.remote_control_token, fcfg.enable_remote_control);
     m_remote_module = rc_mod.get();

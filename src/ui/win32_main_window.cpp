@@ -515,7 +515,10 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             }
             if (hit.type == HitTargetType::kThemeToggleButton) {
                 auto changed = ctx->view->ToggleTheme();
-                if (changed.ok()) ApplyNativeWindowTheme(hwnd, ctx->view->GetPalette());
+                if (changed.ok()) {
+                    ApplyNativeWindowTheme(hwnd, ctx->view->GetPalette());
+                    ApplyThemePresetById(hwnd, ctx->controller->GetSettings().theme);
+                }
                 InvalidateRect(hwnd, nullptr, TRUE);
                 return 0;
             }

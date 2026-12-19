@@ -121,14 +121,14 @@ inline std::string RedactSensitiveQueryParams(std::string_view url) {
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         return s;
     };
-    auto is_sensitive_key = [&](std::string_view k) {
+    // Strict allowlist: keep only known-safe non-secret query parameters.
+    // Any unknown parameter (including custom token/signature keys) is stripped.
+    auto is_safe_key = [&](std::string_view k) {
         const std::string lk = lower(k);
-        return lk == "sig" || lk == "signature" || lk == "token" ||
-               lk == "access_token" || lk == "id_token" || lk == "auth" ||
-               lk == "key" || lk == "apikey" || lk == "api_key" ||
-               lk == "expires" || lk == "se" || lk == "sp" || lk == "sr" ||
-               lk == "sv" || lk == "code" ||
-               lk.rfind("x-amz-", 0) == 0 || lk.rfind("x-goog-", 0) == 0;
+        return lk == "id" || lk == "v" || lk == "version" ||
+               lk == "filename" || lk == "file" || lk == "export" ||
+               lk == "confirm" || lk == "keep" || lk == "format" ||
+               lk == "lang" || lk == "type";
     };
 
     std::string kept;
@@ -141,7 +141,7 @@ inline std::string RedactSensitiveQueryParams(std::string_view url) {
         if (!pair.empty()) {
             const size_t eq = pair.find('=');
             const std::string_view key = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
-            if (!is_sensitive_key(key)) {
+            if (is_safe_key(key)) {
                 if (!kept.empty()) kept.push_back('&');
                 kept.append(pair);
             }
