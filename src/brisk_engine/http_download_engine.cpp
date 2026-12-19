@@ -2072,19 +2072,51 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         }
     }
 
+    auto save_radpart_manifest = [&]() {
+        if (part_path.empty() || task.total_bytes == 0 || task.downloaded_bytes == 0 ||
+            task.url.empty() || (task.url.rfind("http://", 0) != 0 && task.url.rfind("https://", 0) != 0)) {
+            return;
+        }
+        handoff::PortablePartManifest m;
+        m.url = task.url;
+        m.file_name = task.file_name;
+        m.total_bytes = task.total_bytes;
+        m.etag = task.etag;
+        m.sha256_hex = task.expected_sha256;
+        for (const auto& s : task.segments) {
+            if (s.current_offset > s.start_offset) {
+                m.completed_ranges.push_back(handoff::ByteRange{s.start_offset, s.current_offset - 1});
+            }
+        }
+        if (m.completed_ranges.empty()) return;
+        std::filesystem::path sidecar = part_path;
+        sidecar += ".radpart.json";
+        handoff::SaveManifestAtomic(sidecar, m);
+    };
+    auto remove_radpart_manifest = [&]() {
+        if (part_path.empty()) return;
+        std::filesystem::path sidecar = part_path;
+        sidecar += ".radpart.json";
+        std::error_code ec_rm;
+        std::filesystem::remove(sidecar, ec_rm);
+    };
+
     if (cancel_requested.load()) {
         std::error_code ec;
         std::filesystem::remove(part_path, ec);
+        remove_radpart_manifest();
         task.state = TaskState::kCanceled;
         task.status_detail = "Canceled";
         return Result<std::filesystem::path>::Err("ERR_CANCELED", "Task canceled by user");
     }
     if (pause_requested.load()) {
+        save_radpart_manifest();
         task.state = TaskState::kPaused;
         task.status_detail = "Paused";
         return Result<std::filesystem::path>::Err("ERR_PAUSED", "Task paused by user");
     }
     if (fatal_abort.load() || (is_segmented && scheduler && !scheduler->AllCompleted())) {
+        save_radpart_manifest();
         std::lock_guard<std::mutex> lk(err_mu);
         Error err = fatal_error.value_or(Error{"ERR_NET_INCOMPLETE", "Segments did not complete", true, true});
         task.state = err.user_action_resumable ? TaskState::kPaused : TaskState::kFailed;
@@ -2094,6 +2126,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         return Result<std::filesystem::path>::Err(err.code, err.message, err.retryable, err.user_action_resumable);
     }
     if (!initial_res.ok() && fatal_error.has_value()) {
+        save_radpart_manifest();
         task.state = fatal_error->user_action_resumable ? TaskState::kPaused : TaskState::kFailed;
         task.error_code = fatal_error->code;
         task.error_message = fatal_error->message;
@@ -2105,11 +2138,13 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         if (!speculative_hooks->wait_for_acceptance(cancel_requested, task)) {
             std::error_code ec;
             std::filesystem::remove(part_path, ec);
+            remove_radpart_manifest();
             task.state = TaskState::kCanceled;
             task.status_detail = "Canceled";
             return Result<std::filesystem::path>::Err("ERR_CANCELED", "Task canceled by user");
         }
         if (pause_requested.load()) {
+            save_radpart_manifest();
             task.state = TaskState::kPaused;
             task.status_detail = "Paused";
             return Result<std::filesystem::path>::Err("ERR_PAUSED", "Task paused by user");
@@ -2198,6 +2233,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
     }
 
     std::filesystem::path final_path = *commit_res.value;
+    remove_radpart_manifest();
     ApplyLastModifiedTimestamp(final_path, task.last_modified);
     task.file_name = PathSanitizer::PathToUtf8(final_path.filename());
     task.part_path.clear();

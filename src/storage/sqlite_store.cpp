@@ -178,6 +178,25 @@ Result<void> SqliteStore::Open(const std::filesystem::path& db_path) {
     try_add_col("ALTER TABLE tasks ADD COLUMN failure_notification_sent INTEGER NOT NULL DEFAULT 0;");
     try_add_col("ALTER TABLE tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'NORMAL';");
     try_add_col("ALTER TABLE tasks ADD COLUMN expected_md5 TEXT NOT NULL DEFAULT '';");
+    try_add_col("ALTER TABLE tasks ADD COLUMN single_use_url INTEGER NOT NULL DEFAULT 0;");
+    try_add_col("ALTER TABLE tasks ADD COLUMN link_text TEXT NOT NULL DEFAULT '';");
+    try_add_col("ALTER TABLE tasks ADD COLUMN link_selector TEXT NOT NULL DEFAULT '';");
+    try_add_col("ALTER TABLE tasks ADD COLUMN etag_set_json TEXT NOT NULL DEFAULT '[]';");
+
+    // Schema v3: persisted per-host concurrency / HTTP/2 / range policy (host only, never full URL)
+    auto v3_res = ExecSql(R"SQL(
+        CREATE TABLE IF NOT EXISTS host_policy (
+            host            TEXT PRIMARY KEY,
+            ceiling         INTEGER NOT NULL,
+            peak_active     INTEGER NOT NULL DEFAULT 0,
+            refusal_count   INTEGER NOT NULL DEFAULT 0,
+            success_count   INTEGER NOT NULL DEFAULT 0,
+            h2_ok           INTEGER NOT NULL DEFAULT -1,
+            range_ok        INTEGER NOT NULL DEFAULT -1,
+            updated_at_ms   INTEGER NOT NULL
+        );
+    )SQL");
+    if (!v3_res.ok()) return v3_res;
 
     if ((tasks_table_existed && !has_failure_notif_col) || current_schema_version < 2) {
         // Mark pre-existing failed downloads as already handled so upgrading does not
@@ -185,7 +204,7 @@ Result<void> SqliteStore::Open(const std::filesystem::path& db_path) {
         auto mig_res = ExecSql("UPDATE tasks SET failure_notification_sent = 1 WHERE state = 'FAILED';");
         if (!mig_res.ok()) return mig_res;
     }
-    auto ver_res = ExecSql("PRAGMA user_version = 2;");
+    auto ver_res = ExecSql("PRAGMA user_version = 3;");
     if (!ver_res.ok()) return ver_res;
 
     return Result<void>::Ok();

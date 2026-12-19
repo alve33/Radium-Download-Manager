@@ -18,6 +18,8 @@
 #include "brisk_engine/http_client.hpp"
 #include "brisk_engine/link_grabber.hpp"
 #include "brisk_engine/portable_part_handoff.hpp"
+#include "brisk_engine/site_rule_engine.hpp"
+#include "brisk_engine/tail_policy.hpp"
 #include "engine_stream/gallery_dl_adapter.hpp"
 #include "engine_torrent/torrent_controls.hpp"
 #include "archive/external_archive_extractor.hpp"
@@ -10871,6 +10873,93 @@ int main(int argc, char** argv) {
             radium::brisk::SegmentScheduler sched(128ULL * 1024ULL * 1024ULL, 128, 65536);
             sched.InitializeEquipartition(64);
             if (sched.GetSnapshots().size() != 64) return false;
+        }
+        return true;
+    });
+    run(103, "TestPhase0And1TailPolicySiteRulesAndSchemaV3", []() -> bool {
+        // 1. Tail takeover (zero duplicate bytes) on quiet segment
+        {
+            using namespace radium::brisk;
+            std::vector<TailCandidate> cands = {
+                TailCandidate{0, 1024 * 1024, 2200, 10000, true, false, 100, 100 + 1024 * 1024 - 1},
+                TailCandidate{1, 512 * 1024, 100, 500000, true, false, 200, 200 + 512 * 1024 - 1}
+            };
+            const auto d = DecideTailAction(cands, 2, 2, 0, true, true, false);
+            if (d.action != TailAction::kTakeover || d.segment_id != 0 || d.race_budget_bytes != 0) return false;
+        }
+        // 2. Budgeted hedged tail race on single final straggler
+        {
+            using namespace radium::brisk;
+            const uint64_t budget = ComputeTailRaceBudgetBytes(100ULL * 1024ULL * 1024ULL); // min(4MiB, 2MiB)=2MiB
+            if (budget != 2ULL * 1024ULL * 1024ULL) return false;
+            std::vector<TailCandidate> single = {
+                TailCandidate{7, 4ULL * 1024ULL * 1024ULL, 500, 200ULL * 1024ULL, true, false, 0, 4ULL * 1024ULL * 1024ULL - 1}
+            };
+            const auto d = DecideTailAction(single, 1, 1, budget, false, true, true);
+            if (d.action != TailAction::kRace || d.segment_id != 7 || d.race_budget_bytes == 0 || d.race_budget_bytes > budget) {
+                return false;
+            }
+            // No race when budget exhausted
+            const auto d2 = DecideTailAction(single, 1, 1, 0, false, true, true);
+            if (d2.action != TailAction::kNone) return false;
+        }
+        // 3. SiteRule engine: longest-pattern-wins, wildcard host, path specificity, sensitive header stripping
+        {
+            using namespace radium::brisk;
+            std::vector<SiteRule> rules;
+            SiteRule r1; r1.pattern = "*.example.com"; r1.connections = 4;
+            SiteRule r2; r2.pattern = "cdn.example.com"; r2.connections = 16;
+            SiteRule r3; r3.pattern = "cdn.example.com/big/*"; r3.connections = 32;
+            r3.headers["Cookie"] = "session=secret";
+            r3.headers["Authorization"] = "Bearer xyz";
+            r3.headers["Accept-Language"] = "en-US";
+            r3 = SanitizeSiteRuleHeaders(r3);
+            if (r3.headers.count("Cookie") || r3.headers.count("Authorization") || !r3.headers.count("Accept-Language")) {
+                return false;
+            }
+            rules = {r1, r2, r3};
+            const auto* m1 = MatchSiteRule(rules, "https://other.example.com/file.zip");
+            const auto* m2 = MatchSiteRule(rules, "https://cdn.example.com/small.zip");
+            const auto* m3 = MatchSiteRule(rules, "https://cdn.example.com/big/iso.bin");
+            const auto* m4 = MatchSiteRule(rules, "https://unrelated.org/file.zip");
+            if (!m1 || m1->connections != 4u) return false;
+            if (!m2 || m2->connections != 16u) return false;
+            if (!m3 || m3->connections != 32u) return false;
+            if (m4 != nullptr) return false;
+        }
+        // 4. DownloadController::ClassifyUrlsForGrabber wired production entry point
+        {
+            auto links = radium::DownloadController::ClassifyUrlsForGrabber(
+                "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQr/view https://cdn.example.com/a.mp4");
+            if (links.size() != 2 || links[0].cloud_provider != "gdrive") return false;
+        }
+        // 5. SQLite schema v3 migration creates host_policy table and bumps user_version to 3
+        {
+            const auto tmp_db = std::filesystem::temp_directory_path() / "radium_schema_v3_test.db";
+            std::error_code ec;
+            std::filesystem::remove(tmp_db, ec);
+            radium::SqliteStore store;
+            if (!store.Open(tmp_db).ok()) return false;
+            sqlite3* raw = nullptr;
+            bool ok = false;
+            if (sqlite3_open(tmp_db.string().c_str(), &raw) == SQLITE_OK && raw) {
+                sqlite3_stmt* st = nullptr;
+                int user_ver = 0;
+                if (sqlite3_prepare_v2(raw, "PRAGMA user_version;", -1, &st, nullptr) == SQLITE_OK) {
+                    if (sqlite3_step(st) == SQLITE_ROW) user_ver = sqlite3_column_int(st, 0);
+                    sqlite3_finalize(st);
+                }
+                int has_host_policy = 0;
+                if (sqlite3_prepare_v2(raw, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='host_policy';", -1, &st, nullptr) == SQLITE_OK) {
+                    if (sqlite3_step(st) == SQLITE_ROW) has_host_policy = sqlite3_column_int(st, 0);
+                    sqlite3_finalize(st);
+                }
+                sqlite3_close(raw);
+                ok = (user_ver >= 3 && has_host_policy == 1);
+            }
+            store.Close();
+            std::filesystem::remove(tmp_db, ec);
+            if (!ok) return false;
         }
         return true;
     });

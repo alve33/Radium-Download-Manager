@@ -25,12 +25,14 @@
 #include "application/interfaces.hpp"
 #include "core/features/feature_modules.hpp"
 #include "brisk_engine/http_download_engine.hpp"
+#include "brisk_engine/link_grabber.hpp"
 #include "common/types.hpp"
 #include "core/duplicate_detector.hpp"
 #include "crawler/site_grabber.hpp"
 #include "engine_ftp/ftp_client.hpp"
 #include "engine_stream/nm3u8dl_re_adapter.hpp"
 #include "engine_stream/rtsp_mms_adapter.hpp"
+#include "engine_stream/stream_prefetch_proxy.hpp"
 #include "engine_torrent/torrent_creator.hpp"
 #include "engine_torrent/torrent_engine.hpp"
 #include "engine_torrent/torrent_parser.hpp"
@@ -412,6 +414,11 @@ public:
 
     Result<void> CancelSpeculativeTransaction(const std::string& tx_id);
 
+    // Preview while downloading (loopback range-prefetch proxy) & Link Grabber classification
+    std::string GetPreviewUrl(const std::string& task_id);
+    void StopPreviewServer();
+    static std::vector<brisk::grabber::GrabbedLink> ClassifyUrlsForGrabber(const std::string& text, size_t max_links = 5000);
+
 private:
     struct ActiveTaskControl {
         std::atomic<bool> pause_requested{false};
@@ -498,6 +505,7 @@ private:
     SlidingWindowQuota m_quota;
     application::FeatureRegistry m_features;
     std::unique_ptr<torrent::TorrentWatchFolder> m_watch_folder;
+    std::unique_ptr<engine_stream::StreamPrefetchHttpServer> m_preview_server;
     mutable std::atomic<bool> m_workers_available_cached{false};
     mutable std::atomic<int64_t> m_workers_checked_ms{0};
 };

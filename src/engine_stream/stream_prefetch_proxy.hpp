@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // Radium Download Manager — Loopback Range-Prefetch Proxy Helper
-// Inspired by MDM's crates/tools/src/partserve.rs design.
 #pragma once
 
 #include <cstddef>

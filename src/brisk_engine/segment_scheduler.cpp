@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "brisk_engine/segment_scheduler.hpp"
 #include "brisk_engine/segment_partitioner.hpp"
+#include "brisk_engine/tail_policy.hpp"
 #include "common/logger.hpp"
 
 #include <algorithm>
@@ -221,6 +222,58 @@ std::shared_ptr<LiveSegment> SegmentScheduler::AcquireNextOrStealSegment(bool al
                         seg->SignalPreemptCancel();
                         return seg;
                     }
+                }
+            }
+        }
+    }
+
+    // 1c. Tail Takeover (zero duplicate bytes): when a quiet or adaptive-stalled segment
+    //     is holding up completion while other segments received recently, take it over
+    //     from written_offset without losing progress.
+    {
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::vector<TailCandidate> candidates;
+        bool peer_recent = false;
+        uint32_t active_segs = 0;
+        for (const auto& seg : m_segments) {
+            if (seg->completed.load()) continue;
+            if (seg->active_worker.load()) ++active_segs;
+            const uint64_t w = seg->written_offset.load(std::memory_order_acquire);
+            const uint64_t e = seg->end_offset.load(std::memory_order_acquire);
+            if (w > e) continue;
+            const int64_t last = seg->last_data_steady_ms.load(std::memory_order_acquire);
+            const int64_t silent = (last > 0 && now_ms > last) ? (now_ms - last) : 0;
+            if (last > 0 && silent < 500) peer_recent = true;
+            TailCandidate tc;
+            tc.segment_id = seg->segment_id;
+            tc.remaining_bytes = (e - w) + 1ULL;
+            tc.silent_ms = silent;
+            tc.receiving = seg->receiving.load(std::memory_order_acquire);
+            tc.adaptive_stalled = seg->IsAdaptiveStalled(now_ms, 2000);
+            tc.written_offset = w;
+            tc.end_offset = e;
+            candidates.push_back(tc);
+        }
+        const uint32_t free_workers = (m_max_connections > active_segs) ? (m_max_connections - active_segs) : 0;
+        const TailDecision td = DecideTailAction(
+            candidates, free_workers, active_segs,
+            /*duplicate_budget_left=*/0, peer_recent,
+            /*takeover_enabled=*/true, /*race_enabled=*/false);
+        if (td.action == TailAction::kTakeover) {
+            for (auto& seg : m_segments) {
+                if (seg->segment_id != td.segment_id || seg->completed.load()) continue;
+                SchedulerTimedLock write_lock(seg->write_mu, "segment_write", "tail_takeover");
+                const uint64_t w = seg->written_offset.load(std::memory_order_acquire);
+                const uint64_t e = seg->end_offset.load(std::memory_order_acquire);
+                if (!seg->completed.load() && w <= e) {
+                    seg->ClearRequestEndHint();
+                    seg->split_pending.store(false, std::memory_order_release);
+                    seg->current_offset.store(w, std::memory_order_release);
+                    seg->assigned_at = std::chrono::steady_clock::now();
+                    seg->owner_generation.fetch_add(1, std::memory_order_acq_rel);
+                    seg->SignalPreemptCancel();
+                    return seg;
                 }
             }
         }

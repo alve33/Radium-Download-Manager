@@ -220,6 +220,7 @@ void DownloadController::Shutdown() {
         m_watch_folder->Stop();
         m_watch_folder.reset();
     }
+    StopPreviewServer();
     if (m_scheduler_thread.joinable()) {
         m_scheduler_thread.join();
     }
@@ -2109,5 +2110,45 @@ std::vector<std::string> DownloadController::BuildTrimmedStreamCommand(
         input_url, PathSanitizer::PathToUtf8(output_path), start_sec, end_sec);
 }
 
+std::string DownloadController::GetPreviewUrl(const std::string& task_id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_tasks.find(task_id);
+    if (it == m_tasks.end()) return {};
+    const TaskModel& t = it->second;
+    if (t.url.empty() || !engine_stream::IsAllowedUpstreamScheme(t.url)) return {};
+    if (!m_preview_server) {
+        m_preview_server = std::make_unique<engine_stream::StreamPrefetchHttpServer>();
+    }
+    if (!m_preview_server->IsRunning() && !m_preview_server->Start()) {
+        return {};
+    }
+    engine_stream::PrefetchSource src;
+    src.url = t.url;
+    src.headers = t.headers;
+    for (const auto& [k, v] : t.auth_headers) {
+        src.headers[k] = v;
+    }
+    if (t.total_bytes > 0) src.total_size = t.total_bytes;
+    src.is_playlist = (t.task_type == TaskType::kStreamHls);
+    src.local_part_path = t.part_path;
+    return m_preview_server->RegisterSourceUrl(std::move(src));
+}
+
+void DownloadController::StopPreviewServer() {
+    std::unique_ptr<engine_stream::StreamPrefetchHttpServer> server;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        server = std::move(m_preview_server);
+    }
+    if (server) {
+        server->Stop();
+    }
+}
+
+std::vector<brisk::grabber::GrabbedLink> DownloadController::ClassifyUrlsForGrabber(
+    const std::string& text,
+    size_t max_links) {
+    return brisk::grabber::ExtractAndClassifyLinks(text, max_links);
+}
 
 } // namespace radium

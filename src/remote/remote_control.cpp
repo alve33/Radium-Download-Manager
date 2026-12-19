@@ -671,7 +671,20 @@ std::string RemoteControlServer::HandleHttpRequest(
         return json::Value(std::move(res)).dump();
     }
     if (method == "POST" && path == "/api/v1/handoff") {
-        auto hp = lan::ParseAndVerifyHandoffRequest(body, "");
+        // Request has already passed Bearer / Radium-Sig constant-time auth above.
+        // If body.token is supplied, verify it also matches the authenticated token.
+        std::string expected_tok = tok;
+        if (expected_tok.empty()) {
+            std::lock_guard<std::mutex> lk(m_auth_mu);
+            expected_tok = m_static_token;
+        }
+        const json::Value body_json = json::Parse(body);
+        const std::string body_tok = body_json.is_object() ? body_json["token"].as_string() : "";
+        if (!body_tok.empty() && !expected_tok.empty() && !lan::ConstantTimeEquals(body_tok, expected_tok)) {
+            out_status = 401;
+            return R"({"error":"Handoff token mismatch"})";
+        }
+        auto hp = lan::ParseAndVerifyHandoffRequest(body, body_tok.empty() ? std::string_view{} : std::string_view{expected_tok});
         if (!hp.has_value()) {
             out_status = 400;
             return R"({"error":"Invalid handoff payload or disallowed URL scheme"})";
