@@ -86,6 +86,66 @@ inline std::vector<ByteRange> ComputeMissingRanges(const PortablePartManifest& m
     return missing;
 }
 
+// Strips sensitive/signed query parameters from URLs before persisting to a shareable .radpart.json sidecar.
+inline std::string RedactSensitiveQueryParams(std::string_view url) {
+    const size_t qpos = url.find('?');
+    if (qpos == std::string_view::npos) return std::string(url);
+    const size_t hash_pos = url.find('#', qpos);
+    const std::string_view base = url.substr(0, qpos);
+    const std::string_view query = (hash_pos == std::string_view::npos)
+                                       ? url.substr(qpos + 1)
+                                       : url.substr(qpos + 1, hash_pos - qpos - 1);
+    const std::string_view frag = (hash_pos == std::string_view::npos)
+                                      ? std::string_view{}
+                                      : url.substr(hash_pos);
+
+    auto lower = [](std::string_view sv) {
+        std::string s(sv);
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    };
+    auto is_sensitive_key = [&](std::string_view k) {
+        const std::string lk = lower(k);
+        return lk == "sig" || lk == "signature" || lk == "token" ||
+               lk == "access_token" || lk == "id_token" || lk == "auth" ||
+               lk == "key" || lk == "apikey" || lk == "api_key" ||
+               lk == "expires" || lk == "se" || lk == "sp" || lk == "sr" ||
+               lk == "sv" || lk == "code" ||
+               lk.rfind("x-amz-", 0) == 0 || lk.rfind("x-goog-", 0) == 0;
+    };
+
+    std::string kept;
+    size_t pos = 0;
+    bool redacted_any = false;
+    while (pos <= query.size()) {
+        const size_t amp = query.find('&', pos);
+        const std::string_view pair = (amp == std::string_view::npos)
+                                          ? query.substr(pos)
+                                          : query.substr(pos, amp - pos);
+        if (!pair.empty()) {
+            const size_t eq = pair.find('=');
+            const std::string_view key = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
+            if (is_sensitive_key(key)) {
+                redacted_any = true;
+            } else {
+                if (!kept.empty()) kept.push_back('&');
+                kept.append(pair);
+            }
+        }
+        if (amp == std::string_view::npos) break;
+        pos = amp + 1;
+    }
+    if (!redacted_any) return std::string(url);
+    std::string out(base);
+    if (!kept.empty()) {
+        out.push_back('?');
+        out.append(kept);
+    }
+    out.append(frag);
+    return out;
+}
+
 inline std::string SerializeManifest(const PortablePartManifest& m) {
     json::Object root;
     root["schemaVersion"] = static_cast<int64_t>(m.schema_version);

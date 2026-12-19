@@ -63,7 +63,15 @@ def main() -> int:
             base = inc.rsplit("/", 1)[-1]
             included_basenames.setdefault(base, set()).add(path)
 
+    symbol_re = re.compile(
+        r"^\s*(?:inline\s+|static\s+|constexpr\s+)*(?:class|struct|enum\s+class)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+        r"|^\s*(?:inline\s+|static\s+)*[A-Za-z_][A-Za-z0-9_:<>]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+        re.MULTILINE,
+    )
+    skip_syms = {"if", "for", "while", "switch", "return", "catch", "operator", "main"}
+
     unwired: list[str] = []
+    included_unused: list[str] = []
     expired: list[tuple[str, str]] = []
     today = dt.date.today().isoformat()
 
@@ -74,31 +82,47 @@ def main() -> int:
         base = path.name
         own_cpp = path.with_suffix(".cpp")
         refs = {r for r in included_basenames.get(base, set()) if r != path and r != own_cpp}
-        if refs:
+        if not refs:
+            if rel in allowlist:
+                expiry, _reason = allowlist[rel]
+                if expiry and expiry < today:
+                    expired.append((rel, expiry))
+                continue
+            unwired.append(rel)
             continue
-        if rel in allowlist:
-            expiry, _reason = allowlist[rel]
-            if expiry and expiry < today:
-                expired.append((rel, expiry))
-            continue
-        unwired.append(rel)
+
+        # Symbol call-site verification: catch dead-but-included headers.
+        header_text = files[path]
+        syms: set[str] = set()
+        for sm in symbol_re.finditer(header_text):
+            name = sm.group(1) or sm.group(2)
+            if name and len(name) >= 4 and name not in skip_syms:
+                syms.add(name)
+        if syms:
+            combined_refs = "\n".join(files[r] for r in refs)
+            if not any(re.search(rf"\b{re.escape(sym)}\b", combined_refs) for sym in syms):
+                included_unused.append(rel)
 
     print(f"[check_wiring] Scanned {len(files)} source/header files under src/.")
     if unwired:
         print(f"[check_wiring] UNWIRED HEADERS ({len(unwired)}) — no non-self include in src/:")
         for rel in unwired:
             print(f"  - {rel}")
+    if included_unused:
+        print(f"[check_wiring] DEAD-BUT-INCLUDED HEADERS ({len(included_unused)}) — no exported symbol used by includers:")
+        for rel in included_unused:
+            print(f"  - {rel}")
     if expired:
         print(f"[check_wiring] EXPIRED ALLOWLIST ENTRIES ({len(expired)}):")
         for rel, expiry in expired:
             print(f"  - {rel} (expired {expiry})")
 
-    if unwired or expired:
+    if unwired or included_unused or expired:
         if "--report-only" in sys.argv:
             return 0
         return 1
 
-    print("[check_wiring] PASS — all headers under src/ are referenced.")
+    print("[check_wiring] PASS — all headers under src/ are included and called.")
     return 0
 
 

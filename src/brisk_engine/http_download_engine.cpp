@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "brisk_engine/http_download_engine.hpp"
 #include "brisk_engine/portable_part_handoff.hpp"
+#include "brisk_engine/site_rule_engine.hpp"
 #include "brisk_engine/http_integrity_helpers.hpp"
 #include "brisk_engine/lightweight_thread.hpp"
 #include "brisk_engine/link_throughput_monitor.hpp"
@@ -383,7 +384,12 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         return false;
     };
 
-    std::map<std::string, std::string> req_headers = task.headers;
+    std::map<std::string, std::string> req_headers;
+    for (const auto& [k, v] : task.headers) {
+        if (!IsSensitiveRuleHeader(k)) {
+            req_headers[k] = v;
+        }
+    }
     for (const auto& [k, v] : task.auth_headers) {
         req_headers[k] = v;
     }
@@ -2078,12 +2084,17 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
             return;
         }
         handoff::PortablePartManifest m;
-        m.url = task.url;
+        // Strip signed/token query parameters before writing a shareable sidecar file.
+        m.url = handoff::RedactSensitiveQueryParams(task.url);
         m.file_name = task.file_name;
         m.total_bytes = task.total_bytes;
         m.etag = task.etag;
         m.sha256_hex = task.expected_sha256;
-        for (const auto& s : task.segments) {
+        // Always source completed ranges from durable written offsets (never speculative current_offset).
+        const std::vector<Segment> durable = (is_segmented && scheduler)
+                                                 ? scheduler->GetDurableSnapshots()
+                                                 : task.segments;
+        for (const auto& s : durable) {
             if (s.current_offset > s.start_offset) {
                 m.completed_ranges.push_back(handoff::ByteRange{s.start_offset, s.current_offset - 1});
             }

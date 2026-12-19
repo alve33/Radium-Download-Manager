@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include "brisk_engine/host_concurrency_policy.hpp"
 #include "common/types.hpp"
 
 struct sqlite3;
@@ -72,6 +73,11 @@ public:
 
     Result<void> UpsertQueue(const QueueConfig& queue);
     Result<std::vector<QueueConfig>> ListQueues();
+
+    // Schema v3: persistent host-level concurrency policy (host only, never full URL)
+    Result<void> UpsertHostPolicies(const std::vector<brisk::policy::HostPolicyRow>& rows);
+    Result<std::vector<brisk::policy::HostPolicyRow>> LoadHostPolicies();
+    Result<void> ClearHostPolicies();
 
 private:
     Result<void> ExecSql(const std::string& sql);

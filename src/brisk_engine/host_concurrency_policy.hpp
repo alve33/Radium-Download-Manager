@@ -15,8 +15,20 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace radium::brisk::policy {
+
+struct HostPolicyRow {
+    std::string host;
+    uint32_t ceiling{8};
+    uint32_t peak_active{0};
+    uint32_t refusal_count{0};
+    uint32_t success_count{0};
+    int32_t h2_ok{-1};
+    int32_t range_ok{-1};
+    int64_t updated_at_ms{0};
+};
 
 // Adaptive per-host concurrency limiter with LRU eviction and inactivity TTL.
 class EndpointConcurrencyLimiter {
@@ -35,7 +47,7 @@ public:
             std::shared_lock lock(m_mutex);
             const auto it = m_entries.find(host);
             if (it == m_entries.end()) {
-                return std::nullopt;
+                return QueryGlobalPersistedLimit(host);
             }
             if (!IsExpired(it->second, now)) {
                 if (it->second.refusal_count >= kRefusalThreshold) {
@@ -80,10 +92,83 @@ public:
         }
         entry.last_updated = now;
 
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        RecordGlobalPolicyUpdate(HostPolicyRow{
+            host,
+            entry.ceiling > 0 ? entry.ceiling : clamped,
+            entry.peak_active,
+            entry.refusal_count,
+            0, -1, -1,
+            now_ms
+        });
+
         if (entry.refusal_count >= kRefusalThreshold) {
             return entry.ceiling;
         }
         return std::nullopt;
+    }
+
+    static std::vector<HostPolicyRow> ExportGlobalDirtyPolicies() {
+        auto& g = GlobalState();
+        std::unique_lock lock(g.mutex);
+        std::vector<HostPolicyRow> out;
+        out.reserve(g.dirty.size());
+        for (const auto& [host, row] : g.dirty) {
+            out.push_back(row);
+        }
+        g.dirty.clear();
+        return out;
+    }
+
+    static void ImportGlobalPolicies(const std::vector<HostPolicyRow>& rows, int64_t now_epoch_ms) {
+        constexpr int64_t kDayMs = 86400LL * 1000LL;
+        constexpr int64_t kWeekMs = 7LL * kDayMs;
+        auto& g = GlobalState();
+        std::unique_lock lock(g.mutex);
+        for (const auto& r : rows) {
+            if (r.host.empty()) continue;
+            if (r.updated_at_ms > 0 && now_epoch_ms > r.updated_at_ms &&
+                (now_epoch_ms - r.updated_at_ms) > kWeekMs) {
+                continue; // Drop policies older than 7 days
+            }
+            HostPolicyRow decayed = r;
+            if (r.updated_at_ms > 0 && now_epoch_ms > r.updated_at_ms + kDayMs) {
+                const int64_t days = (now_epoch_ms - r.updated_at_ms) / kDayMs;
+                if (decayed.ceiling > 8u) {
+                    const uint32_t drop = static_cast<uint32_t>(std::min<int64_t>(days, decayed.ceiling - 8u));
+                    decayed.ceiling -= drop;
+                } else if (decayed.ceiling < 8u && decayed.ceiling > 0u) {
+                    const uint32_t lift = static_cast<uint32_t>(std::min<int64_t>(days, 8u - decayed.ceiling));
+                    decayed.ceiling += lift;
+                }
+            }
+            decayed.ceiling = std::clamp<uint32_t>(decayed.ceiling, 1u, 128u);
+            g.loaded[decayed.host] = std::move(decayed);
+        }
+    }
+
+    static std::optional<uint32_t> QueryGlobalPersistedLimit(const std::string& host) {
+        if (host.empty()) return std::nullopt;
+        auto& g = GlobalState();
+        std::shared_lock lock(g.mutex);
+        auto it = g.loaded.find(host);
+        if (it == g.loaded.end()) return std::nullopt;
+        if (it->second.refusal_count >= kRefusalThreshold && it->second.ceiling > 0) {
+            return it->second.ceiling;
+        }
+        return std::nullopt;
+    }
+
+    static void RecordGlobalPolicyUpdate(const HostPolicyRow& row) {
+        if (row.host.empty()) return;
+        auto& g = GlobalState();
+        std::unique_lock lock(g.mutex);
+        if (g.loaded.size() >= kMaxHosts && g.loaded.find(row.host) == g.loaded.end()) {
+            g.loaded.erase(g.loaded.begin());
+        }
+        g.loaded[row.host] = row;
+        g.dirty[row.host] = row;
     }
 
     void NotifyActiveTransfers(const std::string& host, uint32_t active_transfers) {
@@ -146,6 +231,16 @@ private:
     mutable std::shared_mutex m_mutex;
     std::list<std::string> m_lru;
     std::unordered_map<std::string, HostEntry> m_entries;
+
+    struct GlobalPolicyState {
+        mutable std::shared_mutex mutex;
+        std::unordered_map<std::string, HostPolicyRow> loaded;
+        std::unordered_map<std::string, HostPolicyRow> dirty;
+    };
+    static GlobalPolicyState& GlobalState() {
+        static auto* s = new GlobalPolicyState();
+        return *s;
+    }
 };
 
 // Cross-download registry tracking active transfers per server key (host:port).

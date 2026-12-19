@@ -130,6 +130,9 @@ Result<void> DownloadController::Initialize() {
         }
         RADIUM_LOG_INFO("Controller", "Initialize: Loading persisted settings");
         LoadPersistedSettingsLocked();
+        if (auto hp_res = m_store.LoadHostPolicies(); hp_res.ok() && !hp_res.value->empty()) {
+            brisk::policy::EndpointConcurrencyLimiter::ImportGlobalPolicies(*hp_res.value, NowEpochMs());
+        }
 
         // Existing installations with persisted tasks must not be treated as a fresh install
         // for first-launch browser extension onboarding.
@@ -221,6 +224,13 @@ void DownloadController::Shutdown() {
         m_watch_folder.reset();
     }
     StopPreviewServer();
+    {
+        auto dirty_hp = brisk::policy::EndpointConcurrencyLimiter::ExportGlobalDirtyPolicies();
+        if (!dirty_hp.empty()) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            (void)m_store.UpsertHostPolicies(dirty_hp);
+        }
+    }
     if (m_scheduler_thread.joinable()) {
         m_scheduler_thread.join();
     }

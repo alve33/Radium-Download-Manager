@@ -1113,4 +1113,84 @@ Result<std::vector<QueueConfig>> SqliteStore::ListQueues() {
     return Result<std::vector<QueueConfig>>::Ok(std::move(out));
 }
 
+Result<void> SqliteStore::UpsertHostPolicies(const std::vector<brisk::policy::HostPolicyRow>& rows) {
+    if (rows.empty()) return Result<void>::Ok();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return Result<void>::Err("ERR_SQLITE_CLOSED", "Database not open");
+    const char* sql = R"SQL(
+        INSERT INTO host_policy (host, ceiling, peak_active, refusal_count, success_count, h2_ok, range_ok, updated_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(host) DO UPDATE SET
+            ceiling=excluded.ceiling,
+            peak_active=excluded.peak_active,
+            refusal_count=excluded.refusal_count,
+            success_count=excluded.success_count,
+            h2_ok=excluded.h2_ok,
+            range_ok=excluded.range_ok,
+            updated_at_ms=excluded.updated_at_ms;
+    )SQL";
+    ExecSql("BEGIN IMMEDIATE TRANSACTION;");
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        std::string err = sqlite3_errmsg(m_db);
+        ExecSql("ROLLBACK;");
+        return Result<void>::Err("ERR_SQLITE_PREPARE", err);
+    }
+    for (const auto& r : rows) {
+        if (r.host.empty()) continue;
+        sqlite3_reset(stmt);
+        sqlite3_clear_bindings(stmt);
+        sqlite3_bind_text(stmt, 1, r.host.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt, 2, static_cast<int>(std::clamp<uint32_t>(r.ceiling, 1u, 128u)));
+        sqlite3_bind_int(stmt, 3, static_cast<int>(r.peak_active));
+        sqlite3_bind_int(stmt, 4, static_cast<int>(r.refusal_count));
+        sqlite3_bind_int(stmt, 5, static_cast<int>(r.success_count));
+        sqlite3_bind_int(stmt, 6, r.h2_ok);
+        sqlite3_bind_int(stmt, 7, r.range_ok);
+        sqlite3_bind_int64(stmt, 8, r.updated_at_ms);
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+            std::string err = sqlite3_errmsg(m_db);
+            sqlite3_finalize(stmt);
+            ExecSql("ROLLBACK;");
+            return Result<void>::Err("ERR_SQLITE_STEP", err);
+        }
+    }
+    sqlite3_finalize(stmt);
+    ExecSql("COMMIT;");
+    return Result<void>::Ok();
+}
+
+Result<std::vector<brisk::policy::HostPolicyRow>> SqliteStore::LoadHostPolicies() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return Result<std::vector<brisk::policy::HostPolicyRow>>::Err("ERR_SQLITE_CLOSED", "Database not open");
+    std::vector<brisk::policy::HostPolicyRow> out;
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT host, ceiling, peak_active, refusal_count, success_count, h2_ok, range_ok, updated_at_ms "
+        "FROM host_policy ORDER BY updated_at_ms DESC LIMIT 1024;";
+    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        return Result<std::vector<brisk::policy::HostPolicyRow>>::Err("ERR_SQLITE_PREPARE", sqlite3_errmsg(m_db));
+    }
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        brisk::policy::HostPolicyRow r;
+        r.host = ColText(stmt, 0);
+        r.ceiling = static_cast<uint32_t>(std::max(1, sqlite3_column_int(stmt, 1)));
+        r.peak_active = static_cast<uint32_t>(std::max(0, sqlite3_column_int(stmt, 2)));
+        r.refusal_count = static_cast<uint32_t>(std::max(0, sqlite3_column_int(stmt, 3)));
+        r.success_count = static_cast<uint32_t>(std::max(0, sqlite3_column_int(stmt, 4)));
+        r.h2_ok = sqlite3_column_int(stmt, 5);
+        r.range_ok = sqlite3_column_int(stmt, 6);
+        r.updated_at_ms = sqlite3_column_int64(stmt, 7);
+        out.push_back(std::move(r));
+    }
+    sqlite3_finalize(stmt);
+    return Result<std::vector<brisk::policy::HostPolicyRow>>::Ok(std::move(out));
+}
+
+Result<void> SqliteStore::ClearHostPolicies() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return Result<void>::Err("ERR_SQLITE_CLOSED", "Database not open");
+    return ExecSql("DELETE FROM host_policy;");
+}
+
 } // namespace radium

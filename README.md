@@ -68,7 +68,7 @@ Radium is a lightweight, high-speed Windows 10 / 11 download manager designed to
     </td>
     <td width="25%" valign="top">
       <h3>🔀 Adaptive 128-Worker Engine</h3>
-      Scales from 1 to 128 connections with upfront equipartitioning, <code>16 KiB</code> tail splitting, zero-duplicate tail takeover (<code>tail_policy.hpp</code>) + budgeted hedged-race policy, per-site rule engine (<code>site_rule_engine.hpp</code>), two-tier write budgeting (<code>32 MiB → 256 MiB</code> during NTFS flushes), per-segment <code>disk_wait</code> pause, adaptive <code>STALL_GAPS</code> dead-socket recovery, DoH caching, SQLite schema v3 (<code>host_policy</code>), and atomic <code>.radpart.json</code> save/load handoff.
+      Scales from 1 to 128 connections with upfront equipartitioning, <code>16 KiB</code> tail splitting, zero-duplicate tail takeover (<code>tail_policy.hpp</code>; hedged racing policy tested, not yet enabled in production), sensitive-header filtering (<code>site_rule_engine.hpp</code>; full per-site UI rules planned), two-tier write budgeting (<code>32 MiB → 256 MiB</code> during NTFS flushes), per-segment <code>disk_wait</code> pause, adaptive <code>STALL_GAPS</code> dead-socket recovery, DoH caching, persistent SQLite <code>host_policy</code> caps (surviving restarts with 7-day decay), and redacted durable <code>.radpart.json</code> save/load handoff.
     </td>
     <td width="25%" valign="top">
       <h3>🌐 Hardened Browser Capture</h3>
@@ -469,7 +469,7 @@ Radium is backed by automated C++20 unit, core, adversarial, fuzz, and JS browse
 | `radium_core_tests.exe` (scheduler, SQLite WAL, layout perf, speculative handoff) | **32 / 32 suites PASSED** |
 | `node tests/test_extension_detection.js` | **19 / 19 suites (28 / 28 edge scenarios) PASSED** |
 | libFuzzer targets (`.github/workflows/fuzz.yml`) | **13 targets** |
-| `scripts/check_wiring.py` dead-code gate | **187 files scanned (8 remaining unwired)** |
+| `scripts/check_wiring.py` dead-code &amp; call-site gate (in CI) | **189 files scanned (report-only)** |
 
 ```powershell
 .\build\Release\radium_unit_tests.exe

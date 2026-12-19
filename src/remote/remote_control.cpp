@@ -720,6 +720,38 @@ std::string RemoteControlServer::HandleHttpRequest(
         out_status = r.ok() ? 200 : 404;
         return r.ok() ? R"({"ok":true})" : R"({"error":"Task action failed"})";
     }
+    if (method == "POST" && path == "/api/preview") {
+        auto j = json::Parse(body);
+        const std::string tid = j["id"].as_string();
+        const std::string url = tid.empty() ? std::string{} : m_controller.GetPreviewUrl(tid);
+        if (url.empty()) {
+            out_status = 404;
+            return R"({"error":"Preview unavailable for task"})";
+        }
+        json::Object res;
+        res["preview_url"] = url;
+        out_status = 200;
+        return json::Value(std::move(res)).dump();
+    }
+    if (method == "POST" && path == "/api/grabber/classify") {
+        auto j = json::Parse(body);
+        const std::string text = j["text"].as_string();
+        auto links = m_controller.ClassifyUrlsForGrabber(text);
+        json::Array arr;
+        for (const auto& l : links) {
+            json::Object o;
+            o["raw_url"] = l.raw_url;
+            o["normalized_url"] = l.normalized_url;
+            o["host"] = l.host;
+            o["cloud_provider"] = l.cloud_provider;
+            o["category"] = std::string(brisk::grabber::CategoryName(l.category));
+            arr.push_back(json::Value(std::move(o)));
+        }
+        json::Object res;
+        res["links"] = json::Value(std::move(arr));
+        out_status = 200;
+        return json::Value(std::move(res)).dump();
+    }
     out_status = 404;
     return R"({"error":"Not found"})";
 }

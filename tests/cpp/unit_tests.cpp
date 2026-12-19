@@ -10961,6 +10961,40 @@ int main(int argc, char** argv) {
             std::filesystem::remove(tmp_db, ec);
             if (!ok) return false;
         }
+        // 6. RedactSensitiveQueryParams strips signed/token query keys from .radpart.json URLs
+        {
+            using radium::brisk::handoff::RedactSensitiveQueryParams;
+            const std::string dirty =
+                "https://cdn.example.com/file.bin?v=2&X-Amz-Signature=deadbeef&token=secret&expires=9999&sig=abc&keep=1#frag";
+            const std::string clean = RedactSensitiveQueryParams(dirty);
+            if (clean != "https://cdn.example.com/file.bin?v=2&keep=1#frag") return false;
+            const std::string untouched = "https://cdn.example.com/a.zip?version=10";
+            if (RedactSensitiveQueryParams(untouched) != untouched) return false;
+        }
+        // 7. host_policy persistence round-trips across SqliteStore and EndpointConcurrencyLimiter
+        {
+            const auto tmp_db = std::filesystem::temp_directory_path() / "radium_host_policy_rt.db";
+            std::error_code ec;
+            std::filesystem::remove(tmp_db, ec);
+            radium::SqliteStore store;
+            if (!store.Open(tmp_db).ok()) return false;
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            radium::brisk::policy::HostPolicyRow row;
+            row.host = "persist.example.com";
+            row.ceiling = 4;
+            row.peak_active = 4;
+            row.refusal_count = 3;
+            row.updated_at_ms = now_ms;
+            if (!store.UpsertHostPolicies({row}).ok()) return false;
+            auto loaded = store.LoadHostPolicies();
+            if (!loaded.ok() || loaded.value->size() != 1) return false;
+            radium::brisk::policy::EndpointConcurrencyLimiter::ImportGlobalPolicies(*loaded.value, now_ms);
+            auto lim = radium::brisk::policy::EndpointConcurrencyLimiter::QueryGlobalPersistedLimit("persist.example.com");
+            if (!lim.has_value() || *lim != 4u) return false;
+            store.Close();
+            std::filesystem::remove(tmp_db, ec);
+        }
         return true;
     });
 
