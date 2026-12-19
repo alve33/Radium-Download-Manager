@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -54,6 +55,8 @@ public:
     Result<void> Initialize() override;
     void Shutdown() override;
     std::string GeneratePairingCode();
+    bool RevokeDeviceById(const std::string& device_id, bool persist = true);
+    bool ValidateToken(const std::string& token) const;
     bool IsRunning() const noexcept { return m_server != nullptr; }
 
 private:
@@ -151,6 +154,10 @@ public:
     bool CanHandleUrl(std::string_view url) const noexcept override;
     bool ParseTaskUrl(std::string_view url, TaskModel& out_task) const override;
     void ConfigureProvider(int provider_kind, std::string api_token);
+    std::string ProviderDisplayName() const;
+    bool HasApiToken() const noexcept { return !m_api_token.empty(); }
+    using MockResolver = std::function<Result<std::string>(const std::string& url, std::atomic<bool>& cancel_flag)>;
+    void SetMockResolver(MockResolver fn);
     Result<std::string> ResolveUrl(const std::string& url, std::atomic<bool>& cancel_flag) const;
     Result<std::string> ResolveMagnet(const std::string& magnet_url, std::atomic<bool>& cancel_flag) const;
     Result<void> Initialize() override {
@@ -167,6 +174,7 @@ private:
     std::atomic<bool> m_initialized{false};
     int m_provider_kind{0};
     std::string m_api_token;
+    MockResolver m_mock_resolver;
 };
 
 } // namespace radium::core

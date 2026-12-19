@@ -623,6 +623,35 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         return 0;
                     }
                     if (clicked_itm && clicked_itm->control_type == SettingControlType::kActionButton &&
+                        hit.task_id == "remote_manage_devices") {
+                        auto devs = ctx->controller->LoadPersistedPairedDevices();
+                        if (devs.empty()) {
+                            MessageBoxW(hwnd, L"No paired remote-control devices found.", L"Paired Devices", MB_OK | MB_ICONINFORMATION);
+                            return 0;
+                        }
+                        std::wstring list_msg = L"Paired devices (" + std::to_wstring(devs.size()) + L"):\n\n";
+                        for (size_t i = 0; i < devs.size(); ++i) {
+                            list_msg += std::to_wstring(i + 1) + L". " + Utf8ToW(devs[i].name) + L"\n";
+                        }
+                        list_msg += L"\nRevoke the most recent device (" + Utf8ToW(devs[0].name) + L")?";
+                        if (MessageBoxW(hwnd, list_msg.c_str(), L"Paired Devices", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                            const std::string dev_id = CryptoUtils::ComputeBufferSha256Hex(devs[0].token);
+                            auto r = ctx->controller->DeletePairedDeviceById(dev_id);
+                            MessageBoxW(hwnd,
+                                r.ok() ? L"Device revoked immediately." : L"Failed to revoke device.",
+                                L"Paired Devices",
+                                MB_OK | (r.ok() ? MB_ICONINFORMATION : MB_ICONWARNING));
+                        }
+                        return 0;
+                    }
+                    if (clicked_itm && clicked_itm->control_type == SettingControlType::kActionButton &&
+                        hit.task_id == "debrid_test_connection") {
+                        auto tr = ctx->controller->TestDebridConnection();
+                        std::wstring debrid_msg = Utf8ToW(tr.ok() ? *tr.value : (tr.error ? tr.error->message : "Debrid check failed"));
+                        MessageBoxW(hwnd, debrid_msg.c_str(), L"Debrid Connection", MB_OK | (tr.ok() ? MB_ICONINFORMATION : MB_ICONWARNING));
+                        return 0;
+                    }
+                    if (clicked_itm && clicked_itm->control_type == SettingControlType::kActionButton &&
                         hit.task_id == "aria2_set_secret") {
                         std::wstring val;
                         if (ShowSimpleInputDialogWin32(hwnd, L"Aria2 JSON-RPC Secret", L"Enter Aria2 RPC secret token:", L"", val)) {

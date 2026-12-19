@@ -132,6 +132,7 @@ void DownloadController::LoadPersistedSettingsLocked() {
             static_cast<uint32_t>(val["quotaWindowHours"].as_int64(24)), 1u, 8760u);
         m_settings.enable_category_subfolders = val["enableCategorySubfolders"].as_bool(false);
         m_settings.remote_control_enabled = val["remoteControlEnabled"].as_bool(false);
+        m_settings.remote_control_allow_lan = val["remoteControlAllowLan"].as_bool(false);
         m_settings.remote_control_port = static_cast<uint16_t>(std::clamp<int64_t>(val["remoteControlPort"].as_int64(8463), 1024, 65535));
         m_settings.aria2_rpc_enabled = val["aria2RpcEnabled"].as_bool(false);
         m_settings.aria2_rpc_port = static_cast<uint16_t>(std::clamp<int64_t>(val["aria2RpcPort"].as_int64(6800), 1024, 65535));

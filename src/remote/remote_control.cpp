@@ -796,7 +796,7 @@ void RemoteControlServer::ImportPairedDevices(const std::vector<PairedDevice>& d
     m_devices = devices;
 }
 
-bool RemoteControlServer::RevokeDeviceById(const std::string& device_id) {
+bool RemoteControlServer::RevokeDeviceById(const std::string& device_id, bool persist) {
     if (device_id.empty()) return false;
     bool removed = false;
     {
@@ -809,7 +809,7 @@ bool RemoteControlServer::RevokeDeviceById(const std::string& device_id) {
             removed = true;
         }
     }
-    if (removed) {
+    if (removed && persist) {
         (void)m_controller.DeletePairedDeviceById(device_id);
     }
     return removed;

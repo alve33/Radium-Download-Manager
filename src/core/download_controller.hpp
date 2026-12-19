@@ -433,6 +433,9 @@ public:
     Result<void> PersistPairedDevice(const std::string& name, const std::string& raw_token, int64_t paired_at_epoch_s);
     std::vector<PersistedPairedDevice> LoadPersistedPairedDevices() const;
     Result<void> DeletePairedDeviceById(const std::string& device_id);
+    bool ValidateRemoteToken(const std::string& token) const;
+    Result<std::string> TestDebridConnection();
+    void SetDebridMockResolver(std::function<Result<std::string>(const std::string&, std::atomic<bool>&)> fn);
     static std::vector<brisk::grabber::GrabbedLink> ClassifyUrlsForGrabber(const std::string& text, size_t max_links = 5000);
 
 private:

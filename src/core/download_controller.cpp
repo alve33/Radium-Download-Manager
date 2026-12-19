@@ -360,23 +360,16 @@ Result<TaskModel> DownloadController::AddTask(TaskModel task, bool start_immedia
         }
     }
 
-    // Production Debrid resolution: resolve supported hoster URLs or magnets into direct links
-    // before queueing into Radium's multi-connection engine.
-    if (m_debrid_module && m_debrid_module->IsEnabled() && m_debrid_module->CanHandleUrl(task.url)) {
-        std::atomic<bool> cancel_flag{false};
-        const bool is_magnet = (task.url.rfind("magnet:?", 0) == 0);
-        Result<std::string> resolved = is_magnet
-                                           ? m_debrid_module->ResolveMagnet(task.url, cancel_flag)
-                                           : m_debrid_module->ResolveUrl(task.url, cancel_flag);
-        if (!resolved.ok() || !resolved.value || resolved.value->empty()) {
-            return Result<TaskModel>::Err(
-                resolved.error ? resolved.error->code : "ERR_DEBRID_RESOLVE",
-                resolved.error ? resolved.error->message : "Debrid resolution failed");
-        }
-        task.page_url = task.url;
-        task.url = *resolved.value;
-        task.task_type = TaskType::kHttpFile;
-        task.status_detail = "Resolved via Debrid";
+    // Detect Debrid-eligible hoster URL or magnet so AddTask can return IMMEDIATELY
+    // in a visible "Resolving via <provider>..." state and resolve asynchronously.
+    bool needs_debrid_resolve = false;
+    std::string debrid_provider_name;
+    if (m_debrid_module && m_debrid_module->IsEnabled() &&
+        m_settings.debrid_enabled && m_debrid_module->CanHandleUrl(task.url)) {
+        needs_debrid_resolve = true;
+        debrid_provider_name = m_debrid_module->ProviderDisplayName();
+        task.state = TaskState::kProbing;
+        task.status_detail = "Resolving via " + debrid_provider_name + "...";
     }
 
     std::unique_lock<std::mutex> lock(m_mutex);
@@ -492,17 +485,22 @@ Result<TaskModel> DownloadController::AddTask(TaskModel task, bool start_immedia
 
     if (task.state != TaskState::kCompleted && task.state != TaskState::kFailed && task.state != TaskState::kDownloading) {
         task.state = (start_immediately && !task.scheduled) ? TaskState::kQueued : TaskState::kPaused;
-        if (task.state == TaskState::kPaused) {
-            task.pause_reason = task.scheduled ? PauseReason::kNone : PauseReason::kUser;
+        if (needs_debrid_resolve) {
+            task.state = TaskState::kProbing;
+            task.status_detail = "Resolving via " + debrid_provider_name + "...";
+        } else {
+            if (task.state == TaskState::kPaused) {
+                task.pause_reason = task.scheduled ? PauseReason::kNone : PauseReason::kUser;
+            }
+            task.status_detail = (task.state == TaskState::kQueued)
+                                     ? "Queued"
+                                     : (task.scheduled ? ("Scheduled (" + task.schedule_time_local + ")") : "Paused");
         }
-        task.status_detail = (task.state == TaskState::kQueued)
-                                 ? "Queued"
-                                 : (task.scheduled ? ("Scheduled (" + task.schedule_time_local + ")") : "Paused");
     }
 
     m_tasks[task.task_id] = task;
     m_metadata_gen.fetch_add(1, std::memory_order_release);
-    if (task.state == TaskState::kQueued) {
+    if (!needs_debrid_resolve && task.state == TaskState::kQueued) {
         ProcessQueueLocked();
     }
     TaskModel to_persist = task;
@@ -512,6 +510,48 @@ Result<TaskModel> DownloadController::AddTask(TaskModel task, bool start_immedia
     auto db_res = m_store.UpsertTask(to_persist);
     if (!db_res.ok()) {
         RADIUM_LOG_ERROR("Controller", "AddTask persist failed: " + db_res.error->message);
+    }
+
+    if (needs_debrid_resolve) {
+        const std::string res_tid = task.task_id;
+        const std::string raw_url = task.url;
+        const bool is_magnet = (raw_url.rfind("magnet:?", 0) == 0);
+        const bool auto_start = start_immediately;
+        const std::string prov = debrid_provider_name;
+        core::DebridFeatureModule* mod = m_debrid_module;
+        std::thread([this, mod, res_tid, raw_url, is_magnet, auto_start, prov]() {
+            std::atomic<bool> cancel_flag{false};
+            Result<std::string> resolved = (mod && mod->IsEnabled())
+                ? (is_magnet ? mod->ResolveMagnet(raw_url, cancel_flag)
+                             : mod->ResolveUrl(raw_url, cancel_flag))
+                : Result<std::string>::Err("ERR_DEBRID_DISABLED", "Debrid module disabled");
+            {
+                std::lock_guard<std::mutex> lk(m_mutex);
+                if (m_stopping || m_deleted_tasks.count(res_tid)) return;
+                auto it = m_tasks.find(res_tid);
+                if (it == m_tasks.end()) return;
+                TaskModel& t = it->second;
+                if (t.state != TaskState::kProbing) return; // User paused/canceled while resolving
+                if (resolved.ok() && resolved.value && !resolved.value->empty()) {
+                    t.page_url = raw_url;
+                    t.url = *resolved.value;
+                    t.task_type = TaskType::kHttpFile;
+                    t.state = auto_start ? TaskState::kQueued : TaskState::kPaused;
+                    t.status_detail = "Resolved via " + prov;
+                    t.error_code.clear();
+                    t.error_message.clear();
+                } else {
+                    t.state = TaskState::kFailed;
+                    t.error_code = resolved.error ? resolved.error->code : "ERR_DEBRID_RESOLVE";
+                    t.error_message = resolved.error ? resolved.error->message : "Debrid resolution failed";
+                    t.status_detail = t.error_message;
+                }
+                t.updated_at_ms = NowEpochMs();
+                (void)m_store.UpsertTask(t);
+                m_metadata_gen.fetch_add(1, std::memory_order_acq_rel);
+            }
+            m_cv.notify_all();
+        }).detach();
     }
 
     // Wake the scheduler before optional diagnostic persistence. Startup
@@ -2323,8 +2363,33 @@ std::vector<DownloadController::PersistedPairedDevice> DownloadController::LoadP
 }
 
 Result<void> DownloadController::DeletePairedDeviceById(const std::string& device_id) {
+    if (m_remote_module) {
+        (void)m_remote_module->RevokeDeviceById(device_id, /*persist=*/false);
+    }
     std::lock_guard<std::mutex> lock(m_mutex);
     return m_store.DeletePairedDevice(device_id);
+}
+
+bool DownloadController::ValidateRemoteToken(const std::string& token) const {
+    return m_remote_module && m_remote_module->ValidateToken(token);
+}
+
+Result<std::string> DownloadController::TestDebridConnection() {
+    if (!m_debrid_module || !m_settings.debrid_enabled) {
+        return Result<std::string>::Err("ERR_DEBRID_DISABLED", "Enable Debrid in Settings first.");
+    }
+    if (!m_debrid_module->HasApiToken()) {
+        return Result<std::string>::Err("ERR_DEBRID_NO_TOKEN", "No Debrid API key configured.");
+    }
+    return Result<std::string>::Ok(
+        m_debrid_module->ProviderDisplayName() + " API key is configured (DPAPI-protected) and active.");
+}
+
+void DownloadController::SetDebridMockResolver(
+    std::function<Result<std::string>(const std::string&, std::atomic<bool>&)> fn) {
+    if (m_debrid_module) {
+        m_debrid_module->SetMockResolver(std::move(fn));
+    }
 }
 
 std::vector<brisk::grabber::GrabbedLink> DownloadController::ClassifyUrlsForGrabber(

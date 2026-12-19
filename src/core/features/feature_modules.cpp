@@ -47,6 +47,16 @@ std::string RemoteControlFeatureModule::GeneratePairingCode() {
     return m_server->GeneratePairingCode();
 }
 
+bool RemoteControlFeatureModule::RevokeDeviceById(const std::string& device_id, bool persist) {
+    if (!m_server) return false;
+    return m_server->RevokeDeviceById(device_id, persist);
+}
+
+bool RemoteControlFeatureModule::ValidateToken(const std::string& token) const {
+    if (!m_server) return false;
+    return m_server->ValidateToken(token);
+}
+
 Aria2RpcFeatureModule::Aria2RpcFeatureModule(
     DownloadController& controller, uint16_t port, std::string secret, bool enabled)
     : m_controller(controller), m_port(port), m_secret(std::move(secret)), m_enabled(enabled) {}
@@ -140,13 +150,20 @@ bool SpecializedPacksFeatureModule::ParseTaskUrl(std::string_view url, TaskModel
 
 bool DebridFeatureModule::CanHandleUrl(std::string_view url) const noexcept {
     if (!m_enabled || url.empty()) return false;
+    if (url.rfind("magnet:?", 0) == 0) return !m_api_token.empty() || static_cast<bool>(m_mock_resolver);
     std::string s(url);
-    return s.find("real-debrid.com/") != std::string::npos ||
-           s.find("alldebrid.com/") != std::string::npos ||
-           s.find("premiumize.me/") != std::string::npos ||
-           s.find("torbox.app/") != std::string::npos ||
-           s.find("mega-debrid.eu/") != std::string::npos ||
-           (!m_api_token.empty() && s.rfind("magnet:?", 0) == 0);
+    static constexpr const char* kHosterDomains[] = {
+        "real-debrid.com/", "alldebrid.com/", "premiumize.me/", "torbox.app/", "mega-debrid.eu/",
+        "rapidgator.net/", "rg.to/", "1fichier.com/", "nitroflare.com/", "turbobit.net/",
+        "uploaded.net/", "ul.to/", "katfile.com/", "ddownload.com/", "filefactory.com/",
+        "alfafile.net/", "mexashare.com/", "megaup.net/", "mediafire.com/", "gofile.io/",
+        "krakenfiles.com/", "sendspace.com/", "uptobox.com/", "keep2share.cc/", "k2s.cc/",
+        "tezfiles.com/", "hitfile.net/"
+    };
+    for (const char* dom : kHosterDomains) {
+        if (s.find(dom) != std::string::npos) return true;
+    }
+    return false;
 }
 
 bool DebridFeatureModule::ParseTaskUrl(std::string_view url, TaskModel& out_task) const {
@@ -160,9 +177,27 @@ void DebridFeatureModule::ConfigureProvider(int provider_kind, std::string api_t
     m_api_token = std::move(api_token);
 }
 
+std::string DebridFeatureModule::ProviderDisplayName() const {
+    switch (m_provider_kind) {
+        case 0: return "Real-Debrid";
+        case 1: return "AllDebrid";
+        case 2: return "Premiumize";
+        case 3: return "TorBox";
+        case 4: return "Mega-Debrid";
+        default: return "Debrid";
+    }
+}
+
+void DebridFeatureModule::SetMockResolver(MockResolver fn) {
+    m_mock_resolver = std::move(fn);
+}
+
 Result<std::string> DebridFeatureModule::ResolveUrl(
     const std::string& url,
     std::atomic<bool>& cancel_flag) const {
+    if (m_mock_resolver) {
+        return m_mock_resolver(url, cancel_flag);
+    }
     if (m_api_token.empty()) {
         return Result<std::string>::Err("ERR_DEBRID_NO_TOKEN", "Debrid API token not configured");
     }
@@ -179,6 +214,9 @@ Result<std::string> DebridFeatureModule::ResolveUrl(
 Result<std::string> DebridFeatureModule::ResolveMagnet(
     const std::string& magnet_url,
     std::atomic<bool>& cancel_flag) const {
+    if (m_mock_resolver) {
+        return m_mock_resolver(magnet_url, cancel_flag);
+    }
     if (m_api_token.empty()) {
         return Result<std::string>::Err("ERR_DEBRID_NO_TOKEN", "Debrid API token not configured");
     }

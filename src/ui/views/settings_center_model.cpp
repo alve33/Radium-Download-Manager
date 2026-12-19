@@ -295,12 +295,32 @@ Result<void> DesktopView::SetDraftSettingByKey(std::string_view key, std::string
         m_draft_settings.queue_completion_action = std::string(value_str);
     } else if (key == "remote_control_enabled") {
         m_draft_settings.remote_control_enabled = parse_bool(value_str);
+    } else if (key == "remote_control_allow_lan") {
+        m_draft_settings.remote_control_allow_lan = parse_bool(value_str);
+    } else if (key == "remote_control_port") {
+        uint64_t v = 0;
+        if (!parse_u64(value_str, v) || v < 1024 || v > 65535) {
+            return Result<void>::Err("ERR_SETTINGS_PORT", "Port must be between 1024 and 65535");
+        }
+        m_draft_settings.remote_control_port = static_cast<uint16_t>(v);
     } else if (key == "aria2_rpc_enabled") {
         m_draft_settings.aria2_rpc_enabled = parse_bool(value_str);
+    } else if (key == "aria2_rpc_port") {
+        uint64_t v = 0;
+        if (!parse_u64(value_str, v) || v < 1024 || v > 65535) {
+            return Result<void>::Err("ERR_SETTINGS_PORT", "Port must be between 1024 and 65535");
+        }
+        m_draft_settings.aria2_rpc_port = static_cast<uint16_t>(v);
     } else if (key == "aria2_rpc_secret") {
         m_draft_settings.aria2_rpc_secret = std::string(value_str);
     } else if (key == "cnl2_enabled") {
         m_draft_settings.cnl2_enabled = parse_bool(value_str);
+    } else if (key == "cnl2_port") {
+        uint64_t v = 0;
+        if (!parse_u64(value_str, v) || v < 1024 || v > 65535) {
+            return Result<void>::Err("ERR_SETTINGS_PORT", "Port must be between 1024 and 65535");
+        }
+        m_draft_settings.cnl2_port = static_cast<uint16_t>(v);
     } else if (key == "debrid_enabled") {
         m_draft_settings.debrid_enabled = parse_bool(value_str);
     } else if (key == "debrid_provider") {
@@ -422,6 +442,8 @@ Result<void> DesktopView::CycleOrToggleDraftSetting(std::string_view key) {
         m_draft_settings.retry_interval_sec = next;
     } else if (key == "remote_control_enabled") {
         m_draft_settings.remote_control_enabled = !m_draft_settings.remote_control_enabled;
+    } else if (key == "remote_control_allow_lan") {
+        m_draft_settings.remote_control_allow_lan = !m_draft_settings.remote_control_allow_lan;
     } else if (key == "remote_control_port") {
         m_draft_settings.remote_control_port = (m_draft_settings.remote_control_port == 8463) ? 8464 : 8463;
     } else if (key == "aria2_rpc_enabled") {
@@ -708,9 +730,11 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
     add_item(
         "remote_control_allow_lan", SettingsCategory::kBrowserIntegration, "Remote Control Server",
         "Allow LAN Connections (Opt-in)",
-        "Bind Remote Control to all network interfaces so paired devices on your LAN can connect. Pairing/auth stays mandatory.",
+        std::string("Current bind: ") + (s.remote_control_allow_lan ? "0.0.0.0:" : "127.0.0.1:") +
+            std::to_string(s.remote_control_port) +
+            ". Enabling exposes Remote Control to your LAN; pairing/auth stays mandatory. Applies immediately.",
         SettingControlType::kToggleSwitch,
-        s.remote_control_allow_lan ? "Enabled" : "Loopback Only", "Loopback Only",
+        s.remote_control_allow_lan ? "LAN Enabled" : "Loopback Only", "Loopback Only",
         s.remote_control_allow_lan, s.remote_control_allow_lan != saved.remote_control_allow_lan);
     add_item(
         "remote_control_port", SettingsCategory::kBrowserIntegration, "Remote Control Server",
@@ -725,6 +749,12 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
         "Generate a 5-minute pairing code for a new Remote Control client.",
         SettingControlType::kActionButton,
         "Generate Code", "", false, false);
+    add_item(
+        "remote_manage_devices", SettingsCategory::kBrowserIntegration, "Remote Control Server",
+        "Manage / Revoke Paired Devices",
+        "View persisted paired devices and revoke a device token immediately.",
+        SettingControlType::kActionButton,
+        "Manage Devices", "", false, false);
     add_item(
         "aria2_rpc_enabled", SettingsCategory::kBrowserIntegration, "Aria2 JSON-RPC Server",
         "Enable Aria2 JSON-RPC Listener",
@@ -745,6 +775,12 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
         "Set the token:<secret> authentication key required for Aria2 JSON-RPC calls (DPAPI-protected at rest).",
         SettingControlType::kActionButton,
         s.aria2_rpc_secret.empty() ? "Set Secret" : "Update Secret", "", false, false);
+    add_item(
+        "debrid_test_connection", SettingsCategory::kBrowserIntegration, "Debrid Provider",
+        "Test Debrid Connection",
+        "Verify your API key with the selected Debrid provider.",
+        SettingControlType::kActionButton,
+        "Test Connection", "", false, false);
     add_item(
         "clear_host_policies", SettingsCategory::kBrowserIntegration, "Connection Policy",
         "Clear Learned Host Limits",

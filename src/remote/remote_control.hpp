@@ -79,7 +79,7 @@ public:
     std::vector<PairedDevice> ListPairedDevices() const;
     void ImportPairedDevices(const std::vector<PairedDevice>& devices);
     bool RevokeDevice(const std::string& token);
-    bool RevokeDeviceById(const std::string& device_id);
+    bool RevokeDeviceById(const std::string& device_id, bool persist = true);
 
     std::string HandleHttpRequest(
         const std::string& method,

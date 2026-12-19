@@ -11109,15 +11109,33 @@ int main(int argc, char** argv) {
                 return false;
             }
             saved_token = "tok-round2-secret-999";
-            // Debrid production path: AddTask must invoke ResolveUrl and surface ERR_DEBRID_NO_TOKEN
+            // Debrid production path: AddTask must return immediately in kProbing ("Resolving via ...")
+            // and asynchronously transition to kFailed with ERR_DEBRID_NO_TOKEN when no key is set.
             auto s = ctrl.GetSettings();
             s.debrid_enabled = true;
             s.debrid_api_key_encrypted.clear();
             (void)ctrl.UpdateSettings(s);
             radium::TaskModel dt;
-            dt.url = "https://real-debrid.com/d/TEST123";
+            dt.url = "https://rapidgator.net/file/TEST123/sample.zip";
             auto dr = ctrl.AddTask(std::move(dt), false);
-            if (dr.ok() || !dr.error || dr.error->code != "ERR_DEBRID_NO_TOKEN") {
+            if (!dr.ok() || dr.value->state != radium::TaskState::kProbing ||
+                dr.value->status_detail.find("Resolving via") == std::string::npos) {
+                ctrl.Shutdown();
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            const std::string dt_id = dr.value->task_id;
+            bool failed_cleanly = false;
+            for (int i = 0; i < 40; ++i) {
+                auto cur = ctrl.GetTask(dt_id);
+                if (cur.has_value() && cur->state == radium::TaskState::kFailed &&
+                    cur->error_code == "ERR_DEBRID_NO_TOKEN") {
+                    failed_cleanly = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            if (!failed_cleanly) {
                 ctrl.Shutdown();
                 std::filesystem::remove_all(tmp_dir, ec);
                 return false;
@@ -11144,6 +11162,184 @@ int main(int argc, char** argv) {
             std::filesystem::remove_all(tmp_dir, ec);
             return found && revoked_ok && gone;
         }
+    });
+    run(107, "TestSprintAGuardRoundTripAndHandlerCoverage", []() -> bool {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_sprint_a_guards";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+
+        // 1. Settings round-trip guard across restart (would have caught the LAN deserialization bug!)
+        {
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir / "downloads";
+            cfg.temp_root_dir = tmp_dir / "temp";
+            radium::DownloadController ctrl(cfg);
+            if (!ctrl.Initialize().ok()) return false;
+            auto s = ctrl.GetSettings();
+            s.remote_control_enabled = true;
+            s.remote_control_allow_lan = true;
+            s.remote_control_port = 18464;
+            s.aria2_rpc_enabled = true;
+            s.aria2_rpc_port = 16801;
+            s.cnl2_enabled = true;
+            s.cnl2_port = 19667;
+            s.debrid_enabled = true;
+            s.debrid_provider = 2;
+            if (!ctrl.UpdateSettings(s).ok()) {
+                ctrl.Shutdown();
+                return false;
+            }
+            ctrl.Shutdown();
+        }
+        {
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir / "downloads";
+            cfg.temp_root_dir = tmp_dir / "temp";
+            radium::DownloadController ctrl(cfg);
+            if (!ctrl.Initialize().ok()) return false;
+            const auto loaded = ctrl.GetSettings();
+            const bool rt_ok =
+                loaded.remote_control_enabled == true &&
+                loaded.remote_control_allow_lan == true &&
+                loaded.remote_control_port == 18464 &&
+                loaded.aria2_rpc_enabled == true &&
+                loaded.aria2_rpc_port == 16801 &&
+                loaded.cnl2_enabled == true &&
+                loaded.cnl2_port == 19667 &&
+                loaded.debrid_enabled == true &&
+                loaded.debrid_provider == 2;
+            if (!rt_ok) {
+                ctrl.Shutdown();
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+
+            // 2. Settings handler coverage guard for all integration toggles & steppers
+            radium::ui::DesktopView view(ctrl);
+            const char* required_keys[] = {
+                "remote_control_enabled", "remote_control_allow_lan", "remote_control_port",
+                "aria2_rpc_enabled", "aria2_rpc_port",
+                "cnl2_enabled", "cnl2_port",
+                "debrid_enabled", "debrid_provider"
+            };
+            for (const char* k : required_keys) {
+                const auto before = view.GetDraftSettings();
+                if (!view.CycleOrToggleDraftSetting(k).ok()) {
+                    ctrl.Shutdown();
+                    std::filesystem::remove_all(tmp_dir, ec);
+                    return false;
+                }
+                if (view.GetDraftSettings() == before) {
+                    ctrl.Shutdown();
+                    std::filesystem::remove_all(tmp_dir, ec);
+                    return false;
+                }
+            }
+            if (!view.SetDraftSettingByKey("remote_control_allow_lan", "true").ok() ||
+                !view.GetDraftSettings().remote_control_allow_lan) {
+                ctrl.Shutdown();
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            ctrl.Shutdown();
+        }
+        std::filesystem::remove_all(tmp_dir, ec);
+        return true;
+    });
+    run(108, "TestSprintAAsyncDebridAndLiveRevoke", []() -> bool {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_sprint_a_debrid";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+
+        radium::ControllerConfig cfg;
+        cfg.state_db_path = tmp_dir / "state.db";
+        cfg.default_download_dir = tmp_dir / "downloads";
+        cfg.temp_root_dir = tmp_dir / "temp";
+        radium::DownloadController ctrl(cfg);
+        if (!ctrl.Initialize().ok()) return false;
+
+        // 1. Live revoke immediately invalidates token on running server
+        auto s = ctrl.GetSettings();
+        s.remote_control_enabled = true;
+        s.remote_control_port = 18465;
+        s.debrid_enabled = true;
+        (void)ctrl.UpdateSettings(s);
+        const std::string tok = "tok-live-revoke-test-1234";
+        (void)ctrl.PersistPairedDevice("Phone", tok, 1700000001);
+        // Restart server so it imports the persisted device
+        s.remote_control_port = 18466;
+        (void)ctrl.UpdateSettings(s);
+        if (!ctrl.ValidateRemoteToken(tok)) {
+            ctrl.Shutdown();
+            std::filesystem::remove_all(tmp_dir, ec);
+            return false;
+        }
+        const std::string dev_id = radium::CryptoUtils::ComputeBufferSha256Hex(tok);
+        if (!ctrl.DeletePairedDeviceById(dev_id).ok() || ctrl.ValidateRemoteToken(tok)) {
+            ctrl.Shutdown();
+            std::filesystem::remove_all(tmp_dir, ec);
+            return false;
+        }
+
+        // 2. Async Debrid resolution with delayed mock: AddTask must return BEFORE mock finishes
+        std::atomic<bool> mock_finished{false};
+        ctrl.SetDebridMockResolver([&mock_finished](const std::string& url, std::atomic<bool>&) -> radium::Result<std::string> {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            mock_finished.store(true);
+            if (url.find("badkey") != std::string::npos) {
+                return radium::Result<std::string>::Err("ERR_DEBRID_AUTH", "Invalid API key");
+            }
+            return radium::Result<std::string>::Ok("https://direct.example.com/resolved_file.bin");
+        });
+
+        radium::TaskModel ok_task;
+        ok_task.url = "https://rapidgator.net/file/OK123/archive.zip";
+        auto r1 = ctrl.AddTask(std::move(ok_task), false);
+        const bool returned_before_mock = !mock_finished.load();
+        if (!r1.ok() || !returned_before_mock || r1.value->state != radium::TaskState::kProbing) {
+            ctrl.Shutdown();
+            std::filesystem::remove_all(tmp_dir, ec);
+            return false;
+        }
+        bool resolved_ok = false;
+        for (int i = 0; i < 40; ++i) {
+            auto cur = ctrl.GetTask(r1.value->task_id);
+            if (cur.has_value() && cur->url == "https://direct.example.com/resolved_file.bin" &&
+                cur->page_url == "https://rapidgator.net/file/OK123/archive.zip") {
+                resolved_ok = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+
+        // 3. Bad key surfaces error state on the task
+        radium::TaskModel bad_task;
+        bad_task.url = "https://1fichier.com/?badkey123";
+        auto r2 = ctrl.AddTask(std::move(bad_task), false);
+        bool bad_ok = false;
+        for (int i = 0; i < 40; ++i) {
+            auto cur = ctrl.GetTask(r2.value->task_id);
+            if (cur.has_value() && cur->state == radium::TaskState::kFailed &&
+                cur->error_code == "ERR_DEBRID_AUTH") {
+                bad_ok = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+
+        // 4. Unsupported hoster is NOT matched by Debrid
+        radium::TaskModel norm_task;
+        norm_task.url = "https://unrelated-normal-site.org/file.iso";
+        auto r3 = ctrl.AddTask(std::move(norm_task), false);
+        const bool norm_ok = (r3.ok() && r3.value->state == radium::TaskState::kPaused);
+
+        ctrl.Shutdown();
+        std::filesystem::remove_all(tmp_dir, ec);
+        return resolved_ok && bad_ok && norm_ok;
     });
 
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
