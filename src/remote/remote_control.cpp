@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "remote/lan_send_to.hpp"
 #include "remote/remote_control.hpp"
 #include "common/crypto_utils.hpp"
 #include "common/json_mini.hpp"
@@ -668,6 +669,20 @@ std::string RemoteControlServer::HandleHttpRequest(
         json::Object res;
         res["tasks"] = json::Value(std::move(arr));
         return json::Value(std::move(res)).dump();
+    }
+    if (method == "POST" && path == "/api/v1/handoff") {
+        auto hp = lan::ParseAndVerifyHandoffRequest(body, "");
+        if (!hp.has_value()) {
+            out_status = 400;
+            return R"({"error":"Invalid handoff payload or disallowed URL scheme"})";
+        }
+        TaskModel t;
+        t.url = hp->url;
+        if (!hp->file_name.empty()) t.file_name = hp->file_name;
+        if (!hp->referrer.empty()) t.headers["Referer"] = hp->referrer;
+        auto r = m_controller.AddTask(std::move(t), true);
+        out_status = r.ok() ? 200 : 400;
+        return r.ok() ? TaskToJson(*r.value).dump() : R"({"error":"AddTask failed"})";
     }
     if (method == "POST" && path == "/api/add") {
         auto j = json::Parse(body);

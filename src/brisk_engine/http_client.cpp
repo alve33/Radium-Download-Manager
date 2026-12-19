@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "brisk_engine/doh_resolver.hpp"
 #include "brisk_engine/http_client.hpp"
 #include "brisk_engine/network_route_policy.hpp"
 #include "brisk_engine/http_integrity_helpers.hpp"
@@ -2496,11 +2497,16 @@ Result<std::vector<std::string>> HttpClient::ResolveHostViaDoH(
             "ERR_DOH_UNSAFE_ENDPOINT",
             "DoH endpoint must be a public HTTPS URL");
     }
+    static doh::DohCache s_doh_cache;
+    const std::string cache_key = doh_url + "|" + host;
+    if (auto cached = s_doh_cache.Lookup(cache_key)) {
+        return Result<std::vector<std::string>>::Ok(*cached);
+    }
     std::vector<std::string> merged;
+    uint32_t min_ttl = 300;
     std::atomic<bool> cancel_flag{false};
     for (const char* qtype : {"AAAA", "A"}) {
-        std::string query_url = doh_url + (doh_url.find('?') == std::string::npos ? "?" : "&") +
-                                "name=" + host + "&type=" + qtype;
+        std::string query_url = doh::BuildDohQueryUrl(doh_url, host, qtype);
         std::string body;
         std::map<std::string, std::string> hdrs{{"Accept", "application/dns-json"}};
         auto res = PerformGet(
@@ -2512,13 +2518,18 @@ Result<std::vector<std::string>> HttpClient::ResolveHostViaDoH(
                 return true;
             });
         if (res.ok()) {
-            auto ips = ParseDohJsonAnswerIps(body);
-            merged.insert(merged.end(), ips.begin(), ips.end());
+            auto [ips, ttl] = doh::ParseDohJsonAnswer(body);
+            if (!ips.empty()) {
+                min_ttl = std::min(min_ttl, ttl);
+                merged.insert(merged.end(), ips.begin(), ips.end());
+            }
         }
     }
     if (merged.empty()) {
         return Result<std::vector<std::string>>::Err("ERR_DOH_NO_RECORDS", "No public A/AAAA records returned by DoH");
     }
+    doh::DohConfig cache_cfg;
+    s_doh_cache.Store(cache_key, merged, min_ttl, cache_cfg);
     return Result<std::vector<std::string>>::Ok(std::move(merged));
 }
 

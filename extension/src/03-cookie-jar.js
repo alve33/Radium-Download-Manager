@@ -1,7 +1,32 @@
-async function collectCookiesForDownload(targetUrl, referrerUrl = "", originalUrl = "") {
+const ACCOUNT_LOCK_SITES = new Set([
+  "instagram.com", "threads.net", "facebook.com", "linkedin.com",
+  "hotstar.com", "jiocinema.com", "netflix.com", "primevideo.com"
+]);
+
+function isAccountLockSite(hostname) {
+  const h = String(hostname || "").toLowerCase();
+  for (const site of ACCOUNT_LOCK_SITES) {
+    if (h === site || h.endsWith("." + site)) return true;
+  }
+  return false;
+}
+
+function sameSchemeAndHost(a, b) {
+  if (!a || !b) return false;
+  try {
+    const ua = new URL(a);
+    const ub = new URL(b);
+    return ua.protocol === ub.protocol && ua.hostname.toLowerCase() === ub.hostname.toLowerCase();
+  } catch (_) {
+    return false;
+  }
+}
+
+async function collectCookiesForDownload(targetUrl, referrerUrl = "", originalUrl = "", options = {}) {
   const cookieMap = new Map();
   const urlsToQuery = [];
-  const domainsToQuery = new Set();
+  const opts = (options && typeof options === "object") ? options : {};
+  const storeFilter = opts.storeId ? { storeId: opts.storeId } : (opts.incognito ? { storeId: "1" } : {});
 
   const MULTI_LABEL_SUFFIXES = new Set([
     "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
@@ -19,15 +44,21 @@ async function collectCookiesForDownload(targetUrl, referrerUrl = "", originalUr
   ]);
 
   let targetBaseDomain = "";
+  let targetHostname = "";
   try {
-    const th = new URL(targetUrl).hostname.toLowerCase();
-    const tparts = th.split(".");
+    targetHostname = new URL(targetUrl).hostname.toLowerCase();
+    const tparts = targetHostname.split(".");
     if (tparts.length >= 3 && MULTI_LABEL_SUFFIXES.has(tparts.slice(-2).join("."))) {
       targetBaseDomain = tparts.slice(-3).join(".");
     } else {
-      targetBaseDomain = tparts.length >= 2 ? tparts.slice(-2).join(".") : th;
+      targetBaseDomain = tparts.length >= 2 ? tparts.slice(-2).join(".") : targetHostname;
     }
   } catch (_) {}
+
+  // Prism defense-in-depth: never attach cookies on speculative probes for account-lock sites
+  if (opts.isSpeculativeProbe && isAccountLockSite(targetHostname)) {
+    return "";
+  }
 
   const sameSiteDomain = (u) => {
     if (!targetBaseDomain || !u) return false;
@@ -51,6 +82,14 @@ async function collectCookiesForDownload(targetUrl, referrerUrl = "", originalUr
   if (originalUrl && originalUrl !== targetUrl && sameSiteDomain(originalUrl)) addTarget(originalUrl);
   if (referrerUrl && referrerUrl !== targetUrl && sameSiteDomain(referrerUrl)) addTarget(referrerUrl);
 
+  const allowStrict = sameSchemeAndHost(targetUrl, referrerUrl) || sameSchemeAndHost(targetUrl, originalUrl);
+  const topLevelSiteMatches = (partitionKey) => {
+    if (!partitionKey || !partitionKey.topLevelSite) return true;
+    const tls = partitionKey.topLevelSite;
+    return sameSchemeAndHost(tls, referrerUrl) || sameSchemeAndHost(tls, originalUrl) || sameSchemeAndHost(tls, targetUrl);
+  };
+  const nowSec = Math.floor(Date.now() / 1000);
+
   if (typeof chrome !== "undefined" && chrome.cookies && typeof chrome.cookies.getAll === "function") {
     const queryCookies = (details) => new Promise((resolve) => {
       let settled = false;
@@ -69,16 +108,23 @@ async function collectCookiesForDownload(targetUrl, referrerUrl = "", originalUr
 
     const queryTasks = [];
     for (const u of urlsToQuery) {
-      queryTasks.push(queryCookies({ url: u }));
-      // Chromium 110+ CHIPS / Partitioned cookies require partitionKey: {} (matches FDM CookieManager)
-      queryTasks.push(queryCookies({ url: u, partitionKey: {} }));
+      queryTasks.push(queryCookies(Object.assign({ url: u }, storeFilter)));
+      // Chromium 110+ CHIPS / Partitioned cookies require partitionKey: {} (matches Mister & FDM)
+      queryTasks.push(queryCookies(Object.assign({ url: u, partitionKey: {} }, storeFilter)));
     }
     try {
       const results = await Promise.all(queryTasks);
       for (const list of results) {
         if (Array.isArray(list)) {
           for (const c of list) {
-            if (c && c.name && !cookieMap.has(c.name)) {
+            if (!c || !c.name) continue;
+            // Skip expired cookies
+            if (typeof c.expirationDate === "number" && c.expirationDate > 0 && c.expirationDate < nowSec) continue;
+            // Prism SameSite=Strict discipline: do not add Strict cookies on cross-site/unknown initiator
+            if (String(c.sameSite || "").toLowerCase() === "strict" && !allowStrict) continue;
+            // Mister CHIPS partition scoping: only include partitioned cookies matching page topLevelSite
+            if (c.partitionKey && !topLevelSiteMatches(c.partitionKey)) continue;
+            if (!cookieMap.has(c.name)) {
               cookieMap.set(c.name, c.value);
             }
           }
@@ -96,26 +142,33 @@ function findRecentRequestHeadersForUrl(url) {
     const norm = normalizeCorrelationUrl(url);
     let targetOrigin = "";
     try { targetOrigin = new URL(url).origin; } catch (_) {}
+    let bestMeta = null;
+    let bestSourceUrl = "";
     for (const meta of G.requestMetaMap.values()) {
       if (meta && meta.headers) {
         const curNorm = meta.currentUrl ? normalizeCorrelationUrl(meta.currentUrl) : "";
         const initNorm = meta.initialUrl ? normalizeCorrelationUrl(meta.initialUrl) : "";
         if (curNorm === norm || initNorm === norm) {
-          const cloned = Object.assign({}, meta.headers);
-          const sourceUrl = (curNorm === norm ? meta.currentUrl : meta.initialUrl) || "";
-          let sourceOrigin = "";
-          try { sourceOrigin = new URL(sourceUrl).origin; } catch (_) {}
-          if (targetOrigin && sourceOrigin && targetOrigin !== sourceOrigin) {
-            for (const k of Object.keys(cloned)) {
-              const kl = k.toLowerCase();
-              if (kl === "cookie" || kl === "authorization" || kl === "proxy-authorization") {
-                delete cloned[k];
-              }
-            }
+          if (!bestMeta || (meta.timestamp || 0) >= (bestMeta.timestamp || 0)) {
+            bestMeta = meta;
+            bestSourceUrl = (curNorm === norm ? meta.currentUrl : meta.initialUrl) || "";
           }
-          return cloned;
         }
       }
+    }
+    if (bestMeta && bestMeta.headers) {
+      const cloned = Object.assign({}, bestMeta.headers);
+      let sourceOrigin = "";
+      try { sourceOrigin = new URL(bestSourceUrl).origin; } catch (_) {}
+      if (targetOrigin && sourceOrigin && targetOrigin !== sourceOrigin) {
+        for (const k of Object.keys(cloned)) {
+          const kl = k.toLowerCase();
+          if (kl === "cookie" || kl === "authorization" || kl === "proxy-authorization") {
+            delete cloned[k];
+          }
+        }
+      }
+      return cloned;
     }
   } catch (_) {}
   return {};

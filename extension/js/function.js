@@ -199,21 +199,6 @@ function sanitizeFilename(filename, fallback = "download") {
   return clean || fallback;
 }
 
-function isServiceWorkerVirtualDownloadUrl(url) {
-  if (!url || typeof url !== "string") return false;
-  try {
-    const u = new URL(url);
-    const host = u.hostname.toLowerCase();
-    // Telegram Web K/A/Z Service Worker virtual download streams (e.g. https://web.telegram.org/k/d/1396588045)
-    // only exist inside the browser's Service Worker and cannot be fetched externally over HTTP.
-    if ((host === "web.telegram.org" || host.endsWith(".telegram.org")) &&
-        /^\/[akz]\/d\/[^/]+/i.test(u.pathname)) {
-      return true;
-    }
-  } catch (_) {}
-  return false;
-}
-
 function isDownloadEligible(params = {}) {
   const {
     url = "",
@@ -256,11 +241,6 @@ function isDownloadEligible(params = {}) {
   // 2. Exclude disabled/blocked hostnames
   if (isSiteDisabled(tabUrl || targetUrl)) {
     return { eligible: false, reason: "SITE_EXCLUDED" };
-  }
-
-  // 2b. Exclude browser Service Worker virtual download endpoints that only exist in-browser
-  if (isServiceWorkerVirtualDownloadUrl(targetUrl)) {
-    return { eligible: false, reason: "SERVICE_WORKER_VIRTUAL_URL" };
   }
 
   const queryFilename = extractFilenameFromUrlQuery(targetUrl);
@@ -1623,7 +1603,6 @@ var exportedFns = {
   isBlobOrDataUrl,
   classifyDownloadMechanism,
   sanitizeFilename,
-  isServiceWorkerVirtualDownloadUrl,
   isDownloadEligible
 };
 

@@ -2,6 +2,7 @@
 // Radium Download Manager — BitTorrent Engine Coordinator (libtorrent-rasterbar)
 // Supports BEP 52 v2 & hybrid torrents, uTP, MSE/PE encryption, PEX, LSD, UPnP/NAT-PMP,
 // IPv6, Web Seeds, persistent DHT, bounded file_pool_size, fast-resume, and IP blocklist filtering.
+#include "engine_torrent/torrent_controls.hpp"
 #include "engine_torrent/torrent_engine.hpp"
 #include "platform/windows_integrations.hpp"
 
@@ -913,11 +914,24 @@ Result<void> TorrentEngine::AddTrackersToTask(const std::string& task_id, const 
     if (!handle.is_valid()) {
         return Result<void>::Err("ERR_TASK_NOT_FOUND", "Torrent task is not actively downloading or seeding: " + task_id);
     }
+    const auto normalized = torrent::NormalizeTrackerList(new_trackers);
     int tier = static_cast<int>(handle.trackers().size());
-    for (const auto& tr : new_trackers) {
+    for (const auto& tr : normalized) {
         lt::announce_entry ae(tr);
         ae.tier = static_cast<std::uint8_t>(std::min(tier++, 255));
         handle.add_tracker(ae);
+    }
+    return Result<void>::Ok();
+}
+
+Result<void> TorrentEngine::AddWebSeedsToTask(const std::string& task_id, const std::vector<std::string>& web_seeds) {
+    auto handle = LibtorrentSessionManager::Instance().FindHandle(task_id);
+    if (!handle.is_valid()) {
+        return Result<void>::Err("ERR_TASK_NOT_FOUND", "Torrent task is not actively downloading or seeding: " + task_id);
+    }
+    const auto normalized = torrent::NormalizeWebSeeds(web_seeds);
+    for (const auto& ws : normalized) {
+        handle.add_url_seed(ws);
     }
     return Result<void>::Ok();
 }

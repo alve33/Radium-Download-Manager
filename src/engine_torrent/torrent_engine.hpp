@@ -98,6 +98,7 @@ public:
 
     // Swarm inspection and dynamic control
     static Result<void> AddTrackersToTask(const std::string& task_id, const std::vector<std::string>& new_trackers);
+    static Result<void> AddWebSeedsToTask(const std::string& task_id, const std::vector<std::string>& web_seeds);
     static Result<TorrentSwarmDetails> GetSwarmDetails(const std::string& task_id);
     static Result<void> SetSequentialMode(const std::string& task_id, bool enable);
     static void SetGlobalUploadLimitBps(int64_t bps);

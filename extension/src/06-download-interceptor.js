@@ -10,6 +10,13 @@ async function onDownloadCreatedHandler(
     return { intercepted: false, reason: "INVALID_DOWNLOAD_ITEM" };
   }
 
+  // Ensure SW-restarted correlation maps are restored before evaluating interception
+  if (typeof ensureSessionRestored === "function") {
+    try { await ensureSessionRestored(); } catch (_) {}
+  }
+
+  const isIncognito = Boolean(downloadItem.incognito);
+
   const rec = downloadStateMachine.getOrCreateRecord(downloadItem.id, downloadItem);
   if (typeof suggestCallback === "function") {
     rec.suggestCallback = suggestCallback;
@@ -108,6 +115,7 @@ async function onDownloadCreatedHandler(
   let effectiveTabId = downloadItem.tabId || (netMeta && netMeta.tabId) || rec.tabId || 0;
 
   const clickedInfo = findCorrelatedClick(effectiveTabId, downloadItem);
+  if (clickedInfo) rec.clickedInfo = clickedInfo;
   if (effectiveTabId <= 0 && clickedInfo && clickedInfo.tabId > 0) {
     effectiveTabId = clickedInfo.tabId;
   }
@@ -339,6 +347,11 @@ async function onDownloadCreatedHandler(
         result = await transferBlobToRadium(effectiveTabId, targetUrl, cleanFilename, mime, rec.correlationId, customTransport);
       } else {
         const postInfo = consumeCapturedPostBody(targetUrl) || consumeCapturedPostBody(rec.originalUrl);
+        const deadlineMargin = (typeof CAPTURE_DEADLINE_MARGIN_MS === "number") ? CAPTURE_DEADLINE_MARGIN_MS : 2000;
+        const rpcTimeout = (typeof RPC_TIMEOUT_MS === "number") ? RPC_TIMEOUT_MS : 20000;
+        const clickTs = (rec.clickedInfo && (rec.clickedInfo.time || rec.clickedInfo.clickTime))
+          ? (rec.clickedInfo.time || rec.clickedInfo.clickTime)
+          : Date.now();
         const offerPayload = {
           url: targetUrl,
           originalUrl: rec.originalUrl,
@@ -347,8 +360,11 @@ async function onDownloadCreatedHandler(
           mime,
           tabUrl: pageReferrer,
           bypassModifier: false,
+          private: isIncognito,
+          incognito: isIncognito,
           correlationId: rec.correlationId,
-          clientClickTime: (rec.clickedInfo && rec.clickedInfo.clickTime) ? rec.clickedInfo.clickTime : Date.now(),
+          clientClickTime: clickTs,
+          deadline: Date.now() + Math.max(3000, rpcTimeout - deadlineMargin),
           headers,
           autoStart: false // Browser intercepted downloads must NEVER start transferring silently!
         };
@@ -422,7 +438,7 @@ async function onDownloadCreatedHandler(
         });
 
         // Cancel browser download shelf cleanly.
-        // Cancel browser download shelf cleanly without activating browser shelf.
+        // Suppress browser download shelf activation on accepted handoff; browser copy is cancelled next.
         rec.suggestCallback = null;
 
         if (cancelBrowserDownloadFn) {
@@ -479,9 +495,11 @@ async function onDownloadCreatedHandler(
       return { intercepted: false, fallbackToBrowser: true, reason: (result && result.reason) || "DECLINED_BY_DESKTOP", mechanism: rec.mechanism, correlationId: rec.correlationId };
 
     } catch (err) {
-      // Radium unreachable or RPC error: resume native browser download safely
-      rec.state = "BROWSER_FALLBACK";
-      logPipelineStage(rec.correlationId, "FALLBACK", {
+      // FluxDown delivery-uncertainty invariant: if the request may already have reached
+      // the desktop app (timeout/lost response), do NOT auto-resume a duplicate browser copy.
+      const isUncertain = Boolean(err && err.deliveryUncertain && !err.deliveryNotSent);
+      rec.state = isUncertain ? "DELIVERY_UNCERTAIN" : "BROWSER_FALLBACK";
+      logPipelineStage(rec.correlationId, isUncertain ? "DELIVERY_UNCERTAIN" : "FALLBACK", {
         downloadId: rec.downloadId,
         error: err ? err.message : String(err),
         mechanism: rec.mechanism
@@ -490,19 +508,33 @@ async function onDownloadCreatedHandler(
         downloadId: rec.downloadId,
         error: err ? err.message : String(err),
         mechanism: rec.mechanism,
+        deliveryUncertain: isUncertain,
         stage: "STAGE_FAILURE_RECOVERY"
       });
-      logPipelineStage(rec.correlationId, "DOWNLOAD_FALLBACK_TO_BROWSER", {
-        downloadId: rec.downloadId,
-        error: err ? err.message : String(err),
-        mechanism: rec.mechanism,
-        stage: "STAGE_FAILURE_RECOVERY"
-      });
-      invokeSuggest({ filename: cleanFilename });
-      if (!customTransport && typeof chrome !== "undefined" && chrome.downloads && typeof chrome.downloads.resume === "function" && downloadItem.id !== undefined) {
-        try { chrome.downloads.resume(downloadItem.id, () => { if (chrome.runtime) void chrome.runtime.lastError; }); } catch (_) {}
+      if (!isUncertain) {
+        logPipelineStage(rec.correlationId, "DOWNLOAD_FALLBACK_TO_BROWSER", {
+          downloadId: rec.downloadId,
+          error: err ? err.message : String(err),
+          mechanism: rec.mechanism,
+          stage: "STAGE_FAILURE_RECOVERY"
+        });
+        invokeSuggest({ filename: cleanFilename });
+        if (!customTransport && typeof chrome !== "undefined" && chrome.downloads && typeof chrome.downloads.resume === "function" && downloadItem.id !== undefined) {
+          try { chrome.downloads.resume(downloadItem.id, () => { if (chrome.runtime) void chrome.runtime.lastError; }); } catch (_) {}
+        }
+        return { intercepted: false, fallbackToBrowser: true, error: err ? err.message : String(err), correlationId: rec.correlationId };
       }
-      return { intercepted: false, fallbackToBrowser: true, error: err ? err.message : String(err), correlationId: rec.correlationId };
+      if (typeof chrome !== "undefined" && chrome.notifications && typeof chrome.notifications.create === "function") {
+        try {
+          chrome.notifications.create({
+            type: "basic",
+            iconUrl: "icon/icon-48.png",
+            title: "Radium Download Manager",
+            message: `Delivery status unclear for ${cleanFilename || "download"}. Check Radium before retrying.`
+          });
+        } catch (_) {}
+      }
+      return { intercepted: false, deliveryUncertain: true, fallbackToBrowser: false, error: err ? err.message : String(err), correlationId: rec.correlationId };
     } finally {
       downloadStateMachine.inFlightOffers.delete(rec.downloadId);
     }
@@ -760,9 +792,15 @@ async function submitMediaCandidateToRadium(candidate, options = {}, customTrans
         candidate.handoffStatus = "Browser Fallback";
         return { accepted: false, fallbackToBrowser: true, url: candidate.url };
       } else if (typeof chrome !== "undefined" && chrome.downloads && chrome.downloads.download) {
+        // Mark URL as bypassed before fallback download so onDeterminingFilename never re-intercepts it
         try {
-          Promise.resolve(chrome.downloads.download({ url: candidate.url }, () => {
+          if (G.bypassUrls instanceof Set) G.bypassUrls.add(candidate.url);
+          if (G.bypassUrls instanceof Map) G.bypassUrls.set(candidate.url, Date.now());
+          Promise.resolve(chrome.downloads.download({ url: candidate.url }, (dlId) => {
             if (chrome.runtime) void chrome.runtime.lastError;
+            if (typeof dlId === "number" && G.bypassDownloadIds instanceof Set) {
+              G.bypassDownloadIds.add(dlId);
+            }
           })).catch(() => {});
         } catch (_) {}
         candidate.handoffStatus = "Browser Fallback";

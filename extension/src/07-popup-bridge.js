@@ -483,11 +483,23 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
         if (acceptedTaskId) {
           sendNativeRpc("download.abortChunkedTransfer", { taskId: acceptedTaskId }).catch(() => {});
         }
+        const errMsg = err ? err.message : String(err);
+        // Notify user if transfer failed after initial ack so failure is never silent
+        if (responseSent && typeof chrome !== "undefined" && chrome.notifications && typeof chrome.notifications.create === "function") {
+          try {
+            chrome.notifications.create({
+              type: "basic",
+              iconUrl: "icon/icon-48.png",
+              title: "Radium Download Manager",
+              message: `Blob transfer failed for ${filename || "file"}: ${errMsg}`
+            });
+          } catch (_) {}
+        }
         logPipelineStage(correlationId, "BLOB_DIRECT_INTERCEPTION_FAILED", {
-          error: err ? err.message : String(err),
+          error: errMsg,
           fallbackToBrowser: !responseSent
         });
-        replyOnce({ success: false, fallbackToBrowser: true, error: err ? err.message : String(err) });
+        replyOnce({ success: false, fallbackToBrowser: true, error: errMsg });
       }
     })();
     return true;
@@ -846,8 +858,20 @@ function capturePostBodyFromRequest(details) {
         }
       }
       if (typeof TextDecoder === "function") {
-        post = new TextDecoder("utf-8", { fatal: false }).decode(merged);
-        postType = "application/octet-stream";
+        // Mister POST discipline: fatal UTF-8 decode prevents corrupting binary uploads;
+        // leave multipart/binary POST downloads to the browser.
+        try {
+          post = new TextDecoder("utf-8", { fatal: true }).decode(merged);
+        } catch (_) {
+          return;
+        }
+        const reqHdrs = (details.requestId && G.requestHeadersMap) ? (G.requestHeadersMap.get(details.requestId) || {}) : {};
+        const ctKey = Object.keys(reqHdrs).find(k => k.toLowerCase() === "content-type");
+        const detectedCt = ctKey ? String(reqHdrs[ctKey] || "") : "";
+        if (/^multipart\//i.test(detectedCt)) {
+          return;
+        }
+        postType = detectedCt || "application/octet-stream";
       }
     }
   }
@@ -1038,7 +1062,20 @@ if (typeof chrome !== "undefined") {
         payload.post = postInfo.post;
         payload.postType = postInfo.postType;
       }
-      sendNativeRpc("download.offer", payload).catch(() => {});
+      sendNativeRpc("download.offer", payload).catch((err) => {
+        if (typeof chrome !== "undefined" && chrome.notifications && typeof chrome.notifications.create === "function") {
+          try {
+            chrome.notifications.create({
+              type: "basic",
+              iconUrl: "icon/icon-48.png",
+              title: "Radium Download Manager",
+              message: (err && err.deliveryUncertain)
+                ? "Download delivery uncertain. Check Radium before retrying."
+                : "Could not reach Radium Desktop. Ensure it is running."
+            });
+          } catch (_) {}
+        }
+      });
     });
   }
 
@@ -1062,6 +1099,15 @@ if (typeof chrome !== "undefined") {
     if (chrome.downloads.onCreated) {
       chrome.downloads.onCreated.addListener((downloadItem) => {
         onDownloadCreatedHandler(downloadItem, null, null, null, "created").catch(() => {});
+      });
+    }
+    if (chrome.downloads.onChanged) {
+      chrome.downloads.onChanged.addListener((delta) => {
+        if (delta && delta.state && (delta.state.current === "complete" || delta.state.current === "interrupted")) {
+          if (downloadStateMachine && typeof downloadStateMachine.removeRecord === "function") {
+            downloadStateMachine.removeRecord(delta.id);
+          }
+        }
       });
     }
   }

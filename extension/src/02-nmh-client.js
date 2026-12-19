@@ -35,15 +35,42 @@ function getNativePortRecord(hostName) {
   return record;
 }
 
-const RPC_TIMEOUT_MS = 25000;
+const RPC_TIMEOUT_MS = 20000;
+const CAPTURE_DEADLINE_MARGIN_MS = 2000;
+const HOST_MISSING_BACKOFF_MS = 5000;
+const hostMissingUntilByName = new Map();
+
+function isDefiniteNotSentError(msg) {
+  const m = String(msg || "").toLowerCase();
+  return (
+    m.includes("specified native messaging host not found") ||
+    m.includes("access to the specified native messaging host is forbidden") ||
+    m.includes("native messaging host has exited") ||
+    m.includes("native messaging runtime unavailable") ||
+    m.includes("disconnected port")
+  );
+}
 
 function sendNativePortRequest(hostName, payload) {
+  const until = hostMissingUntilByName.get(hostName) || 0;
+  if (until > Date.now()) {
+    const err = new Error(`Native host ${hostName} in missing backoff cooldown`);
+    err.deliveryNotSent = true;
+    return Promise.reject(err);
+  }
   const record = getNativePortRecord(hostName);
   const requestId = String(payload.id);
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       record.pending.delete(requestId);
-      reject(new Error(`Native Messaging RPC timed out after ${RPC_TIMEOUT_MS}ms`));
+      // Reset hung port to prevent head-of-line blocking on subsequent calls
+      record.connected = false;
+      if (nativePortRecords.get(hostName) === record) nativePortRecords.delete(hostName);
+      try { record.port.disconnect(); } catch (_) {}
+      const timeoutErr = new Error(`Native Messaging RPC timed out after ${RPC_TIMEOUT_MS}ms`);
+      // Message was already posted to the port; delivery outcome is uncertain
+      timeoutErr.deliveryUncertain = true;
+      reject(timeoutErr);
     }, RPC_TIMEOUT_MS);
     record.pending.set(requestId, { resolve, reject, timer });
     try {
@@ -51,6 +78,7 @@ function sendNativePortRequest(hostName, payload) {
     } catch (error) {
       clearTimeout(timer);
       record.pending.delete(requestId);
+      if (error && typeof error === "object") error.deliveryNotSent = true;
       reject(error);
     }
   });
@@ -63,10 +91,13 @@ const PASSIVE_DOWNLOAD_REQUEST_TYPES = new Set([
 async function refreshNativeCaptureSettings(force = false) {
   if (!force && Date.now() - captureSettingsUpdatedAt < 30000) return;
   if (captureSettingsPromise) return captureSettingsPromise;
-  captureSettingsPromise = sendNativeRpc("system.handshake", { protocolVersion: "1.0" })
+  captureSettingsPromise = sendNativeRpc("system.handshake", { protocolVersion: "1.0", noLaunch: true })
     .then((settings) => {
       const minBytes = Number(settings && settings.minCaptureSizeBytes);
       if (Number.isFinite(minBytes) && minBytes >= 0) G.minFileSizeBytes = minBytes;
+      if (settings && typeof settings.captureEnabled === "boolean") {
+        G.enableCapture = settings.captureEnabled;
+      }
       captureSettingsUpdatedAt = Date.now();
     })
     .catch(() => {})
@@ -422,13 +453,16 @@ async function sendNativeRpc(method, params = {}, customTransport = null) {
   if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.connectNative) {
     const hostsToTry = [G.nativeHostName, ...(G.fallbackNativeHostNames || [])];
     const callingExtId = (chrome.runtime && chrome.runtime.id) ? chrome.runtime.id : "unknown";
+    const isIdempotentRead = (method === "system.handshake" || method === "download.getDecision");
     let lastErrorMsg = "Native Messaging runtime unavailable";
+    let sawDeliveryUncertain = false;
 
-    for (let attempt = 1; attempt <= 3; ++attempt) {
+    for (let attempt = 1; attempt <= 2; ++attempt) {
       for (const hostName of hostsToTry) {
         if (!hostName) continue;
         try {
           const res = await sendNativePortRequest(hostName, payload);
+          hostMissingUntilByName.delete(hostName);
           logPipelineStage(correlationId, "NATIVE_RPC_RESULT", {
             method,
             hostName,
@@ -445,16 +479,32 @@ async function sendNativeRpc(method, params = {}, customTransport = null) {
           }
           lastErrorMsg = err ? err.message : String(err);
           const errType = categorizeNativeError(lastErrorMsg);
+          if (errType === "HOST_NOT_FOUND" || errType === "ACCESS_FORBIDDEN") {
+            hostMissingUntilByName.set(hostName, Date.now() + HOST_MISSING_BACKOFF_MS);
+          }
+          const definitelyNotSent = Boolean(err && err.deliveryNotSent) || isDefiniteNotSentError(lastErrorMsg);
           logPipelineStage(correlationId, "NATIVE_HOST_ATTEMPT_FAILED", {
             hostName,
             extensionId: callingExtId,
             attempt,
             error: lastErrorMsg,
-            errorCategory: errType
+            errorCategory: errType,
+            deliveryUncertain: !definitelyNotSent
           });
+          // FluxDown delivery-uncertainty invariant: never auto-replay a non-idempotent
+          // command whose wire delivery may have already reached the desktop app.
+          if (!definitelyNotSent && !isIdempotentRead) {
+            sawDeliveryUncertain = true;
+            const uncertainErr = new Error(lastErrorMsg);
+            uncertainErr.category = errType;
+            uncertainErr.extensionId = callingExtId;
+            uncertainErr.deliveryUncertain = true;
+            uncertainErr.deliveryNotSent = false;
+            throw uncertainErr;
+          }
         }
       }
-      if (attempt < 3) {
+      if (attempt < 2) {
         await new Promise((resolve) => setTimeout(resolve, 150 * attempt));
       }
     }
@@ -468,6 +518,8 @@ async function sendNativeRpc(method, params = {}, customTransport = null) {
     const finalErr = new Error(lastErrorMsg);
     finalErr.category = finalCategory;
     finalErr.extensionId = callingExtId;
+    finalErr.deliveryUncertain = sawDeliveryUncertain;
+    finalErr.deliveryNotSent = !sawDeliveryUncertain;
     throw finalErr;
   }
   throw new Error("Native Messaging runtime unavailable");

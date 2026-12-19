@@ -61,4 +61,30 @@ Result<ExtractReport> RunSupervised7Zip(
     std::atomic<bool>& cancel_flag,
     const ExtractLimits& limits = {});
 
+// Tries extracting or testing an archive without a password first, then iterates through
+// a saved password list (passwords are fed strictly via stdin, never command line).
+Result<ExtractReport> RunSupervised7ZipWithPasswordList(
+    const std::filesystem::path& tool_path,
+    const std::filesystem::path& archive_path,
+    const std::filesystem::path& staging_dir,
+    const std::vector<std::string>& saved_passwords,
+    bool test_only,
+    std::atomic<bool>& cancel_flag,
+    std::optional<std::string>* out_matched_password = nullptr,
+    const ExtractLimits& limits = {});
+
+// Moves a file or directory to the Windows Recycle Bin (FOF_ALLOWUNDO | FOF_SILENT).
+bool MoveToRecycleBinWindows(const std::filesystem::path& path);
+
+// Safe in-place archive extraction using hatch_inplace.hpp planner + password-list retry.
+// Optionally moves the source archive to the Windows Recycle Bin only on full success.
+Result<ExtractReport> RunInPlace7ZipExtract(
+    const std::filesystem::path& tool_path,
+    const std::filesystem::path& archive_path,
+    const std::vector<std::string>& saved_passwords,
+    bool delete_archive_on_success,
+    std::atomic<bool>& cancel_flag,
+    std::filesystem::path* out_extracted_dir = nullptr,
+    const ExtractLimits& limits = {});
+
 } // namespace radium::archive

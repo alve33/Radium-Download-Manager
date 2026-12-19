@@ -1,3 +1,4 @@
+#include "engine_stream/gallery_dl_adapter.hpp"
 #include "engine_stream/video_extractor.hpp"
 #include "brisk_engine/http_client.hpp"
 #include "common/json_mini.hpp"
@@ -1522,6 +1523,9 @@ Result<ExtractionMetadata> VideoExtractionManager::ParseYtDlpJson(
             ef.has_video = has_v;
             ef.has_audio = has_a;
             ef.requires_merge = (has_v && !has_a);
+            ef.dynamic_range = f["dynamic_range"].as_string("SDR");
+            ef.language = f["language"].as_string();
+            ef.language_preference = static_cast<int>(f["language_preference"].as_int64(0));
             ef.quality_label = has_v ? BuildQualityLabel(ef.height, ef.width, ef.fps, format_note) : "Audio Only";
             ef.expires_at_epoch_s = ParseUrlExpirationEpoch(ef.video_url);
             ef.required_headers = meta.required_headers;
@@ -2084,10 +2088,9 @@ Result<ExtractionMetadata> RunYtDlpMetadataProbe(const ExtractionRequest& req) {
         args.push_back(temp_cookie_path.wstring());
     }
 
-    std::filesystem::path node_bin = PathSanitizer::FindWorkerBinary("node", PathSanitizer::GetExecutableDir());
-    if (std::filesystem::exists(node_bin, ec)) {
+    if (auto rt = VideoExtractionManager::FindBestJsRuntime(PathSanitizer::GetExecutableDir())) {
         args.push_back(L"--js-runtimes");
-        args.push_back(L"node:" + node_bin.wstring());
+        args.push_back(Utf8ToWideLocal(rt->name) + L":" + rt->path.wstring());
     }
 
     args.push_back(Utf8ToWideLocal(normalized_url));
@@ -2138,18 +2141,49 @@ Result<ExtractionMetadata> RunYtDlpMetadataProbe(const ExtractionRequest& req) {
 
     std::string output;
     char buf[4096];
-    DWORD bytes_read = 0;
-    while (ReadFile(stdout_r, buf, sizeof(buf), &bytes_read, nullptr) && bytes_read > 0) {
-        output.append(buf, bytes_read);
+    const DWORD timeout_ms = req.timeout_ms > 0 ? req.timeout_ms : 25000;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    bool timed_out = false;
+    while (true) {
+        DWORD avail = 0;
+        if (PeekNamedPipe(stdout_r, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            DWORD to_read = (avail < sizeof(buf)) ? avail : static_cast<DWORD>(sizeof(buf));
+            DWORD bytes_read = 0;
+            if (!ReadFile(stdout_r, buf, to_read, &bytes_read, nullptr) || bytes_read == 0) {
+                break;
+            }
+            output.append(buf, bytes_read);
+            continue;
+        }
+        DWORD wait_rc = WaitForSingleObject(pi.hProcess, 25);
+        if (wait_rc == WAIT_OBJECT_0) {
+            // Drain any remaining buffered stdout after process exit
+            while (PeekNamedPipe(stdout_r, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                DWORD to_read = (avail < sizeof(buf)) ? avail : static_cast<DWORD>(sizeof(buf));
+                DWORD bytes_read = 0;
+                if (!ReadFile(stdout_r, buf, to_read, &bytes_read, nullptr) || bytes_read == 0) break;
+                output.append(buf, bytes_read);
+            }
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            timed_out = true;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 1000);
+            break;
+        }
     }
     CloseHandle(stdout_r);
 
-    WaitForSingleObject(pi.hProcess, req.timeout_ms > 0 ? req.timeout_ms : 25000);
     DWORD exit_code = 1;
     GetExitCodeProcess(pi.hProcess, &exit_code);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     cleanup_cookie();
+
+    if (timed_out) {
+        return Result<ExtractionMetadata>::Err("ERR_TIMEOUT", "yt-dlp metadata probe timed out after " + std::to_string(timeout_ms) + "ms");
+    }
 
     if (exit_code == 0 && !output.empty()) {
         auto parsed = VideoExtractionManager::ParseYtDlpJson(output, normalized_url);
@@ -2683,8 +2717,11 @@ Result<std::vector<GalleryItem>> GalleryDownloader::ExtractGalleryItems(
     const std::string& cookies_path,
     const std::map<std::string, std::string>& headers,
     std::atomic<bool>& cancel_flag) {
+    if (!gallery_dl::IsAllowedGalleryUrl(gallery_url)) {
+        return Result<std::vector<GalleryItem>>::Err("ERR_INVALID_URL", "Gallery URL must use http:// or https:// scheme");
+    }
     std::error_code ec;
-    std::filesystem::path gdl = PathSanitizer::FindWorkerBinary("gallery-dl", PathSanitizer::GetExecutableDir());
+    std::filesystem::path gdl = gallery_dl::FindGalleryDlBinary(PathSanitizer::GetExecutableDir());
     if (gdl.empty() || !std::filesystem::exists(gdl, ec)) {
         return Result<std::vector<GalleryItem>>::Err("ERR_GALLERYDL_NOT_FOUND", "gallery-dl binary not found in tools/ or PATH");
     }

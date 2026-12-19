@@ -77,16 +77,23 @@ struct WorkerOptions {
     uint32_t live_record_limit_sec{0};
     bool live_real_time_merge{false};
     bool live_keep_segments{false};
+    bool skip_unavailable{false};
 };
 
 struct SegmentItem {
     uint32_t index{0};
+    uint64_t media_seq{0};
     std::string url;
     double duration{2.0};
     bool encrypted{false};
     std::string method{"NONE"};
     std::string key_uri;
     std::string iv_hex;
+    bool has_byte_range{false};
+    uint64_t byte_range_len{0};
+    uint64_t byte_range_offset{0};
+    bool discontinuity{false};
+    std::string init_url;
 };
 
 struct TrackItem {
@@ -327,6 +334,9 @@ WorkerOptions ParseWorkerArgs(int argc, char* argv[]) {
             ++i;
         } else if (tok == "--live-pipe-mux") {
             ++i;
+        } else if (tok == "--skip-unavailable") {
+            opts.skip_unavailable = true;
+            ++i;
         } else if (tok == "--ui-language") {
             i += 2;
         } else if (tok == "--base-url" && i + 1 < expanded.size()) {
@@ -565,6 +575,12 @@ void ParseHlsMediaPlaylist(const std::string& text, const std::string& playlist_
     uint64_t media_sequence = 0;
     double total_dur = 0.0;
     double cur_dur = 2.0;
+    bool pending_discontinuity = false;
+    bool has_byterange = false;
+    uint64_t byterange_len = 0;
+    uint64_t byterange_offset = 0;
+    uint64_t running_byterange_offset = 0;
+    std::string cur_init_url;
 
     std::istringstream iss(text);
     std::string raw_line;
@@ -578,10 +594,28 @@ void ParseHlsMediaPlaylist(const std::string& text, const std::string& playlist_
             } catch (...) {
                 media_sequence = 0;
             }
+        } else if (ln.rfind("#EXT-X-DISCONTINUITY", 0) == 0 && ln.rfind("#EXT-X-DISCONTINUITY-SEQUENCE", 0) != 0) {
+            pending_discontinuity = true;
+        } else if (ln.rfind("#EXT-X-BYTERANGE:", 0) == 0) {
+            std::string br = Trim(ln.substr(17));
+            auto at = br.find('@');
+            try {
+                byterange_len = std::stoull(at == std::string::npos ? br : br.substr(0, at));
+                if (at != std::string::npos) {
+                    byterange_offset = std::stoull(br.substr(at + 1));
+                } else {
+                    byterange_offset = running_byterange_offset;
+                }
+                running_byterange_offset = byterange_offset + byterange_len;
+                has_byterange = (byterange_len > 0);
+            } catch (...) {
+                has_byterange = false;
+            }
         } else if (ln.rfind("#EXT-X-MAP:", 0) == 0) {
             auto attrs = ParseM3u8Attributes(ln.substr(11));
             if (attrs.count("URI")) {
-                track.init_url = ResolveUrl(playlist_url, attrs["URI"]);
+                cur_init_url = ResolveUrl(playlist_url, attrs["URI"]);
+                if (track.init_url.empty()) track.init_url = cur_init_url;
             }
         } else if (ln.rfind("#EXT-X-KEY:", 0) == 0) {
             auto attrs = ParseM3u8Attributes(ln.substr(11));
@@ -605,16 +639,26 @@ void ParseHlsMediaPlaylist(const std::string& text, const std::string& playlist_
             SegmentItem seg;
             uint32_t seg_idx = static_cast<uint32_t>(track.segments.size());
             seg.index = seg_idx;
+            seg.media_seq = media_sequence + seg_idx;
             seg.url = ResolveUrl(playlist_url, ln);
             seg.duration = cur_dur;
             seg.encrypted = encrypted;
             seg.method = enc_method;
             seg.key_uri = key_uri;
+            seg.discontinuity = pending_discontinuity;
+            pending_discontinuity = false;
+            seg.init_url = cur_init_url;
+            if (has_byterange) {
+                seg.has_byte_range = true;
+                seg.byte_range_len = byterange_len;
+                seg.byte_range_offset = byterange_offset;
+                has_byterange = false;
+            }
             if (encrypted && enc_method == "AES_128") {
                 if (!key_iv.empty()) {
                     seg.iv_hex = key_iv;
                 } else {
-                    uint64_t seq_num = media_sequence + seg_idx;
+                    uint64_t seq_num = seg.media_seq;
                     char iv_buf[33];
                     std::snprintf(iv_buf, sizeof(iv_buf), "0000000000000000%016llX", static_cast<unsigned long long>(seq_num));
                     seg.iv_hex = iv_buf;
@@ -2012,6 +2056,60 @@ bool DownloadAndAssembleTrack(
     size_t total_segs = track.segments.size();
     if (total_segs == 0) return false;
 
+    // FluxDown VodProof variant-identity resume guard: strip ephemeral signing query params
+    // so rotated signed URLs still resume cleanly while changed quality/playlists invalidate stale segments.
+    auto strip_signing_params = [](const std::string& raw_url) -> std::string {
+        auto qpos = raw_url.find('?');
+        if (qpos == std::string::npos) return raw_url;
+        std::string base = raw_url.substr(0, qpos);
+        std::string query = raw_url.substr(qpos + 1);
+        std::vector<std::string> kept;
+        std::istringstream qss(query);
+        std::string kv;
+        while (std::getline(qss, kv, '&')) {
+            if (kv.empty()) continue;
+            auto eq = kv.find('=');
+            std::string k = ToUpper(eq == std::string::npos ? kv : kv.substr(0, eq));
+            if (k == "SIG" || k == "SIGN" || k == "SIGNATURE" || k == "TOKEN" || k == "EXP" ||
+                k == "EXPIRES" || k == "KEY-PAIR-ID" || k == "POLICY" || k == "HDNEA" ||
+                k == "HDNTS" || k == "AUTH_KEY" || k.rfind("X-AMZ-", 0) == 0 || k.rfind("X-GOOG-", 0) == 0) {
+                continue;
+            }
+            kept.push_back(kv);
+        }
+        if (kept.empty()) return base;
+        std::sort(kept.begin(), kept.end());
+        std::string out = base + "?";
+        for (size_t i = 0; i < kept.size(); ++i) {
+            if (i > 0) out.push_back('&');
+            out += kept[i];
+        }
+        return out;
+    };
+    const std::string vod_proof = track.id + "|" + std::to_string(total_segs) + "|" +
+                                  strip_signing_params(track.init_url) + "|" +
+                                  strip_signing_params(track.segments.front().url) + "|" +
+                                  strip_signing_params(track.segments.back().url);
+    const std::filesystem::path proof_path = track_dir / ".radium_vod_proof";
+    {
+        std::string existing_proof;
+        if (std::filesystem::exists(proof_path, ec)) {
+            std::ifstream pfs(proof_path, std::ios::binary);
+            std::getline(pfs, existing_proof);
+        }
+        if (!existing_proof.empty() && existing_proof != vod_proof) {
+            std::cerr << "WARN: Variant identity changed on resume; clearing stale segments in " << track_dir.string() << "\n";
+            for (const auto& entry : std::filesystem::directory_iterator(track_dir, ec)) {
+                auto name = entry.path().filename().string();
+                if (name.rfind("seg_", 0) == 0) {
+                    std::filesystem::remove(entry.path(), ec);
+                }
+            }
+        }
+        std::ofstream pfs(proof_path, std::ios::binary | std::ios::trunc);
+        pfs << vod_proof;
+    }
+
     std::mutex mu;
     std::map<std::string, std::vector<uint8_t>> key_cache;
     std::vector<std::filesystem::path> seg_files(total_segs);
@@ -2042,7 +2140,17 @@ bool DownloadAndAssembleTrack(
                 } else {
                     std::vector<uint8_t> raw;
                     std::string rurl;
-                    if (!FetchBytesWithRetry(seg.url, opts.headers, raw, rurl, opts.download_retry_count, opts.http_request_timeout_ms, opts.allow_loopback, false, &failed)) {
+                    std::map<std::string, std::string> seg_headers = opts.headers;
+                    if (seg.has_byte_range && seg.byte_range_len > 0) {
+                        uint64_t end_byte = seg.byte_range_offset + seg.byte_range_len - 1;
+                        seg_headers["Range"] = "bytes=" + std::to_string(seg.byte_range_offset) + "-" + std::to_string(end_byte);
+                    }
+                    if (!FetchBytesWithRetry(seg.url, seg_headers, raw, rurl, opts.download_retry_count, opts.http_request_timeout_ms, opts.allow_loopback, false, &failed)) {
+                        if (opts.skip_unavailable) {
+                            std::cerr << "WARN: Skipping unavailable segment " << idx << "\n";
+                            done_segs.fetch_add(1);
+                            continue;
+                        }
                         failed.store(true);
                         break;
                     }
@@ -2077,7 +2185,7 @@ bool DownloadAndAssembleTrack(
                                 std::memcpy(iv_bytes.data() + (16 - parsed_iv.size()), parsed_iv.data(), parsed_iv.size());
                             }
                         } else {
-                            uint64_t seq = seg.index;
+                            uint64_t seq = seg.media_seq > 0 ? seg.media_seq : seg.index;
                             for (int b = 15; b >= 8; --b) {
                                 iv_bytes[b] = static_cast<uint8_t>(seq & 0xFF);
                                 seq >>= 8;
@@ -2255,26 +2363,32 @@ static void DecryptLiveSegmentIfNeeded(
             }
         }
     }
-    if (key_bytes.size() == 16) {
-        std::vector<uint8_t> iv_bytes(16, 0);
-        if (!seg.iv_hex.empty()) {
-            auto parsed_iv = HexToBytes(seg.iv_hex);
-            if (parsed_iv.size() >= 16) {
-                std::memcpy(iv_bytes.data(), parsed_iv.data() + (parsed_iv.size() - 16), 16);
-            } else if (!parsed_iv.empty()) {
-                std::memcpy(iv_bytes.data() + (16 - parsed_iv.size()), parsed_iv.data(), parsed_iv.size());
-            }
-        } else {
-            uint64_t seq = seg.index;
-            for (int b = 15; b >= 8; --b) {
-                iv_bytes[b] = static_cast<uint8_t>(seq & 0xFF);
-                seq >>= 8;
-            }
+    if (key_bytes.size() != 16) {
+        std::cerr << "WARN: Live AES-128 key fetch failed for segment " << seg.index << "; refusing raw ciphertext\n";
+        raw.clear();
+        return;
+    }
+    std::vector<uint8_t> iv_bytes(16, 0);
+    if (!seg.iv_hex.empty()) {
+        auto parsed_iv = HexToBytes(seg.iv_hex);
+        if (parsed_iv.size() >= 16) {
+            std::memcpy(iv_bytes.data(), parsed_iv.data() + (parsed_iv.size() - 16), 16);
+        } else if (!parsed_iv.empty()) {
+            std::memcpy(iv_bytes.data() + (16 - parsed_iv.size()), parsed_iv.data(), parsed_iv.size());
         }
-        std::vector<uint8_t> decrypted;
-        if (DecryptAes128Cbc(raw, key_bytes, iv_bytes, decrypted)) {
-            raw = std::move(decrypted);
+    } else {
+        uint64_t seq = seg.index;
+        for (int b = 15; b >= 8; --b) {
+            iv_bytes[b] = static_cast<uint8_t>(seq & 0xFF);
+            seq >>= 8;
         }
+    }
+    std::vector<uint8_t> decrypted;
+    if (DecryptAes128Cbc(raw, key_bytes, iv_bytes, decrypted)) {
+        raw = std::move(decrypted);
+    } else {
+        std::cerr << "WARN: Live AES-128 decryption failed for segment " << seg.index << "; refusing raw ciphertext\n";
+        raw.clear();
     }
 }
 
@@ -2387,8 +2501,12 @@ bool DownloadAndAssembleLiveTrack(
             break;
         }
 
-        // Poll interval: sleep up to 1.5s checking cancellation every 100ms
-        for (int p = 0; p < 15; ++p) {
+        // FluxDown clamped live poll interval [1s, 10s] based on target segment duration
+        double target_dur_s = (!track.segments.empty() && track.segments.back().duration > 0.0)
+            ? track.segments.back().duration : 2.0;
+        int poll_ms = static_cast<int>(std::clamp(target_dur_s * 500.0, 1000.0, 10000.0));
+        int poll_ticks = std::max(1, poll_ms / 100);
+        for (int p = 0; p < poll_ticks; ++p) {
             if (g_live_stop_requested.load()) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
@@ -2424,6 +2542,7 @@ bool DownloadAndAssembleLiveTrack(
                 std::string rurl;
                 if (FetchBytesWithRetry(seg.url, opts.headers, raw, rurl, opts.download_retry_count, opts.http_request_timeout_ms, opts.allow_loopback, false, &g_live_stop_requested)) {
                     DecryptLiveSegmentIfNeeded(seg, opts, key_cache, raw);
+                    if (raw.empty()) continue;
                     std::ofstream ofs(seg_path, std::ios::binary);
                     ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
                     ofs.close();
@@ -2485,7 +2604,14 @@ int RunFfmpegMux(const std::string& ffmpeg_bin, const std::vector<std::string>& 
     if (!CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         return -1;
     }
-    WaitForSingleObject(pi.hProcess, 60000);
+    // Scale FFmpeg mux timeout generously (10 min) and kill hung child on timeout
+    if (WaitForSingleObject(pi.hProcess, 600000) == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 2000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return -2;
+    }
     DWORD exit_code = 1;
     GetExitCodeProcess(pi.hProcess, &exit_code);
     CloseHandle(pi.hThread);
@@ -2662,6 +2788,12 @@ int main(int argc, char* argv[]) {
         ff_args.insert(ff_args.end(), {"-c:a", "copy", "-vn"});
     } else if (opts.mux_format == "mp3") {
         ff_args.insert(ff_args.end(), {"-c:a", "libmp3lame", "-q:a", "2", "-vn"});
+    } else if (opts.mux_format == "opus") {
+        ff_args.insert(ff_args.end(), {"-c:a", "libopus", "-b:a", "160k", "-vn"});
+    } else if (opts.mux_format == "flac") {
+        ff_args.insert(ff_args.end(), {"-c:a", "flac", "-vn"});
+    } else if (opts.mux_format == "wav") {
+        ff_args.insert(ff_args.end(), {"-c:a", "pcm_s16le", "-vn"});
     } else if (opts.mux_format == "mp4") {
         ff_args.insert(ff_args.end(), {"-c:v", "copy", "-c:a", "copy"});
         if (has_subs) {

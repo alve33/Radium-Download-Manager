@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Radium Download Manager — Supervised External Archive Extractor (7-Zip / NanaZip / PeaZip)
 #include "archive/external_archive_extractor.hpp"
+#include "archive/hatch_inplace.hpp"
 #include "archive/zip_selective_extract.hpp"
 
 #include <chrono>
@@ -12,6 +13,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 namespace radium::archive {
@@ -366,6 +368,86 @@ Result<ExtractReport> RunSupervised7Zip(
     }
     return ValidateExtractedTree(staging_dir, limits);
 #endif
+}
+
+Result<ExtractReport> RunSupervised7ZipWithPasswordList(
+    const std::filesystem::path& tool_path,
+    const std::filesystem::path& archive_path,
+    const std::filesystem::path& staging_dir,
+    const std::vector<std::string>& saved_passwords,
+    bool test_only,
+    std::atomic<bool>& cancel_flag,
+    std::optional<std::string>* out_matched_password,
+    const ExtractLimits& limits) {
+    constexpr size_t kMaxPasswordAttempts = 64;
+    if (out_matched_password) out_matched_password->reset();
+    auto res = RunSupervised7Zip(tool_path, archive_path, staging_dir, std::nullopt, test_only, cancel_flag, limits);
+    if (res.ok() || cancel_flag.load()) return res;
+    // Fail fast on non-password errors (missing tool, missing archive, timeout, size limit)
+    if (res.error.has_value()) {
+        const auto& code = res.error->code;
+        if (code == "ERR_7ZIP_NOT_FOUND" || code == "ERR_ARCHIVE_MISSING" ||
+            code == "ERR_EXTRACT_MKDIR" || code == "ERR_CANCELED" ||
+            code == "ERR_EXTRACT_TIMEOUT" || code == "ERR_EXTRACT_SIZE_LIMIT") {
+            return res;
+        }
+    }
+    size_t attempts = 0;
+    for (const auto& pw : saved_passwords) {
+        if (cancel_flag.load()) {
+            return Result<ExtractReport>::Err("ERR_CANCELED", "Archive operation canceled");
+        }
+        if (pw.empty()) continue;
+        if (++attempts > kMaxPasswordAttempts) break;
+        res = RunSupervised7Zip(tool_path, archive_path, staging_dir, pw, test_only, cancel_flag, limits);
+        if (res.ok()) {
+            if (out_matched_password) *out_matched_password = pw;
+            return res;
+        }
+    }
+    return res;
+}
+
+bool MoveToRecycleBinWindows(const std::filesystem::path& path) {
+#ifdef _WIN32
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::exists(path, ec)) return false;
+    std::wstring double_null = path.wstring();
+    double_null.push_back(L'\0');
+    double_null.push_back(L'\0');
+    SHFILEOPSTRUCTW op{};
+    op.wFunc = FO_DELETE;
+    op.pFrom = double_null.c_str();
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+    return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+Result<ExtractReport> RunInPlace7ZipExtract(
+    const std::filesystem::path& tool_path,
+    const std::filesystem::path& archive_path,
+    const std::vector<std::string>& saved_passwords,
+    bool delete_archive_on_success,
+    std::atomic<bool>& cancel_flag,
+    std::filesystem::path* out_extracted_dir,
+    const ExtractLimits& limits) {
+    auto plan = hatch::PlanInPlaceExtraction(archive_path, delete_archive_on_success);
+    if (!plan.collision_free) {
+        return Result<ExtractReport>::Err(
+            plan.error_reason.empty() ? "ERR_INPLACE_PLAN_FAILED" : plan.error_reason,
+            "In-place extraction preflight failed");
+    }
+    auto res = RunSupervised7ZipWithPasswordList(
+        tool_path, archive_path, plan.target_dir, saved_passwords, false, cancel_flag, nullptr, limits);
+    if (!res.ok()) return res;
+    if (out_extracted_dir) *out_extracted_dir = plan.target_dir;
+    if (delete_archive_on_success) {
+        MoveToRecycleBinWindows(archive_path);
+    }
+    return res;
 }
 
 } // namespace radium::archive

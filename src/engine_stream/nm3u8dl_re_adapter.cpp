@@ -1,6 +1,10 @@
 #include "engine_stream/youtube_stream_prewarmer.hpp"
 // SPDX-License-Identifier: Apache-2.0
 #include "engine_stream/nm3u8dl_re_adapter.hpp"
+#include "engine_stream/container_slicer.hpp"
+#include "engine_stream/format_ranking.hpp"
+#include "engine_stream/managed_tools.hpp"
+#include "engine_stream/sponsorblock.hpp"
 #include "engine_stream/video_extractor.hpp"
 
 #include "brisk_engine/http_client.hpp"
@@ -700,22 +704,49 @@ int RunExternalFfmpegMux(const std::filesystem::path& ffmpeg_bin, const std::vec
     }
 
     std::string err_output;
-    if (hRead) {
-        char buf[1024];
-        DWORD got = 0;
-        while (ReadFile(hRead, buf, sizeof(buf), &got, nullptr) && got > 0) {
-            if (err_output.size() < 4096) {
-                err_output.append(buf, got);
+    const auto mux_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(600000);
+    bool mux_timed_out = false;
+    while (true) {
+        if (hRead) {
+            DWORD avail = 0;
+            while (PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                char buf[1024];
+                DWORD to_read = (avail < sizeof(buf)) ? avail : static_cast<DWORD>(sizeof(buf));
+                DWORD got = 0;
+                if (!ReadFile(hRead, buf, to_read, &got, nullptr) || got == 0) break;
+                if (err_output.size() < 4096) err_output.append(buf, got);
             }
         }
-        CloseHandle(hRead);
+        if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
+            if (hRead) {
+                DWORD avail = 0;
+                while (PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                    char buf[1024];
+                    DWORD to_read = (avail < sizeof(buf)) ? avail : static_cast<DWORD>(sizeof(buf));
+                    DWORD got = 0;
+                    if (!ReadFile(hRead, buf, to_read, &got, nullptr) || got == 0) break;
+                    if (err_output.size() < 4096) err_output.append(buf, got);
+                }
+            }
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= mux_deadline) {
+            mux_timed_out = true;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 2000);
+            break;
+        }
     }
+    if (hRead) CloseHandle(hRead);
 
-    WaitForSingleObject(pi.hProcess, 60000);
     DWORD exit_code = 1;
     GetExitCodeProcess(pi.hProcess, &exit_code);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    if (mux_timed_out) {
+        RADIUM_LOG_WARN("Nm3u8dlAdapter", "FFmpeg mux timed out after 600s and was terminated");
+        return -2;
+    }
     if (exit_code != 0 && !err_output.empty()) {
         RADIUM_LOG_WARN("Nm3u8dlAdapter", "FFmpeg mux error (code=" + std::to_string(exit_code) + "): " + err_output);
     }
@@ -748,7 +779,9 @@ int RunExternalFfmpegMux(const std::filesystem::path& ffmpeg_bin, const std::vec
 
 } // namespace
 
-Nm3u8dlReAdapter::Nm3u8dlReAdapter(StreamAdapterConfig cfg) : m_cfg(std::move(cfg)) {}
+Nm3u8dlReAdapter::Nm3u8dlReAdapter(StreamAdapterConfig cfg) : m_cfg(std::move(cfg)) {
+    engine_stream::managed_tools::CleanupOldToolBackups(PathSanitizer::GetExecutableDir());
+}
 
 Result<std::string> Nm3u8dlReAdapter::VerifyWorkerBinary() const {
     std::error_code ec;
@@ -2211,6 +2244,12 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
 
     const bool is_speculative = (speculative_hooks && speculative_hooks->speculative_mode);
     std::error_code ec;
+    if (m_cfg.ffmpeg_binary_path.empty() || !std::filesystem::exists(m_cfg.ffmpeg_binary_path, ec)) {
+        auto found_ffmpeg = PathSanitizer::FindWorkerBinary("ffmpeg", PathSanitizer::GetExecutableDir());
+        if (!found_ffmpeg.empty() && std::filesystem::exists(found_ffmpeg, ec)) {
+            m_cfg.ffmpeg_binary_path = found_ffmpeg;
+        }
+    }
     if (!std::filesystem::exists(m_cfg.ffmpeg_binary_path, ec)) {
         task.state = TaskState::kFailed;
         task.error_code = "ERR_DEPENDENCY_MISSING";
@@ -2235,7 +2274,14 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
     }
     task.part_path = task_tmp_dir.string();
 
-    std::string fmt = (task.stream_options.output_format == "mkv") ? "mkv" : "mp4";
+    std::string fmt = "mp4";
+    {
+        std::string req_fmt = ToLowerStr(task.stream_options.output_format);
+        if (req_fmt == "mkv" || req_fmt == "m4a" || req_fmt == "mp3" ||
+            req_fmt == "opus" || req_fmt == "flac" || req_fmt == "wav") {
+            fmt = req_fmt;
+        }
+    }
     std::string base_stem = PathSanitizer::SanitizeFileName(task.file_name.empty() ? "youtube_video" : task.file_name);
     auto dot = base_stem.find_last_of('.');
     if (dot != std::string::npos) {
@@ -3681,6 +3727,29 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
         if (auto rt = engine_stream::VideoExtractionManager::FindBestJsRuntime(PathSanitizer::GetExecutableDir())) {
             yt_args.push_back("--js-runtimes");
             yt_args.push_back(rt->name + ":" + rt->path.string());
+            yt_args.push_back("--remote-components");
+            yt_args.push_back("ejs:github");
+        }
+        // Embed chapters, container metadata & cover art (Mister video.rs + Prism post-processing parity)
+        if (!wants_audio_only) {
+            yt_args.push_back("--embed-chapters");
+            yt_args.push_back("--embed-metadata");
+            if (fmt == "mp4" || fmt == "mkv") {
+                yt_args.push_back("--embed-thumbnail");
+            }
+        } else if (fmt == "mp3" || fmt == "m4a" || fmt == "opus" || fmt == "flac" || fmt == "wav") {
+            yt_args.push_back("-x");
+            yt_args.push_back("--audio-format");
+            yt_args.push_back(fmt);
+            yt_args.push_back("--embed-metadata");
+            if (fmt == "mp3" || fmt == "m4a" || fmt == "opus" || fmt == "flac") {
+                yt_args.push_back("--embed-thumbnail");
+            }
+        }
+        auto pot = engine_stream::VideoExtractionManager::DetectBgutilPotProvider();
+        if (pot.server_reachable) {
+            yt_args.push_back("--extractor-args");
+            yt_args.push_back("youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416");
         }
 
         yt_args.push_back(!watch_url.empty() ? watch_url : task.url);
@@ -4122,7 +4191,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                                  "), retrying YouTube download for format: " + retry_fmt);
                 std::vector<std::string> fallback_args = {
                     "--newline",
-                    "--no-playlist",
+                    task.stream_options.allow_playlist ? "--yes-playlist" : "--no-playlist",
                     "--no-warnings",
                     "--cache-dir", cache_dir.string(),
                     "-N", "4",
@@ -4136,6 +4205,21 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                     "--merge-output-format", fmt,
                     "-o", out_tmpl
                 };
+                if (!yt_cookies_file.empty() && std::filesystem::exists(yt_cookies_file, ec)) {
+                    fallback_args.push_back("--cookies");
+                    fallback_args.push_back(yt_cookies_file.string());
+                }
+                if (task.stream_options.embed_subtitles) {
+                    fallback_args.push_back("--write-subs");
+                    fallback_args.push_back("--write-auto-subs");
+                    fallback_args.push_back("--sub-langs");
+                    fallback_args.push_back(task.stream_options.subtitle_filter.empty() ? "all" : task.stream_options.subtitle_filter);
+                    fallback_args.push_back("--embed-subs");
+                }
+                if (speed_limit_bps > 0) {
+                    fallback_args.push_back("--limit-rate");
+                    fallback_args.push_back(std::to_string(speed_limit_bps));
+                }
                 if (std::filesystem::exists(ffmpeg_path, ec)) {
                     fallback_args.push_back("--ffmpeg-location");
                     fallback_args.push_back(ffmpeg_path.string());
@@ -4144,7 +4228,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                     fallback_args.push_back("--js-runtimes");
                     fallback_args.push_back(rt->name + ":" + rt->path.string());
                 }
-                fallback_args.push_back(watch_url);
+                fallback_args.push_back(!watch_url.empty() ? watch_url : task.url);
 
                 yt_tracks.clear();
                 last_yt_err.clear();

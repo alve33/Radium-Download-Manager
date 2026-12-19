@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "brisk_engine/http_download_engine.hpp"
+#include "brisk_engine/portable_part_handoff.hpp"
 #include "brisk_engine/http_integrity_helpers.hpp"
 #include "brisk_engine/lightweight_thread.hpp"
 #include "brisk_engine/link_throughput_monitor.hpp"
@@ -411,6 +412,26 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
     const bool part_exists_on_disk = !part_path.empty() && std::filesystem::exists(part_path, ec_exist);
     const uint64_t actual_part_bytes = part_exists_on_disk ? std::filesystem::file_size(part_path, ec_exist) : 0;
 
+    // Portable `.radpart.json` handoff: reconstruct segments from sidecar when moving a .part across PCs/folders
+    if (task.segments.empty() && part_exists_on_disk && actual_part_bytes > 0) {
+        std::filesystem::path sidecar = part_path;
+        sidecar += ".radpart.json";
+        if (auto loaded = handoff::LoadManifestFile(sidecar); loaded.has_value() && loaded->total_bytes > 0) {
+            uint32_t sid = 0;
+            uint64_t dl_sum = 0;
+            for (const auto& r : loaded->completed_ranges) {
+                const uint64_t end = std::min<uint64_t>(r.end_inclusive, loaded->total_bytes - 1);
+                if (r.start <= end) {
+                    const uint64_t clamped_end = std::min<uint64_t>(end, actual_part_bytes - 1);
+                    task.segments.push_back(Segment{sid++, r.start, clamped_end + 1, end, clamped_end == end});
+                    dl_sum += (clamped_end - r.start + 1);
+                }
+            }
+            if (task.total_bytes == 0) task.total_bytes = loaded->total_bytes;
+            if (task.downloaded_bytes == 0) task.downloaded_bytes = dl_sum;
+        }
+    }
+
     if (task.segments.empty() && task.downloaded_bytes > 0 && task.range_supported &&
         task.total_bytes > 0 && part_exists_on_disk && actual_part_bytes > 0) {
         uint64_t clamped = std::min(task.downloaded_bytes, actual_part_bytes);
@@ -467,7 +488,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
     std::mutex progress_mu;
     auto last_emit_tp = transfer_start_tp;
     bool seg_first_progress_emitted = false;
-    uint32_t base_max_conns = std::clamp(task.max_connections > 0 ? task.max_connections : 8u, 1u, 32u);
+    uint32_t base_max_conns = std::clamp(task.max_connections > 0 ? task.max_connections : 8u, 1u, 128u);
     std::string target_host;
     std::string target_server;
     if (auto pu = HttpClient::ParseUrl(task.url); pu.ok()) {
@@ -624,7 +645,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                 // Before the first speed measurement settles (cur_task_bps == 0), start at 16 MiB
                 // so initial equipartitioned requests are not fragmented into 4 MiB chunks.
                 constexpr uint64_t kMinWindowBytes = 4ULL * 1024ULL * 1024ULL;
-                constexpr uint64_t kMaxWindowBytes = 16ULL * 1024ULL * 1024ULL;
+                constexpr uint64_t kMaxWindowBytes = 64ULL * 1024ULL * 1024ULL; // MDM SEQ_CHUNK_MAX = 64 MiB
                 const uint64_t cur_task_bps = speed_meter.Current();
                 uint64_t window_bytes = kMaxWindowBytes;
                 if (cur_task_bps > 0) {
@@ -884,6 +905,9 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                         write_lk.Unlock();
 
                         const auto file_write_start = std::chrono::steady_clock::now();
+                        const int64_t fw_start_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            file_write_start.time_since_epoch()).count();
+                        seg->PauseForDiskWait(fw_start_ms);
                         const bool enqueue_ok = part_writer &&
                             part_writer->EnqueueWrite(
                                 static_cast<int>(seg->segment_id),
@@ -892,6 +916,8 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                                 to_write,
                                 &cancel_requested,
                                 &pause_requested);
+                        seg->ResumeFromDiskWait(std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count());
                         if (enqueue_ok && !first_write_recorded.exchange(true)) {
                             diagnostics::StartupDiagnosticRecorder::Instance().RecordEvent(
                                 task.task_id, "First bytes queued to writer",
@@ -968,7 +994,11 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                             health_in.rate_limited = is_rate_limited();
                             health_in.disk_stalled_recently = disk_held_recently;
 
-                            if (throughput::ShouldRecycleSlowWorker(health_in)) {
+                            const bool other_workers_active =
+                                active_receiving_workers.load(std::memory_order_relaxed) > 1U;
+                            if (throughput::ShouldRecycleSlowWorker(health_in) ||
+                                (other_workers_active && !disk_held_recently && !is_rate_limited() &&
+                                 seg->IsAdaptiveStalled(now_ms))) {
                                 cancel_reason = "trickle_recycle";
                                 req_cancel.store(true);
                                 return false;

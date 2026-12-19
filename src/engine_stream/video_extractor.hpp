@@ -50,6 +50,9 @@ struct ExtractedFormat {
     bool is_downloadable = true;
     bool is_drm_protected = false;
     std::string protocol;          // "https", "m3u8_native", "http_dash_segments", etc.
+    std::string dynamic_range;     // "SDR", "HDR10", "HDR10+", "HLG", "DV", "HDR12"
+    std::string language;          // BCP-47 audio language code (e.g. "en", "ja", "bn")
+    int language_preference = 0;   // yt-dlp language_preference (>=10 indicates original)
     std::string video_url;         // Resolved direct or manifest video stream URL
     std::string audio_url;         // Resolved companion audio stream URL (when requires_merge is true)
     std::string audio_format_id;   // Companion audio format ID

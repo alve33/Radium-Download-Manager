@@ -13,7 +13,17 @@
 // DesktopView Dark Design System + High-DPI Layout, Native Animation State & Taskbar Progress,
 // Professional Settings Center + Validation + Persistence, UI Interactions + Redaction, and Keyboard Navigation.
 
+#include "brisk_engine/async_part_writer.hpp"
+#include "brisk_engine/doh_resolver.hpp"
 #include "brisk_engine/http_client.hpp"
+#include "brisk_engine/link_grabber.hpp"
+#include "brisk_engine/portable_part_handoff.hpp"
+#include "engine_stream/gallery_dl_adapter.hpp"
+#include "engine_torrent/torrent_controls.hpp"
+#include "archive/external_archive_extractor.hpp"
+#include "archive/hatch_inplace.hpp"
+#include "remote/lan_send_to.hpp"
+#include "ui/design/theme_presets.hpp"
 #include "brisk_engine/http_download_engine.hpp"
 #include "brisk_engine/segment_planner.hpp"
 #include "brisk_engine/segment_scheduler.hpp"
@@ -32,6 +42,11 @@
 #include "ui/views/uia_provider.hpp"
 #include "core/extension_installer.hpp"
 #include "engine_stream/nm3u8dl_re_adapter.hpp"
+#include "engine_stream/container_slicer.hpp"
+#include "engine_stream/format_ranking.hpp"
+#include "engine_stream/managed_tools.hpp"
+#include "engine_stream/sponsorblock.hpp"
+#include "engine_stream/stream_prefetch_proxy.hpp"
 #include "engine_stream/video_extractor.hpp"
 #include "archive/zip_preview.hpp"
 #include "crawler/site_grabber.hpp"
@@ -4317,10 +4332,10 @@ bool TestRemediationPhaseRegressionSuites() {
         ASSERT_TRUE(stolen != nullptr, "Stole segment from initial worker");
         ASSERT_TRUE(sched.RollbackUnstartedStolenSegment(stolen->segment_id), "Rollback unstarted stolen segment succeeded");
 
-        // Small total bytes (< 128 KiB non-last-worker split threshold) cannot be split
-        brisk::SegmentScheduler small_sched(100000, 4, 1024);
+        // Small total bytes (< 32 KiB = 2 * 16 KiB fine tail split floor) cannot be split
+        brisk::SegmentScheduler small_sched(30000, 4, 1024);
         small_sched.Initialize();
-        ASSERT_TRUE(!small_sched.CanSplitAnySegment(), "100 KB segment cannot be split (< 128 KiB min threshold)");
+        ASSERT_TRUE(!small_sched.CanSplitAnySegment(), "30 KB segment cannot be split (< 32 KiB = 2 * 16 KiB min threshold)");
     }
 
     // 3. Test Bencode integer parsing edge cases & raw dictionary slice
@@ -10533,6 +10548,332 @@ int main(int argc, char** argv) {
     run(94, "TestSixGapFinalPolishInvariants", TestSixGapFinalPolishInvariants);
     run(95, "TestRemainingGapClosureInvariants", TestRemainingGapClosureInvariants);
     run(96, "TestUiIntegrationsAndCloudHosts", TestUiIntegrationsAndCloudHosts);
+    run(97, "TestSurpassMisterVideoCapabilities", []() -> bool {
+        // 1. StreamPrefetchHttpServer HLS playlist URI rewriting
+        {
+            const std::string m3u8 =
+                "#EXTM3U\n"
+                "#EXT-X-MAP:URI=\"init.mp4\"\n"
+                "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n"
+                "seg_001.m4s\n"
+                "https://cdn.example.com/seg_002.m4s\n";
+            const std::string out = radium::engine_stream::RewriteM3u8PlaylistUris(
+                m3u8,
+                "https://vid.example.com/hls/master.m3u8",
+                [](const std::string& u) { return "http://127.0.0.1:1234/tok/" + u; });
+            if (out.find("http://127.0.0.1:1234/tok/https://vid.example.com/hls/init.mp4") == std::string::npos) return false;
+            if (out.find("http://127.0.0.1:1234/tok/https://vid.example.com/hls/key.bin") == std::string::npos) return false;
+            if (out.find("http://127.0.0.1:1234/tok/https://vid.example.com/hls/seg_001.m4s") == std::string::npos) return false;
+            if (out.find("http://127.0.0.1:1234/tok/https://cdn.example.com/seg_002.m4s") == std::string::npos) return false;
+        }
+        // 2. format_ranking.hpp: HDR/DV, plain_id, container matrix, audio language preference
+        {
+            using namespace radium::engine_stream::ranking;
+            if (RangeRank("HDR10+", false) <= RangeRank("HDR10", false)) return false;
+            if (RangeRank("DV", true) >= RangeRank("SDR", true)) return false; // demote DV on SDR
+            if (IsSafePlainFormatId("best") || IsSafePlainFormatId("mp4") || !IsSafePlainFormatId("137")) return false;
+            if (ResolveSafeContainer("mp4", "vp8", "aac") != "mkv") return false;
+            if (ResolveSafeContainer("mp4", "avc1", "vorbis") != "mkv") return false;
+            if (ResolveSafeContainer("mp4", "avc1", "mp4a.40.2") != "mp4") return false;
+
+            std::vector<radium::engine_stream::ExtractedFormat> fmts;
+            radium::engine_stream::ExtractedFormat v1; v1.format_id = "137"; v1.vcodec = "avc1.640028"; v1.height = 1080; v1.fps = 30; v1.has_video = true; v1.has_audio = false; v1.dynamic_range = "SDR";
+            radium::engine_stream::ExtractedFormat v2; v2.format_id = "399"; v2.vcodec = "av01.0.08M.08"; v2.height = 1080; v2.fps = 30; v2.has_video = true; v2.has_audio = false; v2.dynamic_range = "HDR10";
+            radium::engine_stream::ExtractedFormat a_en; a_en.format_id = "140-en"; a_en.acodec = "mp4a.40.2"; a_en.has_video = false; a_en.has_audio = true; a_en.abr_kbps = 128; a_en.language = "en"; a_en.language_preference = 10;
+            radium::engine_stream::ExtractedFormat a_es; a_es.format_id = "140-es"; a_es.acodec = "mp4a.40.2"; a_es.has_video = false; a_es.has_audio = true; a_es.abr_kbps = 160; a_es.language = "es"; a_es.language_preference = 0;
+            fmts.push_back(v1); fmts.push_back(v2); fmts.push_back(a_en); fmts.push_back(a_es);
+            auto pair = SelectBestFormatPair(fmts, 1080, "", "en", "mp4", true);
+            if (!pair.video || pair.video->format_id != "399") return false;
+            if (!pair.audio || pair.audio->format_id != "140-en") return false;
+        }
+        // 3. container_slicer.hpp: binary ISOBMFF sidx v0 parsing & clip byte slicing
+        {
+            using namespace radium::engine_stream::slicer;
+            std::vector<uint8_t> buf;
+            auto push_be32 = [&](uint32_t v) {
+                buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+                buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+                buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+                buf.push_back(static_cast<uint8_t>(v & 0xFF));
+            };
+            auto push_be16 = [&](uint16_t v) {
+                buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+                buf.push_back(static_cast<uint8_t>(v & 0xFF));
+            };
+            // Minimal ftyp box (16 bytes)
+            push_be32(16); buf.insert(buf.end(), {'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 0, 0});
+            // sidx v0 box with 2 subsegments (12s total: 0..6s = 1000B, 6..12s = 2000B)
+            // header(8) + ver/flags(4) + ref_id(4) + timescale(4) + epts(4) + first_off(4) + res(2) + count(2) + 2*12(24) = 56
+            push_be32(56); buf.insert(buf.end(), {'s', 'i', 'd', 'x'});
+            push_be32(0);     // version 0 + flags
+            push_be32(1);     // reference_ID
+            push_be32(1000);  // timescale
+            push_be32(0);     // earliest_presentation_time
+            push_be32(0);     // first_offset
+            push_be16(0);     // reserved
+            push_be16(2);     // reference_count
+            // entry 0: 1000 bytes, 6000 ticks, SAP=1
+            push_be32(1000); push_be32(6000); push_be32(0x80000000U);
+            // entry 1: 2000 bytes, 6000 ticks, SAP=1
+            push_be32(2000); push_be32(6000); push_be32(0x80000000U);
+
+            auto idx = ParseFmp4SidxIndex(buf);
+            if (!idx.has_value() || idx->entries.size() != 2) return false;
+            auto slice = ComputeClipByteSlice(*idx, 7.0, 10.0);
+            if (!slice.has_value()) return false;
+            if (slice->seg_start_byte != 72 + 1000) return false;
+            if (slice->seg_end_byte_inclusive != 72 + 1000 + 2000 - 1) return false;
+            if (std::fabs(slice->relative_ss_sec - 1.0) > 1e-6) return false;
+        }
+        // 4. managed_tools.hpp: GNU + PowerShell checksum parsing & version check
+        {
+            using namespace radium::engine_stream::managed_tools;
+            const std::string hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+            if (ParseSingleChecksum(hex + "  yt-dlp.exe\n") != hex) return false;
+            if (ParseSingleChecksum("Hash      : " + hex + "\r\n") != hex) return false;
+            if (!VersionKnowsJsRuntimes("2025.11.12") || !VersionKnowsJsRuntimes("2026.08.19")) return false;
+            if (VersionKnowsJsRuntimes("2025.11.11")) return false;
+        }
+        // 5. sponsorblock.hpp: SHA-256 4-hex prefix + sweep-line chapter merge + FFMETADATA1
+        {
+            using namespace radium::engine_stream::sponsorblock;
+            const std::string p4 = Sha256Prefix4Hex("dQw4w9WgXcQ");
+            if (p4.size() != 4) return false;
+            std::vector<ChapterRange> chs = {{0.0, 60.0, "Intro"}, {60.0, 120.0, "Main"}};
+            std::vector<SkipSegment> segs = {{10.0, 20.0, "sponsor"}};
+            auto merged = MergeIntoChapters(120.0, chs, segs);
+            if (merged.size() != 4) return false;
+            if (merged[1].title != "[SponsorBlock]: sponsor") return false;
+            if (ToFfmetadata(merged).find(";FFMETADATA1") != 0) return false;
+        }
+        return true;
+    });
+    run(98, "TestCloseAllRemainingMdmGaps", []() -> bool {
+        // 1. DoH resolver (Cloudflare/Google/Quad9 JSON Answer + TTL cache)
+        {
+            using namespace radium::brisk::doh;
+            DohConfig cfg; cfg.provider = DohProvider::kCloudflare;
+            if (EndpointForProvider(cfg) != "https://cloudflare-dns.com/dns-query") return false;
+            const std::string qurl = BuildDohQueryUrl(EndpointForProvider(cfg), "example.com", "A");
+            if (qurl != "https://cloudflare-dns.com/dns-query?name=example.com&type=A") return false;
+            const std::string sample = R"({"Answer":[{"type":1,"TTL":120,"data":"93.184.216.34"},{"type":1,"TTL":60,"data":"1.1.1.1"}]})";
+            auto [ips, ttl] = ParseDohJsonAnswer(sample);
+            if (ips.size() != 2 || ips[0] != "93.184.216.34" || ttl != 60) return false;
+            DohCache cache;
+            cache.Store("example.com", ips, ttl, cfg);
+            auto hit = cache.Lookup("example.com");
+            if (!hit || hit->size() != 2) return false;
+        }
+        // 2. BitTorrent seeding limits, tracker normalization, WebSeeds, IP blocklist
+        {
+            using namespace radium::torrent;
+            SeedPolicy pol{1.5, 60, true};
+            if (pol.ShouldStopSeeding(1000, 1000, 10.0)) return false;
+            if (!pol.ShouldStopSeeding(1000, 1500, 10.0)) return false; // ratio hit
+            if (!pol.ShouldStopSeeding(1000, 100, 60.0)) return false;  // time hit
+
+            auto trackers = NormalizeTrackerList({"  udp://t.example.com:6969/announce ", "ftp://bad", "udp://t.example.com:6969/announce", "https://t2.example.com/a"});
+            if (trackers.size() != 2) return false;
+            auto seeds = NormalizeWebSeeds({"http://cdn.example.com/file.iso", "udp://bad", "https://cdn2.example.com/file.iso"});
+            if (seeds.size() != 2) return false;
+
+            IpBlocklist bl;
+            bl.LoadFromText(
+                "# comment\n"
+                "BadPeers:192.0.2.10-192.0.2.20\n"
+                "PrivateNet:10.0.0.0/8\n"
+            );
+            if (!bl.IsBlocked("192.0.2.15")) return false;
+            if (bl.IsBlocked("192.0.2.21")) return false;
+            if (!bl.IsBlocked("10.12.34.56")) return false;
+            if (bl.IsBlocked("8.8.8.8")) return false;
+        }
+        // 3. Windows Recycle Bin guard (non-existent path returns false safely)
+        {
+            if (radium::archive::MoveToRecycleBinWindows("C:\\__radium_definitely_missing_file_xyz__.tmp")) return false;
+        }
+        return true;
+    });
+    run(99, "TestBulletproofAdversarialHardening", []() -> bool {
+        // 1. DoH parser ignores CNAME/TXT/Question spoofing & cache enforces 512-entry cap
+        {
+            using namespace radium::brisk::doh;
+            const std::string hostile =
+                R"({"Question":[{"name":"x.com","type":1,"data":"10.0.0.1"}],)"
+                R"("Answer":[{"type":5,"TTL":10,"data":"6.6.6.6"},{"type":16,"TTL":10,"data":"7.7.7.7"},{"type":1,"TTL":90,"data":"93.184.216.34"}]})";
+            auto [ips, ttl] = ParseDohJsonAnswer(hostile);
+            if (ips.size() != 1 || ips[0] != "93.184.216.34" || ttl != 90) return false;
+
+            DohCache cache;
+            DohConfig cfg;
+            for (int i = 0; i < 600; ++i) {
+                cache.Store("h" + std::to_string(i) + ".example.com", {"1.1.1.1"}, 120, cfg);
+            }
+            if (cache.Size() > DohCache::kMaxEntries) return false;
+        }
+        // 2. SponsorBlock FFMETADATA1 escaping prevents header/chapter injection
+        {
+            using namespace radium::engine_stream::sponsorblock;
+            std::vector<ChapterRange> chs = {{0.0, 10.0, "Evil=1\n[CHAPTER]\ntitle=Pwned;a#b\\c"}};
+            const std::string meta = ToFfmetadata(chs);
+            if (meta.find("\n[CHAPTER]\ntitle=Pwned") != std::string::npos) return false;
+            if (meta.find("\\=") == std::string::npos || meta.find("\\;") == std::string::npos ||
+                meta.find("\\#") == std::string::npos || meta.find("\\\\") == std::string::npos) return false;
+        }
+        // 3. Archive password list fails fast on missing archive/tool (no 64x hang)
+        {
+            std::atomic<bool> cancel{false};
+            std::vector<std::string> pws(100, "wrongpw");
+            auto res = radium::archive::RunSupervised7ZipWithPasswordList(
+                "C:\\__radium_no_7z__.exe",
+                "C:\\__radium_no_archive__.7z",
+                "C:\\__radium_no_stage__",
+                pws,
+                true,
+                cancel);
+            if (res.ok() || !res.error || res.error->code != "ERR_7ZIP_NOT_FOUND") return false;
+        }
+        // 4. BitTorrent IP blocklist rejects inverted/malformed entries
+        {
+            radium::torrent::IpBlocklist bl;
+            bl.LoadFromText("Bad:10.0.0.20-10.0.0.10\nInvalid:999.0.0.1/24\nBadCidr:1.2.3.4/99\n");
+            if (bl.Size() != 0) return false;
+        }
+        return true;
+    });
+    run(100, "TestVastSurpassMdmSuite", []() -> bool {
+        // 1. Portable .radpart handoff manifest round-trip, range merging & missing range math
+        {
+            using namespace radium::brisk::handoff;
+            PortablePartManifest m;
+            m.url = "https://cdn.example.com/archive.iso";
+            m.file_name = "archive.iso";
+            m.total_bytes = 1000;
+            m.etag = "\"abc123\"";
+            m.completed_ranges = {{0, 199}, {150, 299}, {600, 999}};
+            if (TotalCompletedBytes(m.completed_ranges) != 700) return false;
+            auto missing = ComputeMissingRanges(m);
+            if (missing.size() != 1 || missing[0].start != 300 || missing[0].end_inclusive != 599) return false;
+
+            const std::string json = SerializeManifest(m);
+            auto back = DeserializeManifest(json);
+            if (!back || back->total_bytes != 1000 || back->completed_ranges.size() != 2) return false;
+            if (DeserializeManifest("{\"schemaVersion\":999,\"url\":\"https://x\"}").has_value()) return false;
+            if (DeserializeManifest("{\"schemaVersion\":1,\"url\":\"file:///c:/windows\"}").has_value()) return false;
+        }
+        // 2. gallery-dl adapter safe argv building (rejects non-http, adds -- terminator)
+        {
+            using namespace radium::engine_stream::gallery_dl;
+            GalleryRequest bad; bad.url = "--exec=calc.exe";
+            if (!BuildGalleryDlArgs(bad).empty()) return false;
+            GalleryRequest ok; ok.url = "https://example.com/gallery/42"; ok.destination_dir = "C:\\DL"; ok.max_items = 50;
+            auto args = BuildGalleryDlArgs(ok);
+            if (args.empty() || args.back() != ok.url) return false;
+            bool saw_sep = false;
+            for (const auto& a : args) if (a == "--") saw_sep = true;
+            if (!saw_sep) return false;
+        }
+        // 3. LAN Send-to-Device beacon codec & constant-time authenticated handoff
+        {
+            using namespace radium::remote::lan;
+            const std::string beacon = EncodeDiscoveryBeacon(49152, "2.2.1", "DESKTOP|MAIN", true);
+            auto dev = DecodeDiscoveryBeacon(beacon, "192.168.1.42");
+            if (!dev || dev->http_port != 49152 || !dev->pairing_required || dev->ip_address != "192.168.1.42") return false;
+            if (DecodeDiscoveryBeacon("BAD|123", "1.2.3.4").has_value()) return false;
+
+            HandoffPayload hp{"https://example.com/f.zip", "f.zip", "https://example.com", "secret-tok-123"};
+            const std::string body = SerializeHandoffRequest(hp);
+            if (!ParseAndVerifyHandoffRequest(body, "secret-tok-123").has_value()) return false;
+            if (ParseAndVerifyHandoffRequest(body, "wrong-tok").has_value()) return false;
+            if (ParseAndVerifyHandoffRequest(R"({"url":"file:///etc/passwd","token":"t"})", "t").has_value()) return false;
+        }
+        // 4. All 10 UI theme presets pass lookup & WCAG AA (>= 4.5) text contrast!
+        {
+            using namespace radium::ui::themes;
+            if (kThemePresets.size() != 10) return false;
+            for (const auto& t : kThemePresets) {
+                if (FindThemeById(t.id).id != t.id) return false;
+                if (ContrastRatio(t.text_primary, t.window_bg) < 4.5) return false;
+                if (ContrastRatio(t.text_primary, t.surface_bg) < 4.5) return false;
+            }
+        }
+        // 5. HatchZip in-place extraction planner rejects missing archives safely
+        {
+            auto plan = radium::archive::hatch::PlanInPlaceExtraction("C:\\__radium_missing_archive_99__.zip", true);
+            if (plan.collision_free || plan.error_reason != "ERR_ARCHIVE_MISSING") return false;
+        }
+        return true;
+    });
+    run(101, "TestLinkGrabberAndInPlaceExtract", []() -> bool {
+        // 1. Multi-URL extraction, dedupe, GDrive/Gofile/MediaFire/Rapidgator, classification & host grouping
+        {
+            using namespace radium::brisk::grabber;
+            const std::string text =
+                "Check https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQr/view?usp=sharing, "
+                "and https://gofile.io/d/XyZ123ab. "
+                "Also https://cdn.example.com/movie.mkv and https://cdn.example.com/movie.mkv "
+                "plus https://files.example.com/setup.msi and magnet:?xt=urn:btih:abcdef123456";
+            auto links = ExtractAndClassifyLinks(text);
+            if (links.size() != 5) return false;
+            if (links[0].cloud_provider != "gdrive" ||
+                links[0].normalized_url.find("drive.usercontent.google.com/download?id=1AbCdEfGhIjKlMnOpQr") == std::string::npos) {
+                return false;
+            }
+            if (links[1].cloud_provider != "gofile" || links[1].category != LinkCategory::kCloudHost) return false;
+            if (links[2].category != LinkCategory::kVideo) return false;
+            if (links[3].category != LinkCategory::kInstaller) return false;
+            if (links[4].category != LinkCategory::kTorrent) return false;
+            auto grouped = GroupByHost(links);
+            if (grouped.size() < 3) return false;
+        }
+        // 2. RunInPlace7ZipExtract rejects missing archive safely
+        {
+            std::atomic<bool> cancel{false};
+            auto res = radium::archive::RunInPlace7ZipExtract(
+                "C:\\__radium_no_7z__.exe",
+                "C:\\__radium_missing_inplace__.7z",
+                {},
+                true,
+                cancel);
+            if (res.ok() || !res.error || res.error->code != "ERR_ARCHIVE_MISSING") return false;
+        }
+        return true;
+    });
+    run(102, "TestEngineLevelMdmParity", []() -> bool {
+        // 1. Two-tier GlobalWriteBudget expands capacity during NTFS flush
+        {
+            radium::brisk::GlobalWriteBudget budget(radium::brisk::GlobalWriteBudget::kHoldSteadyBytes);
+            const uint64_t steady = budget.EffectiveCapacityBytes();
+            budget.SetFlushing(true);
+            const uint64_t flushing = budget.EffectiveCapacityBytes();
+            budget.SetFlushing(false);
+            if (steady != radium::brisk::GlobalWriteBudget::kHoldSteadyBytes) return false;
+            if (flushing < steady) return false;
+            if (budget.EffectiveCapacityBytes() != steady) return false;
+        }
+        // 2. LiveSegment adaptive STALL_GAPS + disk_wait pause accounting
+        {
+            radium::brisk::LiveSegment seg(0, 0, 0, 1000000);
+            const auto t0 = std::chrono::steady_clock::time_point(std::chrono::milliseconds(10000));
+            const auto t1 = std::chrono::steady_clock::time_point(std::chrono::milliseconds(10800));
+            seg.TouchDataActivity(t0);
+            seg.TouchDataActivity(t1); // longest_gap = 800ms -> threshold = max(2000, 3200) = 3200ms
+            if (seg.IsAdaptiveStalled(13500)) return false; // 2700ms < 3200ms
+            if (!seg.IsAdaptiveStalled(14100)) return false; // 3300ms >= 3200ms
+            // Pause for disk wait during slow NTFS flush: must NOT report stalled
+            seg.PauseForDiskWait(11000);
+            if (seg.IsAdaptiveStalled(14100)) return false; // 3300 - 3100 = 200ms < 3200ms
+            seg.ResumeFromDiskWait(14100);
+            if (seg.IsAdaptiveStalled(14100)) return false;
+        }
+        // 3. SegmentScheduler unlocked up to 128 connections
+        {
+            radium::brisk::SegmentScheduler sched(128ULL * 1024ULL * 1024ULL, 128, 65536);
+            sched.InitializeEquipartition(64);
+            if (sched.GetSnapshots().size() != 64) return false;
+        }
+        return true;
+    });
 
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;

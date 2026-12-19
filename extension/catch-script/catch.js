@@ -1112,7 +1112,11 @@
               const rType = this.responseType;
               if (rType === "" || rType === "text") {
                 const lower = url.toLowerCase();
-                if (lower.includes(".m3u8") || lower.includes(".mpd") || lower.includes("/youtubei/v1/player")) {
+                const respCt = (typeof this.getResponseHeader === "function"
+                  ? String(this.getResponseHeader("content-type") || "")
+                  : "").toLowerCase();
+                const isManifestCt = respCt.includes("mpegurl") || respCt.includes("dash+xml");
+                if (lower.includes(".m3u8") || lower.includes(".mpd") || lower.includes("/youtubei/v1/player") || isManifestCt) {
                   if (typeof this.responseText === "string") {
                     inspectManifestText(url, this.responseText, win.location ? win.location.href : "");
                   }
@@ -1276,124 +1280,6 @@
         binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
       }
       return win.btoa(binary);
-    }
-
-    function isServiceWorkerVirtualDownloadUrl(url) {
-      if (!url || typeof url !== "string") return false;
-      try {
-        const u = new URL(url, win.location ? win.location.href : undefined);
-        const host = u.hostname.toLowerCase();
-        if ((host === "web.telegram.org" || host.endsWith(".telegram.org")) &&
-            /^\/[akz]\/d\/[^/]+/i.test(u.pathname)) {
-          return true;
-        }
-      } catch (_) {}
-      return false;
-    }
-
-    async function streamSwDownloadFromMainWorld(href, filename, correlationId) {
-      const transferId = "sw-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
-      try {
-        const resp = await win.fetch(href, { credentials: "include" });
-        if (!resp || !resp.ok || resp.redirected || !resp.body) {
-          postToExtension({ action: "radiumSwStreamFallback", url: href, filename, correlationId });
-          return;
-        }
-        const totalBytes = Number(resp.headers.get("Content-Length")) || 0;
-        const mimeType = (resp.headers.get("Content-Type") || "application/octet-stream").split(";")[0].trim();
-        let resolvedFilename = filename || "";
-        if (!resolvedFilename) {
-          const cd = resp.headers.get("Content-Disposition") || "";
-          const utf8Match = cd.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
-          const quotedMatch = cd.match(/filename\s*=\s*"([^"]+)"/i) || cd.match(/filename\s*=\s*([^;\s]+)/i);
-          if (utf8Match && utf8Match[1]) {
-            try { resolvedFilename = decodeURIComponent(utf8Match[1].trim()); } catch (_) { resolvedFilename = utf8Match[1].trim(); }
-          } else if (quotedMatch && quotedMatch[1]) {
-            resolvedFilename = quotedMatch[1].trim();
-          }
-        }
-        postToExtension({
-          action: "radiumSwStreamStart",
-          transferId,
-          filename: resolvedFilename || "download.bin",
-          totalBytes,
-          mimeType,
-          pageUrl: win.location ? win.location.href : "",
-          correlationId
-        });
-
-        const reader = resp.body.getReader();
-        const rawSliceBytes = 196608; // 192 KiB raw -> ~256 KiB Base64
-        let buf = new Uint8Array(rawSliceBytes);
-        let bufLen = 0;
-        let chunkIndex = 0;
-        let totalRead = 0;
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (value && value.byteLength > 0) {
-            totalRead += value.byteLength;
-            let offset = 0;
-            while (offset < value.byteLength) {
-              const space = rawSliceBytes - bufLen;
-              const copyLen = Math.min(space, value.byteLength - offset);
-              buf.set(value.subarray(offset, offset + copyLen), bufLen);
-              bufLen += copyLen;
-              offset += copyLen;
-              if (bufLen === rawSliceBytes) {
-                postToExtension({
-                  action: "radiumSwStreamChunk",
-                  transferId,
-                  chunkIndex,
-                  dataBase64: arrayBufferToBase64(buf.buffer)
-                });
-                chunkIndex++;
-                bufLen = 0;
-              }
-            }
-          }
-          if (done) break;
-        }
-
-        if (bufLen > 0 || chunkIndex === 0) {
-          const tail = buf.slice(0, bufLen);
-          postToExtension({
-            action: "radiumSwStreamChunk",
-            transferId,
-            chunkIndex,
-            dataBase64: arrayBufferToBase64(tail.buffer)
-          });
-        }
-
-        postToExtension({
-          action: "radiumSwStreamComplete",
-          transferId,
-          totalBytes: totalRead || totalBytes,
-          correlationId
-        });
-      } catch (err) {
-        postToExtension({ action: "radiumSwStreamFallback", url: href, filename, correlationId });
-      }
-    }
-
-    function tryInterceptServiceWorkerClick(anchor, href, downloadAttr) {
-      if (!isServiceWorkerVirtualDownloadUrl(href)) return false;
-      if (anchor.__radiumBypass === true) {
-        delete anchor.__radiumBypass;
-        return false;
-      }
-      if (win.event && (win.event.altKey || win.event.metaKey)) {
-        return false;
-      }
-      if (!win.document || typeof win.document.createElement !== "function") {
-        return false;
-      }
-      if (anchor.__radiumSwIntercepted) return true;
-      anchor.__radiumSwIntercepted = true;
-      setTimeout(() => { try { delete anchor.__radiumSwIntercepted; } catch (_) {} }, 1000);
-      const correlationId = "sw-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
-      streamSwDownloadFromMainWorld(href, downloadAttr || "", correlationId);
-      return true;
     }
 
     const BLOB_CHUNK_STREAM_THRESHOLD_BYTES = 8 * 1024 * 1024; // 8 MiB: stay well below Chromium's 64 MiB sendMessage limit
@@ -1639,10 +1525,6 @@
             });
           }
 
-          if (tryInterceptServiceWorkerClick(this, href, downloadAttr)) {
-            return;
-          }
-
           if (tryInterceptBlobClick(this, href, downloadAttr, origAnchorClick)) {
             return;
           }
@@ -1676,10 +1558,6 @@
               });
             }
 
-            if (tryInterceptServiceWorkerClick(this, href, downloadAttr)) {
-              return true;
-            }
-
             if (tryInterceptBlobClick(this, href, downloadAttr, (el) => origDispatchEvent.call(el, ev))) {
               return true;
             }
@@ -1687,49 +1565,6 @@
         } catch (_) {}
         return origDispatchEvent.apply(this, arguments);
       };
-    }
-
-    // 4b. Hook HTMLIFrameElement.prototype.src & setAttribute for Service Worker virtual download iframes (e.g. Telegram Web K)
-    const iframeProto = (typeof win.HTMLIFrameElement !== "undefined" && win.HTMLIFrameElement.prototype) ? win.HTMLIFrameElement.prototype : null;
-    if (iframeProto) {
-      const srcDesc = Object.getOwnPropertyDescriptor(iframeProto, "src");
-      if (srcDesc && typeof srcDesc.set === "function") {
-        const origIframeSrcSet = srcDesc.set;
-        Object.defineProperty(iframeProto, "src", {
-          configurable: true,
-          enumerable: srcDesc.enumerable,
-          get: srcDesc.get,
-          set: function (val) {
-            try {
-              if (typeof val === "string" && val && !this.__radiumSwBypass) {
-                const resolved = new URL(val, win.location ? win.location.href : undefined).href;
-                if (isServiceWorkerVirtualDownloadUrl(resolved)) {
-                  const corr = "sw-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
-                  streamSwDownloadFromMainWorld(resolved, "", corr);
-                  return;
-                }
-              }
-            } catch (_) {}
-            return origIframeSrcSet.call(this, val);
-          }
-        });
-      }
-      if (typeof iframeProto.setAttribute === "function") {
-        const origIframeSetAttr = iframeProto.setAttribute;
-        iframeProto.setAttribute = function (name, val) {
-          try {
-            if (typeof name === "string" && name.toLowerCase() === "src" && typeof val === "string" && val && !this.__radiumSwBypass) {
-              const resolved = new URL(val, win.location ? win.location.href : undefined).href;
-              if (isServiceWorkerVirtualDownloadUrl(resolved)) {
-                const corr = "sw-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
-                streamSwDownloadFromMainWorld(resolved, "", corr);
-                return;
-              }
-            }
-          } catch (_) {}
-          return origIframeSetAttr.apply(this, arguments);
-        };
-      }
     }
 
     function scanDomMediaElements() {

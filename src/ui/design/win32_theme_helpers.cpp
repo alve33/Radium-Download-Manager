@@ -304,4 +304,15 @@ std::string FormatConflictPolicyLabel(ConflictPolicy p) {
     return "Auto-Rename (file (1).ext)";
 }
 
+#ifdef _WIN32
+void ApplyThemePresetById(HWND hwnd, std::string_view preset_id) {
+    const auto& preset = themes::FindThemeById(preset_id);
+    ApplyWin32AppDarkModePreference(preset.is_dark);
+    if (hwnd) {
+        ApplyDwmDarkModeAttribute(hwnd, preset.is_dark);
+        InvalidateRect(hwnd, nullptr, TRUE);
+    }
+}
+#endif
+
 } // namespace radium::ui

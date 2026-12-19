@@ -183,7 +183,6 @@ Result<void> IpcServer::Start() {
             m_session_token.push_back(kHex[b & 0xF]);
         }
         if (m_socket_path == DefaultSocketPath()) {
-            m_require_session_token.store(true);
             m_token_file_path = DefaultTokenFilePath();
             std::error_code ec_tok;
             std::filesystem::create_directories(m_token_file_path.parent_path(), ec_tok);
@@ -197,8 +196,18 @@ Result<void> IpcServer::Start() {
                 nullptr);
             if (hTok != INVALID_HANDLE_VALUE) {
                 DWORD wr = 0;
-                WriteFile(hTok, m_session_token.data(), static_cast<DWORD>(m_session_token.size()), &wr, nullptr);
+                const DWORD tok_len = static_cast<DWORD>(m_session_token.size());
+                const BOOL ok = WriteFile(hTok, m_session_token.data(), tok_len, &wr, nullptr);
                 CloseHandle(hTok);
+                if (ok && wr == tok_len) {
+                    m_require_session_token.store(true);
+                } else {
+                    RADIUM_LOG_ERROR("IpcServer", "Failed to write complete IPC session token file: " + m_token_file_path.string());
+                    m_require_session_token.store(false);
+                }
+            } else {
+                RADIUM_LOG_ERROR("IpcServer", "Failed to create IPC session token file (error=" + std::to_string(GetLastError()) + "): " + m_token_file_path.string());
+                m_require_session_token.store(false);
             }
         }
     }
@@ -406,9 +415,19 @@ void IpcServer::AcceptLoop() {
                 if (total_read != msg_len) break;
                 std::string resp = HandleJsonRpcMessage(payload);
                 uint32_t resp_len = static_cast<uint32_t>(resp.size());
-                DWORD written = 0;
-                if (!WriteFile(clientPipe, &resp_len, sizeof(resp_len), &written, nullptr)) break;
-                if (!WriteFile(clientPipe, resp.data(), resp_len, &written, nullptr)) break;
+                auto write_all = [&](const char* buf, DWORD len) -> bool {
+                    DWORD total = 0;
+                    while (total < len) {
+                        DWORD chunk = 0;
+                        if (!WriteFile(clientPipe, buf + total, len - total, &chunk, nullptr) || chunk == 0) {
+                            return false;
+                        }
+                        total += chunk;
+                    }
+                    return true;
+                };
+                if (!write_all(reinterpret_cast<const char*>(&resp_len), sizeof(resp_len))) break;
+                if (!write_all(resp.data(), resp_len)) break;
             }
             {
                 std::lock_guard<std::mutex> lk(m_clients_mutex);
@@ -597,6 +616,10 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         res["protocolVersion"] = "1.0";
         res["captureEnabled"] = m_capture_enabled.load();
         res["workersAvailable"] = m_controller.AreWorkersAvailable();
+        res["videoLookup"] = true;
+        res["sponsorBlock"] = true;
+        res["sidxClipSlicing"] = true;
+        res["localPartPreview"] = true;
         json::Array exts = {"zip", "rar", "7z", "iso", "exe", "msi", "mp4", "mkv", "webm", "mp3", "flac", "pdf", "tar", "gz", "bin"};
         res["interceptExtensions"] = std::move(exts);
         res["minCaptureSizeBytes"] = static_cast<int64_t>(s.min_capture_size_bytes);
@@ -757,6 +780,19 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
                     res["fileName"] = matched->file_name;
                     res["correlationId"] = correlation_id;
                     return MakeRpcResult(id, std::move(res)).dump();
+                }
+            }
+            // Prism capture-deadline fail-open protocol: never open a dialog or accept late
+            // after the browser's capture wait has already expired.
+            if (params.contains("deadline") && params["deadline"].is_number()) {
+                const int64_t deadline_ms = static_cast<int64_t>(params["deadline"].as_double());
+                if (deadline_ms > 0 && NowEpochMs() > deadline_ms) {
+                    json::Value late = json::Object{};
+                    late["accepted"] = false;
+                    late["started"] = false;
+                    late["reason"] = "late";
+                    late["correlationId"] = correlation_id;
+                    return MakeRpcResult(id, std::move(late)).dump();
                 }
             }
             if (t.file_name.empty()) {
@@ -1187,6 +1223,53 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         json::Value res = json::Object{};
         res["prewarming"] = true;
         res["videoId"] = vid;
+        return MakeRpcResult(id, std::move(res)).dump();
+    }
+
+    // 4b. video.lookup / video.poll (Mister-style capability-gated in-page quality ladder RPC)
+    if (method == "video.lookup" || method == "video.poll") {
+        std::string url = params.contains("url") ? params["url"].as_string() : params["watchUrl"].as_string();
+        std::string vid = params["videoId"].as_string();
+        if (vid.empty() && !url.empty()) {
+            const auto vpos = url.find("v=");
+            if (vpos != std::string::npos) {
+                vid = url.substr(vpos + 2, 11);
+            }
+        }
+        std::string cookies = params.contains("cookies") ? params["cookies"].as_string() : "";
+        const bool is_private = params["private"].as_bool(false) || params["incognito"].as_bool(false);
+        // Never leak cookies into shared cache for private/incognito lookups
+        if (is_private) cookies.clear();
+
+        auto& prewarmer = stream::YouTubeStreamPrewarmer::Instance();
+        stream::PrewarmedVideoEntry entry;
+        const auto wait_ms = (method == "video.poll")
+            ? std::chrono::milliseconds(1500)
+            : std::chrono::milliseconds(0);
+        const bool ready = !vid.empty() && prewarmer.LookupEntry(vid, entry, wait_ms);
+        if (!ready && method == "video.lookup" && !vid.empty()) {
+            prewarmer.PrewarmAsync(vid, url, cookies);
+        }
+
+        json::Value res = json::Object{};
+        res["token"] = vid;
+        res["ready"] = ready;
+        res["pending"] = !ready && !vid.empty();
+        res["private"] = is_private;
+        if (ready) {
+            res["title"] = entry.title;
+            json::Array qualities;
+            for (const auto& [label, q] : entry.qualities_by_res) {
+                json::Value qo = json::Object{};
+                qo["label"] = label;
+                qo["formatId"] = q.format_id;
+                qo["height"] = static_cast<int64_t>(q.height);
+                qo["ext"] = q.ext;
+                qo["audioOnly"] = q.is_audio_only;
+                qualities.push_back(std::move(qo));
+            }
+            res["qualities"] = std::move(qualities);
+        }
         return MakeRpcResult(id, std::move(res)).dump();
     }
 

@@ -71,15 +71,42 @@ function getNativePortRecord(hostName) {
   return record;
 }
 
-const RPC_TIMEOUT_MS = 25000;
+const RPC_TIMEOUT_MS = 20000;
+const CAPTURE_DEADLINE_MARGIN_MS = 2000;
+const HOST_MISSING_BACKOFF_MS = 5000;
+const hostMissingUntilByName = new Map();
+
+function isDefiniteNotSentError(msg) {
+  const m = String(msg || "").toLowerCase();
+  return (
+    m.includes("specified native messaging host not found") ||
+    m.includes("access to the specified native messaging host is forbidden") ||
+    m.includes("native messaging host has exited") ||
+    m.includes("native messaging runtime unavailable") ||
+    m.includes("disconnected port")
+  );
+}
 
 function sendNativePortRequest(hostName, payload) {
+  const until = hostMissingUntilByName.get(hostName) || 0;
+  if (until > Date.now()) {
+    const err = new Error(`Native host ${hostName} in missing backoff cooldown`);
+    err.deliveryNotSent = true;
+    return Promise.reject(err);
+  }
   const record = getNativePortRecord(hostName);
   const requestId = String(payload.id);
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       record.pending.delete(requestId);
-      reject(new Error(`Native Messaging RPC timed out after ${RPC_TIMEOUT_MS}ms`));
+      // Reset hung port to prevent head-of-line blocking on subsequent calls
+      record.connected = false;
+      if (nativePortRecords.get(hostName) === record) nativePortRecords.delete(hostName);
+      try { record.port.disconnect(); } catch (_) {}
+      const timeoutErr = new Error(`Native Messaging RPC timed out after ${RPC_TIMEOUT_MS}ms`);
+      // Message was already posted to the port; delivery outcome is uncertain
+      timeoutErr.deliveryUncertain = true;
+      reject(timeoutErr);
     }, RPC_TIMEOUT_MS);
     record.pending.set(requestId, { resolve, reject, timer });
     try {
@@ -87,6 +114,7 @@ function sendNativePortRequest(hostName, payload) {
     } catch (error) {
       clearTimeout(timer);
       record.pending.delete(requestId);
+      if (error && typeof error === "object") error.deliveryNotSent = true;
       reject(error);
     }
   });
@@ -99,10 +127,13 @@ const PASSIVE_DOWNLOAD_REQUEST_TYPES = new Set([
 async function refreshNativeCaptureSettings(force = false) {
   if (!force && Date.now() - captureSettingsUpdatedAt < 30000) return;
   if (captureSettingsPromise) return captureSettingsPromise;
-  captureSettingsPromise = sendNativeRpc("system.handshake", { protocolVersion: "1.0" })
+  captureSettingsPromise = sendNativeRpc("system.handshake", { protocolVersion: "1.0", noLaunch: true })
     .then((settings) => {
       const minBytes = Number(settings && settings.minCaptureSizeBytes);
       if (Number.isFinite(minBytes) && minBytes >= 0) G.minFileSizeBytes = minBytes;
+      if (settings && typeof settings.captureEnabled === "boolean") {
+        G.enableCapture = settings.captureEnabled;
+      }
       captureSettingsUpdatedAt = Date.now();
     })
     .catch(() => {})
@@ -458,13 +489,16 @@ async function sendNativeRpc(method, params = {}, customTransport = null) {
   if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.connectNative) {
     const hostsToTry = [G.nativeHostName, ...(G.fallbackNativeHostNames || [])];
     const callingExtId = (chrome.runtime && chrome.runtime.id) ? chrome.runtime.id : "unknown";
+    const isIdempotentRead = (method === "system.handshake" || method === "download.getDecision");
     let lastErrorMsg = "Native Messaging runtime unavailable";
+    let sawDeliveryUncertain = false;
 
-    for (let attempt = 1; attempt <= 3; ++attempt) {
+    for (let attempt = 1; attempt <= 2; ++attempt) {
       for (const hostName of hostsToTry) {
         if (!hostName) continue;
         try {
           const res = await sendNativePortRequest(hostName, payload);
+          hostMissingUntilByName.delete(hostName);
           logPipelineStage(correlationId, "NATIVE_RPC_RESULT", {
             method,
             hostName,
@@ -481,16 +515,32 @@ async function sendNativeRpc(method, params = {}, customTransport = null) {
           }
           lastErrorMsg = err ? err.message : String(err);
           const errType = categorizeNativeError(lastErrorMsg);
+          if (errType === "HOST_NOT_FOUND" || errType === "ACCESS_FORBIDDEN") {
+            hostMissingUntilByName.set(hostName, Date.now() + HOST_MISSING_BACKOFF_MS);
+          }
+          const definitelyNotSent = Boolean(err && err.deliveryNotSent) || isDefiniteNotSentError(lastErrorMsg);
           logPipelineStage(correlationId, "NATIVE_HOST_ATTEMPT_FAILED", {
             hostName,
             extensionId: callingExtId,
             attempt,
             error: lastErrorMsg,
-            errorCategory: errType
+            errorCategory: errType,
+            deliveryUncertain: !definitelyNotSent
           });
+          // FluxDown delivery-uncertainty invariant: never auto-replay a non-idempotent
+          // command whose wire delivery may have already reached the desktop app.
+          if (!definitelyNotSent && !isIdempotentRead) {
+            sawDeliveryUncertain = true;
+            const uncertainErr = new Error(lastErrorMsg);
+            uncertainErr.category = errType;
+            uncertainErr.extensionId = callingExtId;
+            uncertainErr.deliveryUncertain = true;
+            uncertainErr.deliveryNotSent = false;
+            throw uncertainErr;
+          }
         }
       }
-      if (attempt < 3) {
+      if (attempt < 2) {
         await new Promise((resolve) => setTimeout(resolve, 150 * attempt));
       }
     }
@@ -504,6 +554,8 @@ async function sendNativeRpc(method, params = {}, customTransport = null) {
     const finalErr = new Error(lastErrorMsg);
     finalErr.category = finalCategory;
     finalErr.extensionId = callingExtId;
+    finalErr.deliveryUncertain = sawDeliveryUncertain;
+    finalErr.deliveryNotSent = !sawDeliveryUncertain;
     throw finalErr;
   }
   throw new Error("Native Messaging runtime unavailable");
@@ -524,10 +576,35 @@ function updateTabBadge(tabId) {
 }
 
 // === Module: extension/src/03-cookie-jar.js ===
-async function collectCookiesForDownload(targetUrl, referrerUrl = "", originalUrl = "") {
+const ACCOUNT_LOCK_SITES = new Set([
+  "instagram.com", "threads.net", "facebook.com", "linkedin.com",
+  "hotstar.com", "jiocinema.com", "netflix.com", "primevideo.com"
+]);
+
+function isAccountLockSite(hostname) {
+  const h = String(hostname || "").toLowerCase();
+  for (const site of ACCOUNT_LOCK_SITES) {
+    if (h === site || h.endsWith("." + site)) return true;
+  }
+  return false;
+}
+
+function sameSchemeAndHost(a, b) {
+  if (!a || !b) return false;
+  try {
+    const ua = new URL(a);
+    const ub = new URL(b);
+    return ua.protocol === ub.protocol && ua.hostname.toLowerCase() === ub.hostname.toLowerCase();
+  } catch (_) {
+    return false;
+  }
+}
+
+async function collectCookiesForDownload(targetUrl, referrerUrl = "", originalUrl = "", options = {}) {
   const cookieMap = new Map();
   const urlsToQuery = [];
-  const domainsToQuery = new Set();
+  const opts = (options && typeof options === "object") ? options : {};
+  const storeFilter = opts.storeId ? { storeId: opts.storeId } : (opts.incognito ? { storeId: "1" } : {});
 
   const MULTI_LABEL_SUFFIXES = new Set([
     "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
@@ -545,15 +622,21 @@ async function collectCookiesForDownload(targetUrl, referrerUrl = "", originalUr
   ]);
 
   let targetBaseDomain = "";
+  let targetHostname = "";
   try {
-    const th = new URL(targetUrl).hostname.toLowerCase();
-    const tparts = th.split(".");
+    targetHostname = new URL(targetUrl).hostname.toLowerCase();
+    const tparts = targetHostname.split(".");
     if (tparts.length >= 3 && MULTI_LABEL_SUFFIXES.has(tparts.slice(-2).join("."))) {
       targetBaseDomain = tparts.slice(-3).join(".");
     } else {
-      targetBaseDomain = tparts.length >= 2 ? tparts.slice(-2).join(".") : th;
+      targetBaseDomain = tparts.length >= 2 ? tparts.slice(-2).join(".") : targetHostname;
     }
   } catch (_) {}
+
+  // Prism defense-in-depth: never attach cookies on speculative probes for account-lock sites
+  if (opts.isSpeculativeProbe && isAccountLockSite(targetHostname)) {
+    return "";
+  }
 
   const sameSiteDomain = (u) => {
     if (!targetBaseDomain || !u) return false;
@@ -577,6 +660,14 @@ async function collectCookiesForDownload(targetUrl, referrerUrl = "", originalUr
   if (originalUrl && originalUrl !== targetUrl && sameSiteDomain(originalUrl)) addTarget(originalUrl);
   if (referrerUrl && referrerUrl !== targetUrl && sameSiteDomain(referrerUrl)) addTarget(referrerUrl);
 
+  const allowStrict = sameSchemeAndHost(targetUrl, referrerUrl) || sameSchemeAndHost(targetUrl, originalUrl);
+  const topLevelSiteMatches = (partitionKey) => {
+    if (!partitionKey || !partitionKey.topLevelSite) return true;
+    const tls = partitionKey.topLevelSite;
+    return sameSchemeAndHost(tls, referrerUrl) || sameSchemeAndHost(tls, originalUrl) || sameSchemeAndHost(tls, targetUrl);
+  };
+  const nowSec = Math.floor(Date.now() / 1000);
+
   if (typeof chrome !== "undefined" && chrome.cookies && typeof chrome.cookies.getAll === "function") {
     const queryCookies = (details) => new Promise((resolve) => {
       let settled = false;
@@ -595,16 +686,23 @@ async function collectCookiesForDownload(targetUrl, referrerUrl = "", originalUr
 
     const queryTasks = [];
     for (const u of urlsToQuery) {
-      queryTasks.push(queryCookies({ url: u }));
-      // Chromium 110+ CHIPS / Partitioned cookies require partitionKey: {} (matches FDM CookieManager)
-      queryTasks.push(queryCookies({ url: u, partitionKey: {} }));
+      queryTasks.push(queryCookies(Object.assign({ url: u }, storeFilter)));
+      // Chromium 110+ CHIPS / Partitioned cookies require partitionKey: {} (matches Mister & FDM)
+      queryTasks.push(queryCookies(Object.assign({ url: u, partitionKey: {} }, storeFilter)));
     }
     try {
       const results = await Promise.all(queryTasks);
       for (const list of results) {
         if (Array.isArray(list)) {
           for (const c of list) {
-            if (c && c.name && !cookieMap.has(c.name)) {
+            if (!c || !c.name) continue;
+            // Skip expired cookies
+            if (typeof c.expirationDate === "number" && c.expirationDate > 0 && c.expirationDate < nowSec) continue;
+            // Prism SameSite=Strict discipline: do not add Strict cookies on cross-site/unknown initiator
+            if (String(c.sameSite || "").toLowerCase() === "strict" && !allowStrict) continue;
+            // Mister CHIPS partition scoping: only include partitioned cookies matching page topLevelSite
+            if (c.partitionKey && !topLevelSiteMatches(c.partitionKey)) continue;
+            if (!cookieMap.has(c.name)) {
               cookieMap.set(c.name, c.value);
             }
           }
@@ -622,26 +720,33 @@ function findRecentRequestHeadersForUrl(url) {
     const norm = normalizeCorrelationUrl(url);
     let targetOrigin = "";
     try { targetOrigin = new URL(url).origin; } catch (_) {}
+    let bestMeta = null;
+    let bestSourceUrl = "";
     for (const meta of G.requestMetaMap.values()) {
       if (meta && meta.headers) {
         const curNorm = meta.currentUrl ? normalizeCorrelationUrl(meta.currentUrl) : "";
         const initNorm = meta.initialUrl ? normalizeCorrelationUrl(meta.initialUrl) : "";
         if (curNorm === norm || initNorm === norm) {
-          const cloned = Object.assign({}, meta.headers);
-          const sourceUrl = (curNorm === norm ? meta.currentUrl : meta.initialUrl) || "";
-          let sourceOrigin = "";
-          try { sourceOrigin = new URL(sourceUrl).origin; } catch (_) {}
-          if (targetOrigin && sourceOrigin && targetOrigin !== sourceOrigin) {
-            for (const k of Object.keys(cloned)) {
-              const kl = k.toLowerCase();
-              if (kl === "cookie" || kl === "authorization" || kl === "proxy-authorization") {
-                delete cloned[k];
-              }
-            }
+          if (!bestMeta || (meta.timestamp || 0) >= (bestMeta.timestamp || 0)) {
+            bestMeta = meta;
+            bestSourceUrl = (curNorm === norm ? meta.currentUrl : meta.initialUrl) || "";
           }
-          return cloned;
         }
       }
+    }
+    if (bestMeta && bestMeta.headers) {
+      const cloned = Object.assign({}, bestMeta.headers);
+      let sourceOrigin = "";
+      try { sourceOrigin = new URL(bestSourceUrl).origin; } catch (_) {}
+      if (targetOrigin && sourceOrigin && targetOrigin !== sourceOrigin) {
+        for (const k of Object.keys(cloned)) {
+          const kl = k.toLowerCase();
+          if (kl === "cookie" || kl === "authorization" || kl === "proxy-authorization") {
+            delete cloned[k];
+          }
+        }
+      }
+      return cloned;
     }
   } catch (_) {}
   return {};
@@ -865,7 +970,9 @@ function onBeforeSendHeadersHandler(details) {
       if (!h || !h.name) continue;
       const lower = h.name.toLowerCase();
       if (lower === "referer" || lower === "origin" || lower === "cookie" ||
-          lower === "user-agent" || lower === "authorization") {
+          lower === "user-agent" || lower === "authorization" || lower === "content-type" ||
+          lower === "accept-language" || lower === "accept" ||
+          lower.startsWith("sec-ch-ua") || lower.startsWith("x-")) {
         captured[h.name] = h.value || "";
       }
     }
@@ -900,6 +1007,33 @@ function onHeadersReceivedHandler(details) {
   const tabUrl = G.tabUrlMap.get(effectiveTabId) || details.documentUrl || details.initiator || details.url;
   if (!reqHeaders.Referer && !reqHeaders.referer && tabUrl && !tabUrl.startsWith("chrome-extension:")) {
     reqHeaders.Referer = tabUrl;
+  }
+  // Ghost Set-Cookie harvesting: capture in-flight Set-Cookie pairs from response headers
+  // as a fallback for WAF/session/CHIPS cookies that cookies.getAll() may miss.
+  if (Array.isArray(details.responseHeaders)) {
+    const harvestedCookies = [];
+    for (const h of details.responseHeaders) {
+      if (h && h.name && h.name.toLowerCase() === "set-cookie" && h.value) {
+        const pair = String(h.value).split(";")[0].trim();
+        if (pair && pair.includes("=")) harvestedCookies.push(pair);
+      }
+    }
+    if (harvestedCookies.length > 0) {
+      const existing = reqHeaders.Cookie || reqHeaders.cookie || "";
+      const seen = new Set(existing.split(";").map(p => p.trim().split("=")[0]).filter(Boolean));
+      const merged = existing ? [existing] : [];
+      for (const pair of harvestedCookies) {
+        const name = pair.split("=")[0].trim();
+        if (name && !seen.has(name)) {
+          seen.add(name);
+          merged.push(pair);
+        }
+      }
+      reqHeaders.Cookie = merged.join("; ");
+      if (details.requestId && G.requestHeadersMap) {
+        G.requestHeadersMap.set(details.requestId, reqHeaders);
+      }
+    }
   }
 
   // 2a. Track HTTP Redirect chains (301, 302, 303, 307, 308) for ordinary download correlation
@@ -1389,6 +1523,13 @@ async function onDownloadCreatedHandler(
     return { intercepted: false, reason: "INVALID_DOWNLOAD_ITEM" };
   }
 
+  // Ensure SW-restarted correlation maps are restored before evaluating interception
+  if (typeof ensureSessionRestored === "function") {
+    try { await ensureSessionRestored(); } catch (_) {}
+  }
+
+  const isIncognito = Boolean(downloadItem.incognito);
+
   const rec = downloadStateMachine.getOrCreateRecord(downloadItem.id, downloadItem);
   if (typeof suggestCallback === "function") {
     rec.suggestCallback = suggestCallback;
@@ -1487,6 +1628,7 @@ async function onDownloadCreatedHandler(
   let effectiveTabId = downloadItem.tabId || (netMeta && netMeta.tabId) || rec.tabId || 0;
 
   const clickedInfo = findCorrelatedClick(effectiveTabId, downloadItem);
+  if (clickedInfo) rec.clickedInfo = clickedInfo;
   if (effectiveTabId <= 0 && clickedInfo && clickedInfo.tabId > 0) {
     effectiveTabId = clickedInfo.tabId;
   }
@@ -1718,6 +1860,11 @@ async function onDownloadCreatedHandler(
         result = await transferBlobToRadium(effectiveTabId, targetUrl, cleanFilename, mime, rec.correlationId, customTransport);
       } else {
         const postInfo = consumeCapturedPostBody(targetUrl) || consumeCapturedPostBody(rec.originalUrl);
+        const deadlineMargin = (typeof CAPTURE_DEADLINE_MARGIN_MS === "number") ? CAPTURE_DEADLINE_MARGIN_MS : 2000;
+        const rpcTimeout = (typeof RPC_TIMEOUT_MS === "number") ? RPC_TIMEOUT_MS : 20000;
+        const clickTs = (rec.clickedInfo && (rec.clickedInfo.time || rec.clickedInfo.clickTime))
+          ? (rec.clickedInfo.time || rec.clickedInfo.clickTime)
+          : Date.now();
         const offerPayload = {
           url: targetUrl,
           originalUrl: rec.originalUrl,
@@ -1726,8 +1873,11 @@ async function onDownloadCreatedHandler(
           mime,
           tabUrl: pageReferrer,
           bypassModifier: false,
+          private: isIncognito,
+          incognito: isIncognito,
           correlationId: rec.correlationId,
-          clientClickTime: (rec.clickedInfo && rec.clickedInfo.clickTime) ? rec.clickedInfo.clickTime : Date.now(),
+          clientClickTime: clickTs,
+          deadline: Date.now() + Math.max(3000, rpcTimeout - deadlineMargin),
           headers,
           autoStart: false // Browser intercepted downloads must NEVER start transferring silently!
         };
@@ -1801,7 +1951,7 @@ async function onDownloadCreatedHandler(
         });
 
         // Cancel browser download shelf cleanly.
-        // Cancel browser download shelf cleanly without activating browser shelf.
+        // Suppress browser download shelf activation on accepted handoff; browser copy is cancelled next.
         rec.suggestCallback = null;
 
         if (cancelBrowserDownloadFn) {
@@ -1858,9 +2008,11 @@ async function onDownloadCreatedHandler(
       return { intercepted: false, fallbackToBrowser: true, reason: (result && result.reason) || "DECLINED_BY_DESKTOP", mechanism: rec.mechanism, correlationId: rec.correlationId };
 
     } catch (err) {
-      // Radium unreachable or RPC error: resume native browser download safely
-      rec.state = "BROWSER_FALLBACK";
-      logPipelineStage(rec.correlationId, "FALLBACK", {
+      // FluxDown delivery-uncertainty invariant: if the request may already have reached
+      // the desktop app (timeout/lost response), do NOT auto-resume a duplicate browser copy.
+      const isUncertain = Boolean(err && err.deliveryUncertain && !err.deliveryNotSent);
+      rec.state = isUncertain ? "DELIVERY_UNCERTAIN" : "BROWSER_FALLBACK";
+      logPipelineStage(rec.correlationId, isUncertain ? "DELIVERY_UNCERTAIN" : "FALLBACK", {
         downloadId: rec.downloadId,
         error: err ? err.message : String(err),
         mechanism: rec.mechanism
@@ -1869,19 +2021,33 @@ async function onDownloadCreatedHandler(
         downloadId: rec.downloadId,
         error: err ? err.message : String(err),
         mechanism: rec.mechanism,
+        deliveryUncertain: isUncertain,
         stage: "STAGE_FAILURE_RECOVERY"
       });
-      logPipelineStage(rec.correlationId, "DOWNLOAD_FALLBACK_TO_BROWSER", {
-        downloadId: rec.downloadId,
-        error: err ? err.message : String(err),
-        mechanism: rec.mechanism,
-        stage: "STAGE_FAILURE_RECOVERY"
-      });
-      invokeSuggest({ filename: cleanFilename });
-      if (!customTransport && typeof chrome !== "undefined" && chrome.downloads && typeof chrome.downloads.resume === "function" && downloadItem.id !== undefined) {
-        try { chrome.downloads.resume(downloadItem.id, () => { if (chrome.runtime) void chrome.runtime.lastError; }); } catch (_) {}
+      if (!isUncertain) {
+        logPipelineStage(rec.correlationId, "DOWNLOAD_FALLBACK_TO_BROWSER", {
+          downloadId: rec.downloadId,
+          error: err ? err.message : String(err),
+          mechanism: rec.mechanism,
+          stage: "STAGE_FAILURE_RECOVERY"
+        });
+        invokeSuggest({ filename: cleanFilename });
+        if (!customTransport && typeof chrome !== "undefined" && chrome.downloads && typeof chrome.downloads.resume === "function" && downloadItem.id !== undefined) {
+          try { chrome.downloads.resume(downloadItem.id, () => { if (chrome.runtime) void chrome.runtime.lastError; }); } catch (_) {}
+        }
+        return { intercepted: false, fallbackToBrowser: true, error: err ? err.message : String(err), correlationId: rec.correlationId };
       }
-      return { intercepted: false, fallbackToBrowser: true, error: err ? err.message : String(err), correlationId: rec.correlationId };
+      if (typeof chrome !== "undefined" && chrome.notifications && typeof chrome.notifications.create === "function") {
+        try {
+          chrome.notifications.create({
+            type: "basic",
+            iconUrl: "icon/icon-48.png",
+            title: "Radium Download Manager",
+            message: `Delivery status unclear for ${cleanFilename || "download"}. Check Radium before retrying.`
+          });
+        } catch (_) {}
+      }
+      return { intercepted: false, deliveryUncertain: true, fallbackToBrowser: false, error: err ? err.message : String(err), correlationId: rec.correlationId };
     } finally {
       downloadStateMachine.inFlightOffers.delete(rec.downloadId);
     }
@@ -2139,9 +2305,15 @@ async function submitMediaCandidateToRadium(candidate, options = {}, customTrans
         candidate.handoffStatus = "Browser Fallback";
         return { accepted: false, fallbackToBrowser: true, url: candidate.url };
       } else if (typeof chrome !== "undefined" && chrome.downloads && chrome.downloads.download) {
+        // Mark URL as bypassed before fallback download so onDeterminingFilename never re-intercepts it
         try {
-          Promise.resolve(chrome.downloads.download({ url: candidate.url }, () => {
+          if (G.bypassUrls instanceof Set) G.bypassUrls.add(candidate.url);
+          if (G.bypassUrls instanceof Map) G.bypassUrls.set(candidate.url, Date.now());
+          Promise.resolve(chrome.downloads.download({ url: candidate.url }, (dlId) => {
             if (chrome.runtime) void chrome.runtime.lastError;
+            if (typeof dlId === "number" && G.bypassDownloadIds instanceof Set) {
+              G.bypassDownloadIds.add(dlId);
+            }
           })).catch(() => {});
         } catch (_) {}
         candidate.handoffStatus = "Browser Fallback";
@@ -2861,11 +3033,23 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
         if (acceptedTaskId) {
           sendNativeRpc("download.abortChunkedTransfer", { taskId: acceptedTaskId }).catch(() => {});
         }
+        const errMsg = err ? err.message : String(err);
+        // Notify user if transfer failed after initial ack so failure is never silent
+        if (responseSent && typeof chrome !== "undefined" && chrome.notifications && typeof chrome.notifications.create === "function") {
+          try {
+            chrome.notifications.create({
+              type: "basic",
+              iconUrl: "icon/icon-48.png",
+              title: "Radium Download Manager",
+              message: `Blob transfer failed for ${filename || "file"}: ${errMsg}`
+            });
+          } catch (_) {}
+        }
         logPipelineStage(correlationId, "BLOB_DIRECT_INTERCEPTION_FAILED", {
-          error: err ? err.message : String(err),
+          error: errMsg,
           fallbackToBrowser: !responseSent
         });
-        replyOnce({ success: false, fallbackToBrowser: true, error: err ? err.message : String(err) });
+        replyOnce({ success: false, fallbackToBrowser: true, error: errMsg });
       }
     })();
     return true;
@@ -3224,8 +3408,20 @@ function capturePostBodyFromRequest(details) {
         }
       }
       if (typeof TextDecoder === "function") {
-        post = new TextDecoder("utf-8", { fatal: false }).decode(merged);
-        postType = "application/octet-stream";
+        // Mister POST discipline: fatal UTF-8 decode prevents corrupting binary uploads;
+        // leave multipart/binary POST downloads to the browser.
+        try {
+          post = new TextDecoder("utf-8", { fatal: true }).decode(merged);
+        } catch (_) {
+          return;
+        }
+        const reqHdrs = (details.requestId && G.requestHeadersMap) ? (G.requestHeadersMap.get(details.requestId) || {}) : {};
+        const ctKey = Object.keys(reqHdrs).find(k => k.toLowerCase() === "content-type");
+        const detectedCt = ctKey ? String(reqHdrs[ctKey] || "") : "";
+        if (/^multipart\//i.test(detectedCt)) {
+          return;
+        }
+        postType = detectedCt || "application/octet-stream";
       }
     }
   }
@@ -3416,7 +3612,20 @@ if (typeof chrome !== "undefined") {
         payload.post = postInfo.post;
         payload.postType = postInfo.postType;
       }
-      sendNativeRpc("download.offer", payload).catch(() => {});
+      sendNativeRpc("download.offer", payload).catch((err) => {
+        if (typeof chrome !== "undefined" && chrome.notifications && typeof chrome.notifications.create === "function") {
+          try {
+            chrome.notifications.create({
+              type: "basic",
+              iconUrl: "icon/icon-48.png",
+              title: "Radium Download Manager",
+              message: (err && err.deliveryUncertain)
+                ? "Download delivery uncertain. Check Radium before retrying."
+                : "Could not reach Radium Desktop. Ensure it is running."
+            });
+          } catch (_) {}
+        }
+      });
     });
   }
 
@@ -3440,6 +3649,15 @@ if (typeof chrome !== "undefined") {
     if (chrome.downloads.onCreated) {
       chrome.downloads.onCreated.addListener((downloadItem) => {
         onDownloadCreatedHandler(downloadItem, null, null, null, "created").catch(() => {});
+      });
+    }
+    if (chrome.downloads.onChanged) {
+      chrome.downloads.onChanged.addListener((delta) => {
+        if (delta && delta.state && (delta.state.current === "complete" || delta.state.current === "interrupted")) {
+          if (downloadStateMachine && typeof downloadStateMachine.removeRecord === "function") {
+            downloadStateMachine.removeRecord(delta.id);
+          }
+        }
       });
     }
   }

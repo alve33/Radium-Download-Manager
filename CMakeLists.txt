@@ -226,7 +226,7 @@ target_link_libraries(radium_mdm_parity_tests PRIVATE radium_engines radium_comm
 add_executable(radium_architecture_tests tests/architecture/architecture_tests.cpp)
 target_link_libraries(radium_architecture_tests PRIVATE radium_domain)
 target_compile_definitions(radium_architecture_tests PRIVATE RADIUM_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-add_executable(N_m3u8DL-RE src/common/crypto_utils.cpp src/brisk_engine/http_client.cpp src/brisk_engine/site_handlers.cpp src/worker_stream/nm3u8dl_re_worker.cpp)
+add_executable(N_m3u8DL-RE src/common/crypto_utils.cpp src/brisk_engine/http_client.cpp src/brisk_engine/network_route_policy.cpp src/brisk_engine/site_handlers.cpp src/worker_stream/nm3u8dl_re_worker.cpp)
 
 # Build prerequisite: unit tests expect worker binary to be available
 add_dependencies(radium_unit_tests N_m3u8DL-RE)

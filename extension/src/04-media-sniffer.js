@@ -212,7 +212,9 @@ function onBeforeSendHeadersHandler(details) {
       if (!h || !h.name) continue;
       const lower = h.name.toLowerCase();
       if (lower === "referer" || lower === "origin" || lower === "cookie" ||
-          lower === "user-agent" || lower === "authorization") {
+          lower === "user-agent" || lower === "authorization" || lower === "content-type" ||
+          lower === "accept-language" || lower === "accept" ||
+          lower.startsWith("sec-ch-ua") || lower.startsWith("x-")) {
         captured[h.name] = h.value || "";
       }
     }
@@ -247,6 +249,33 @@ function onHeadersReceivedHandler(details) {
   const tabUrl = G.tabUrlMap.get(effectiveTabId) || details.documentUrl || details.initiator || details.url;
   if (!reqHeaders.Referer && !reqHeaders.referer && tabUrl && !tabUrl.startsWith("chrome-extension:")) {
     reqHeaders.Referer = tabUrl;
+  }
+  // Ghost Set-Cookie harvesting: capture in-flight Set-Cookie pairs from response headers
+  // as a fallback for WAF/session/CHIPS cookies that cookies.getAll() may miss.
+  if (Array.isArray(details.responseHeaders)) {
+    const harvestedCookies = [];
+    for (const h of details.responseHeaders) {
+      if (h && h.name && h.name.toLowerCase() === "set-cookie" && h.value) {
+        const pair = String(h.value).split(";")[0].trim();
+        if (pair && pair.includes("=")) harvestedCookies.push(pair);
+      }
+    }
+    if (harvestedCookies.length > 0) {
+      const existing = reqHeaders.Cookie || reqHeaders.cookie || "";
+      const seen = new Set(existing.split(";").map(p => p.trim().split("=")[0]).filter(Boolean));
+      const merged = existing ? [existing] : [];
+      for (const pair of harvestedCookies) {
+        const name = pair.split("=")[0].trim();
+        if (name && !seen.has(name)) {
+          seen.add(name);
+          merged.push(pair);
+        }
+      }
+      reqHeaders.Cookie = merged.join("; ");
+      if (details.requestId && G.requestHeadersMap) {
+        G.requestHeadersMap.set(details.requestId, reqHeaders);
+      }
+    }
   }
 
   // 2a. Track HTTP Redirect chains (301, 302, 303, 307, 308) for ordinary download correlation

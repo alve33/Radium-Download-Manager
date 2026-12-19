@@ -64,7 +64,7 @@ private:
 
 SegmentScheduler::SegmentScheduler(uint64_t total_bytes, uint32_t max_connections, uint64_t min_split_bytes)
     : m_total_bytes(total_bytes),
-      m_max_connections(std::clamp(max_connections, 1u, 32u)),
+      m_max_connections(std::clamp(max_connections, 1u, 128u)),
       m_min_split_bytes(std::max<uint64_t>(4096, min_split_bytes)) {}
 
 bool SegmentScheduler::ValidateSegmentPartition(const std::vector<Segment>& segments, uint64_t total_bytes) {
@@ -252,7 +252,7 @@ std::shared_ptr<LiveSegment> SegmentScheduler::AcquireNextOrStealSegment(bool al
     // Dynamic Range Splitting (Adaptive High-Velocity Bisection):
     // Ramps up connections aggressively down to 64 KiB so all workers immediately saturate available bandwidth.
     // In steady state, allows bisecting down to 128 KiB to eradicate the straggler problem near completion.
-    uint64_t floor_bytes = (active_count + 1 < m_max_connections) ? 65536ULL : 131072ULL;
+    uint64_t floor_bytes = 16384ULL;
     uint64_t min_separation = (std::max<uint64_t>)(m_min_split_bytes, floor_bytes);
 
     auto worth_splitting = [&](const std::shared_ptr<LiveSegment>& seg, uint64_t rem) -> bool {
@@ -598,7 +598,7 @@ bool SegmentScheduler::CanSplitAnySegment() const {
     if (active_count >= m_max_connections) {
         return false;
     }
-    uint64_t floor_bytes = (active_count + 1 < m_max_connections) ? 65536ULL : 131072ULL;
+    uint64_t floor_bytes = 16384ULL;
     uint64_t min_separation = (std::max<uint64_t>)(m_min_split_bytes, floor_bytes);
     const uint64_t pending_threshold = (active_count + 1 < m_max_connections)
         ? (2 * min_separation)
@@ -675,7 +675,7 @@ void SegmentScheduler::WaitForWork(int timeout_ms, const std::function<bool()>& 
         }
         if (all_done) return true;
         if (active_count < m_max_connections && m_total_bytes > 0) {
-            uint64_t floor_bytes = (active_count + 1 < m_max_connections) ? 65536ULL : 131072ULL;
+            uint64_t floor_bytes = 16384ULL;
             uint64_t min_separation = (std::max<uint64_t>)(m_min_split_bytes, floor_bytes);
             const uint64_t pending_threshold = (active_count + 1 < m_max_connections)
                 ? (2 * min_separation)
@@ -711,7 +711,7 @@ uint32_t SegmentScheduler::GetMaxConnections() const {
 
 void SegmentScheduler::SetMaxConnections(uint32_t conns) {
     SchedulerTimedLock lock(m_mutex, "scheduler_state", "SetMaxConnections");
-    m_max_connections = std::clamp(conns, 1u, 32u);
+    m_max_connections = std::clamp(conns, 1u, 128u);
 }
 
 void SegmentScheduler::ReduceConnectionsByHalf() {

@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include "common/types.hpp"
+#include "ui/design/theme_presets.hpp"
 #include "ui/design_system.hpp"
 
 #ifdef _WIN32
@@ -25,6 +26,7 @@ void ApplyWin32AppDarkModePreference(bool use_dark);
 bool ApplyDwmDarkModeAttribute(HWND hwnd, bool use_dark);
 void ApplyNativeEditTheme(HWND hwnd, bool use_dark);
 void ApplyNativeWindowTheme(HWND hwnd, const ThemePalette& palette);
+void ApplyThemePresetById(HWND hwnd, std::string_view preset_id);
 #else
 bool IsWindowsAppThemeLight();
 #endif

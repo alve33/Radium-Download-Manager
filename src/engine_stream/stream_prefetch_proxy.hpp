@@ -31,7 +31,17 @@ struct PrefetchSource {
     bool is_playlist{false};
     std::string format_id;
     std::optional<uint64_t> ends_near;
+    // Optional path to a live downloading .part file on disk. When set, byte ranges
+    // already present locally are served directly from disk without hitting upstream.
+    std::string local_part_path;
 };
+
+// Rewrites relative/absolute segment, EXT-X-KEY, EXT-X-MAP, and EXT-X-MEDIA URIs
+// inside an HLS .m3u8 playlist using |uri_mapper(resolved_url) -> proxy_url|.
+std::string RewriteM3u8PlaylistUris(
+    std::string_view playlist_text,
+    std::string_view base_url,
+    const std::function<std::string(const std::string&)>& uri_mapper);
 
 struct PrefetchRangePlan {
     uint64_t start{0};
@@ -130,8 +140,24 @@ public:
 
     uint64_t BytesDownloaded() const noexcept { return bytes_downloaded_.load(); }
     uint64_t BytesServed() const noexcept { return bytes_served_.load(); }
+    uint64_t CacheHits() const noexcept { return cache_hits_.load(); }
+    uint64_t LocalPartHits() const noexcept { return local_part_hits_.load(); }
 
 private:
+    static constexpr size_t kMaxChunkCacheBytes = 32ULL * 1024ULL * 1024ULL;
+    struct CachedChunk {
+        std::string key;
+        std::vector<uint8_t> data;
+    };
+
+    bool TryServeFromLocalPart(uintptr_t client_sock,
+                               const PrefetchSource& src,
+                               std::optional<uint64_t> req_start,
+                               std::optional<uint64_t> req_end,
+                               bool head_only);
+    bool TryGetCachedChunk(const std::string& key, std::vector<uint8_t>& out);
+    void PutCachedChunk(const std::string& key, std::vector<uint8_t> data);
+
     void AcceptLoop();
     void HandleClient(uintptr_t client_sock);
 
@@ -142,6 +168,11 @@ private:
     std::thread accept_thread_;
     std::atomic<uint64_t> bytes_downloaded_{0};
     std::atomic<uint64_t> bytes_served_{0};
+    std::atomic<uint64_t> cache_hits_{0};
+    std::atomic<uint64_t> local_part_hits_{0};
+    std::mutex cache_mutex_;
+    std::vector<CachedChunk> chunk_cache_;
+    size_t chunk_cache_bytes_{0};
 };
 
 }  // namespace radium::engine_stream

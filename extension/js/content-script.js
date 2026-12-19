@@ -805,19 +805,6 @@ function recordTrustedUserGesture(ev) {
   }
 }
 
-function isServiceWorkerVirtualDownloadUrl(url) {
-  if (!url || typeof url !== "string") return false;
-  try {
-    const u = new URL(url, (typeof location !== "undefined" ? location.href : undefined));
-    const host = u.hostname.toLowerCase();
-    if ((host === "web.telegram.org" || host.endsWith(".telegram.org")) &&
-        /^\/[akz]\/d\/[^/]+/i.test(u.pathname)) {
-      return true;
-    }
-  } catch (_) {}
-  return false;
-}
-
 function sendRuntimeMessagePromise(payload) {
   return new Promise((resolve, reject) => {
     try {
@@ -833,101 +820,6 @@ function sendRuntimeMessagePromise(payload) {
       reject(err);
     }
   });
-}
-
-function uint8ArrayToBase64(bytes) {
-  let binary = "";
-  const subChunk = 32768;
-  for (let i = 0; i < bytes.length; i += subChunk) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + subChunk, bytes.length)));
-  }
-  return btoa(binary);
-}
-
-async function streamServiceWorkerDownloadToRadium(href, filename, referrer, correlationId) {
-  try {
-    const resp = await fetch(href, { credentials: "include" });
-    if (!resp || !resp.ok || resp.redirected || !resp.body) {
-      triggerBrowserBlobFallback(href, filename);
-      return;
-    }
-    const totalBytes = Number(resp.headers.get("Content-Length")) || 0;
-    const mimeType = (resp.headers.get("Content-Type") || "application/octet-stream").split(";")[0].trim();
-    const transferId = "sw-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
-    const startRes = await sendRuntimeMessagePromise({
-      action: "startChunkedDownload",
-      transferId,
-      filename: filename || "download.bin",
-      totalBytes,
-      mimeType,
-      pageUrl: referrer,
-      correlationId
-    });
-    if (!startRes || !startRes.accepted) {
-      try { await resp.body.cancel(); } catch (_) {}
-      triggerBrowserBlobFallback(href, filename);
-      return;
-    }
-
-    const effectiveId = startRes.taskId || transferId;
-    const reader = resp.body.getReader();
-    const rawSliceBytes = 196608; // 192 KiB raw -> ~256 KiB Base64 per RPC frame
-    let buf = new Uint8Array(rawSliceBytes);
-    let bufLen = 0;
-    let chunkIndex = 0;
-    let totalRead = 0;
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (value && value.byteLength > 0) {
-        totalRead += value.byteLength;
-        let offset = 0;
-        while (offset < value.byteLength) {
-          const space = rawSliceBytes - bufLen;
-          const copyLen = Math.min(space, value.byteLength - offset);
-          buf.set(value.subarray(offset, offset + copyLen), bufLen);
-          bufLen += copyLen;
-          offset += copyLen;
-          if (bufLen === rawSliceBytes) {
-            const chunkRes = await sendRuntimeMessagePromise({
-              action: "transferDownloadChunk",
-              transferId: effectiveId,
-              chunkIndex,
-              dataBase64: uint8ArrayToBase64(buf)
-            });
-            if (!chunkRes || !chunkRes.received) {
-              throw new Error((chunkRes && chunkRes.error) || "Chunk transfer failed");
-            }
-            chunkIndex++;
-            bufLen = 0;
-          }
-        }
-      }
-      if (done) break;
-    }
-
-    if (bufLen > 0 || chunkIndex === 0) {
-      const tail = buf.subarray(0, bufLen);
-      const chunkRes = await sendRuntimeMessagePromise({
-        action: "transferDownloadChunk",
-        transferId: effectiveId,
-        chunkIndex,
-        dataBase64: uint8ArrayToBase64(tail)
-      });
-      if (!chunkRes || !chunkRes.received) {
-        throw new Error((chunkRes && chunkRes.error) || "Final chunk transfer failed");
-      }
-    }
-
-    await sendRuntimeMessagePromise({
-      action: "completeChunkedDownload",
-      transferId: effectiveId,
-      totalBytes: totalRead || totalBytes,
-      correlationId
-    });
-  } catch (err) {
-    console.warn("[Radium] Service Worker stream transfer failed:", err);
-  }
 }
 
 function handleMegaSiteDownloadClick(ev, correlationId) {
@@ -1191,19 +1083,6 @@ function handleLinkClick(ev) {
       return;
     }
 
-    // 0. Service Worker virtual download endpoints (e.g. Telegram Web K /k/d/<id>):
-    // Intercept before browser navigation consumes the single-use SW stream, and stream chunks to Radium.
-    if (isServiceWorkerVirtualDownloadUrl(href)) {
-      if (anchor.__radiumClickInFlight) return;
-      anchor.__radiumClickInFlight = true;
-      setTimeout(() => { delete anchor.__radiumClickInFlight; }, 800);
-      if (typeof ev.preventDefault === "function") ev.preventDefault();
-      if (typeof ev.stopPropagation === "function") ev.stopPropagation();
-      const swFilename = anchor.download || "";
-      streamServiceWorkerDownloadToRadium(href, swFilename, referrer, correlationId);
-      return;
-    }
-
     // 1. Browser-generated in-memory Blob and Data URLs:
     // Native browser download pipeline handles client-side files reliably without disruption.
     const isWebBlob = href.startsWith("blob:http://") || href.startsWith("blob:https://");
@@ -1350,6 +1229,40 @@ function handleMediaPlaybackEvent(ev) {
   } catch (_) {}
 }
 
+function extractAllPageImages(doc) {
+  if (!doc || !doc.querySelectorAll) return [];
+  const seen = new Set();
+  const out = [];
+  const addImg = (raw, alt = "") => {
+    if (!raw || typeof raw !== "string") return;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("data:") || trimmed.startsWith("blob:")) return;
+    let abs = trimmed;
+    try { abs = new URL(trimmed, (doc.location && doc.location.href) || undefined).href; } catch (_) {}
+    if (!/^https?:\/\//i.test(abs) || seen.has(abs)) return;
+    seen.add(abs);
+    out.push({ url: abs, alt: String(alt || "").trim() });
+  };
+  const walkRoot = (root) => {
+    if (!root || !root.querySelectorAll) return;
+    for (const img of root.querySelectorAll("img")) {
+      addImg(img.currentSrc || img.src || img.getAttribute("data-src") || "", img.alt || "");
+      const srcset = img.getAttribute("srcset") || "";
+      if (srcset) {
+        for (const candidate of srcset.split(/,\s+(?=[a-z0-9/])/i)) {
+          const u = candidate.trim().split(/\s+/)[0];
+          addImg(u, img.alt || "");
+        }
+      }
+    }
+    for (const el of root.querySelectorAll("*")) {
+      if (el.shadowRoot) walkRoot(el.shadowRoot);
+    }
+  };
+  walkRoot(doc);
+  return out.slice(0, 2000);
+}
+
 function extractEligiblePageLinks(doc) {
   if (!doc || !doc.querySelectorAll) return [];
   const anchors = Array.from(doc.querySelectorAll("a[href]"));
@@ -1431,6 +1344,24 @@ function initContentScript() {
   document.addEventListener("canplay", handleMediaPlaybackEvent, true);
   document.addEventListener("loadedmetadata", handleMediaPlaybackEvent, true);
 
+  // Ghost AttributionLedger: single arbiter of URL -> video session ownership.
+  // Provisional claims only move on a locked MSE claim so late signals never churn.
+  const attributionLedger = new Map();
+  const recordMediaAttribution = (url, sessionId, lockedByMse = false, tier = 1) => {
+    if (!url || !sessionId) return false;
+    const prev = attributionLedger.get(url);
+    if (prev && prev.lockedByMse && !lockedByMse) return false;
+    if (prev && prev.lockedByMse && lockedByMse && prev.sessionId !== sessionId) return false;
+    if (prev && !prev.lockedByMse && !lockedByMse && tier > prev.tier) return false;
+    attributionLedger.set(url, { sessionId, attributedAt: Date.now(), tier, lockedByMse });
+    if (attributionLedger.size > 512) {
+      const oldest = attributionLedger.keys().next().value;
+      if (oldest !== undefined) attributionLedger.delete(oldest);
+    }
+    return true;
+  };
+  window.__radiumAttributionLedger = attributionLedger;
+
   // 3. Relay page MAIN world messages from catch-script/catch.js to background
   g_messageListener = (ev) => {
     try {
@@ -1440,6 +1371,18 @@ function initContentScript() {
       }
       if (!ev || !ev.data) return;
       if (ev.source !== window && ev.origin !== window.location.origin) return;
+
+      if (ev.data.action === "catCatchMseBufferMatched" && ev.data.mediaSourceId && Array.isArray(ev.data.urls)) {
+        for (const u of ev.data.urls) {
+          recordMediaAttribution(u, String(ev.data.mediaSourceId), true, 0);
+        }
+        sendRuntimeMessagePromise({
+          action: "mseBufferMatched",
+          mediaSourceId: String(ev.data.mediaSourceId),
+          urls: ev.data.urls
+        }).catch(() => {});
+        return;
+      }
 
       if (ev.data.action === "radiumSwStreamStart" && ev.data.transferId) {
         const d = ev.data;
@@ -1505,16 +1448,6 @@ function initContentScript() {
 
       if (ev.data.action === "radiumSwStreamFallback" && ev.data.url) {
         triggerBrowserBlobFallback(ev.data.url, ev.data.filename || "");
-        return;
-      }
-
-      if (ev.data.action === "radiumServiceWorkerDownload" && ev.data.url) {
-        streamServiceWorkerDownloadToRadium(
-          ev.data.url,
-          ev.data.filename || "",
-          ev.data.pageUrl || (typeof location !== "undefined" ? location.href : ""),
-          ev.data.correlationId || ("sw-" + Date.now().toString(36))
-        );
         return;
       }
 
@@ -1849,6 +1782,15 @@ function initContentScript() {
         }
         return true;
       }
+      if (request && request.action === "extractPageImages") {
+        try {
+          const images = extractAllPageImages(document);
+          sendResponse({ success: true, images });
+        } catch (e) {
+          sendResponse({ success: false, error: e.message, images: [] });
+        }
+        return true;
+      }
     });
   }
 
@@ -1981,6 +1923,7 @@ if (typeof module !== "undefined" && module.exports) {
     handleLinkClick,
     handleMediaPlaybackEvent,
     extractEligiblePageLinks,
+    extractAllPageImages,
     initContentScript
   };
 }

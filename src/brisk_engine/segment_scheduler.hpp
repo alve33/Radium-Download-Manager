@@ -32,6 +32,10 @@ struct LiveSegment {
     // to keep-alive boundaries without cancelling healthy HTTP streams (UINT64_MAX = unset).
     std::atomic<uint64_t> request_end_hint{(std::numeric_limits<uint64_t>::max)()};
     std::atomic<int64_t> last_data_steady_ms{0};
+    // MDM STALL_GAPS adaptive stall detector & per-segment disk_wait pause accounting:
+    std::atomic<int64_t> longest_gap_ms{0};
+    std::atomic<int64_t> disk_wait_started_ms{0};
+    std::atomic<int64_t> disk_wait_accum_ms{0};
     std::atomic<uint64_t> last_speed_bps{0};
     // True while the current HTTP request still uses the pre-split end offset.
     // Prevents repeatedly shrinking one in-flight response before it observes
@@ -73,7 +77,40 @@ struct LiveSegment {
 
     void TouchDataActivity(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept {
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
-        last_data_steady_ms.store(ms, std::memory_order_release);
+        const int64_t prev = last_data_steady_ms.exchange(ms, std::memory_order_acq_rel);
+        const int64_t dw = disk_wait_accum_ms.exchange(0, std::memory_order_acq_rel);
+        if (prev > 0 && ms > prev) {
+            const int64_t net_gap = (ms - prev) > dw ? ((ms - prev) - dw) : 0;
+            int64_t cur_longest = longest_gap_ms.load(std::memory_order_relaxed);
+            while (net_gap > cur_longest &&
+                   !longest_gap_ms.compare_exchange_weak(cur_longest, net_gap, std::memory_order_relaxed)) {}
+        }
+    }
+
+    void PauseForDiskWait(int64_t now_ms) noexcept {
+        int64_t expected = 0;
+        disk_wait_started_ms.compare_exchange_strong(expected, now_ms, std::memory_order_acq_rel);
+    }
+
+    void ResumeFromDiskWait(int64_t now_ms) noexcept {
+        const int64_t started = disk_wait_started_ms.exchange(0, std::memory_order_acq_rel);
+        if (started > 0 && now_ms > started) {
+            disk_wait_accum_ms.fetch_add(now_ms - started, std::memory_order_acq_rel);
+        }
+    }
+
+    // MDM STALL_GAPS rule: silent for max(min_stall_ms, 4 * longest_gap_ms) excluding disk waits.
+    bool IsAdaptiveStalled(int64_t now_ms, int64_t min_stall_ms = 2000) const noexcept {
+        const int64_t last = last_data_steady_ms.load(std::memory_order_acquire);
+        if (last <= 0 || now_ms <= last) return false;
+        int64_t paused = disk_wait_accum_ms.load(std::memory_order_acquire);
+        const int64_t ongoing_dw = disk_wait_started_ms.load(std::memory_order_acquire);
+        if (ongoing_dw > 0 && now_ms > ongoing_dw) {
+            paused += (now_ms - ongoing_dw);
+        }
+        const int64_t silent = (now_ms - last) > paused ? ((now_ms - last) - paused) : 0;
+        const int64_t threshold = std::max<int64_t>(min_stall_ms, 4LL * longest_gap_ms.load(std::memory_order_relaxed));
+        return silent >= threshold;
     }
 
     Segment Snapshot() const {

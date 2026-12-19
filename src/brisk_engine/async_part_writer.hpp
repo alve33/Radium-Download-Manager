@@ -20,6 +20,10 @@ namespace radium::brisk {
 class GlobalWriteBudget {
 public:
     static constexpr uint64_t kDefaultCapacityBytes = 64ULL * 1024ULL * 1024ULL; // 64 MiB
+    // Two-tier dynamic budget matching MDM (ram.rs / download.rs):
+    // HOLD_STEADY = 32 MiB normally, expanding up to HOLD_MAX = 256 MiB during NTFS flush stalls.
+    static constexpr uint64_t kHoldSteadyBytes = 32ULL * 1024ULL * 1024ULL;
+    static constexpr uint64_t kHoldMaxBytes = 256ULL * 1024ULL * 1024ULL;
 
     explicit GlobalWriteBudget(uint64_t capacity_bytes = kDefaultCapacityBytes);
 
@@ -32,6 +36,17 @@ public:
     void Release(uint64_t bytes);
     void NotifyAll();
 
+    void SetFlushing(bool flushing) noexcept {
+        m_flushing.store(flushing, std::memory_order_release);
+        if (flushing) m_cv.notify_all();
+    }
+    bool IsFlushing() const noexcept { return m_flushing.load(std::memory_order_acquire); }
+    uint64_t EffectiveCapacityBytes() const noexcept {
+        return m_flushing.load(std::memory_order_acquire)
+            ? std::max(m_capacity, std::min(kHoldMaxBytes, ComputeSystemCappedCapacity()))
+            : m_capacity;
+    }
+
     bool UnderMemoryPressure() const noexcept;
     uint64_t UsedBytes() const noexcept;
     uint64_t AvailableBytes() const noexcept;
@@ -43,6 +58,7 @@ private:
     std::condition_variable m_cv;
     uint64_t m_used{0};
     std::atomic<uint64_t> m_used_approx{0};
+    std::atomic<bool> m_flushing{false};
 };
 
 struct AsyncPartWriterStats {
@@ -56,7 +72,7 @@ struct AsyncPartWriterStats {
 };
 
 struct AsyncPartWriterConfig {
-    size_t coalesce_bytes{1048576}; // 1 MiB
+    size_t coalesce_bytes{4ULL * 1024ULL * 1024ULL};        // MDM WRITE_MAX = 4 MiB
     std::chrono::milliseconds idle_flush_interval{200};
     std::shared_ptr<GlobalWriteBudget> budget;
     std::function<void(int segment_id, uint64_t offset, uint64_t length)> on_written;

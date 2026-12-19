@@ -47,14 +47,14 @@ bool GlobalWriteBudget::Acquire(uint64_t bytes,
     if (bytes == 0) {
         return true;
     }
-    const uint64_t effective = std::min(bytes, m_capacity);
+    const uint64_t effective = std::min(bytes, EffectiveCapacityBytes());
     std::unique_lock<std::mutex> lock(m_mu);
     auto ready = [&]() {
         if ((cancel && cancel->load(std::memory_order_acquire)) ||
             (pause && pause->load(std::memory_order_acquire))) {
             return true;
         }
-        return (m_used == 0) || (m_used + effective <= m_capacity);
+        return (m_used == 0) || (m_used + effective <= EffectiveCapacityBytes());
     };
     while (!ready()) {
         if (cancel || pause) {
@@ -91,7 +91,7 @@ void GlobalWriteBudget::NotifyAll() {
 bool GlobalWriteBudget::UnderMemoryPressure() const noexcept {
     const uint64_t used = m_used_approx.load(std::memory_order_relaxed);
     // Pressure threshold: > 75% used (< 25% remaining).
-    return (used * 4ULL) > (m_capacity * 3ULL);
+    return (used * 4ULL) > (EffectiveCapacityBytes() * 3ULL);
 }
 
 uint64_t GlobalWriteBudget::UsedBytes() const noexcept {
@@ -805,6 +805,19 @@ bool AsyncPartWriter::WriteAllAt(uint64_t offset, const uint8_t* data, size_t si
 }
 
 bool AsyncPartWriter::SyncFileToDisk() {
+    struct FlushScopeGuard {
+        GlobalWriteBudget* global_b;
+        GlobalWriteBudget* task_b;
+        FlushScopeGuard(GlobalWriteBudget* g, GlobalWriteBudget* t) : global_b(g), task_b(t) {
+            if (global_b) global_b->SetFlushing(true);
+            if (task_b) task_b->SetFlushing(true);
+        }
+        ~FlushScopeGuard() {
+            if (task_b) task_b->SetFlushing(false);
+            if (global_b) global_b->SetFlushing(false);
+        }
+    } flush_guard(m_budget.get(), m_task_budget.get());
+
 #ifdef _WIN32
     HANDLE h = m_handle ? static_cast<HANDLE>(m_handle) : INVALID_HANDLE_VALUE;
     if (h != INVALID_HANDLE_VALUE && !FlushFileBuffers(h)) {

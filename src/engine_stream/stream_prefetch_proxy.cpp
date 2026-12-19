@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <random>
 #include <sstream>
@@ -479,10 +481,12 @@ bool StreamPrefetchHttpServer::Start() {
     if (running_.load()) return true;
 
     WSADATA wsa{};
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+    const bool wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    if (!wsa_ok) return false;
 
     SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (ls == INVALID_SOCKET) {
+        WSACleanup();
         return false;
     }
 
@@ -493,12 +497,14 @@ bool StreamPrefetchHttpServer::Start() {
     if (bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
         listen(ls, SOMAXCONN) != 0) {
         closesocket(ls);
+        WSACleanup();
         return false;
     }
 
     int addr_len = sizeof(addr);
     if (getsockname(ls, reinterpret_cast<sockaddr*>(&addr), &addr_len) != 0) {
         closesocket(ls);
+        WSACleanup();
         return false;
     }
 
@@ -520,6 +526,9 @@ void StreamPrefetchHttpServer::Stop() {
     }
     if (was_running && accept_thread_.joinable()) {
         accept_thread_.join();
+    }
+    if (was_running) {
+        WSACleanup();
     }
 #endif
     port_ = 0;
@@ -612,10 +621,50 @@ void StreamPrefetchHttpServer::HandleClient(uintptr_t client_sock) {
     }
 
     const bool head_only = (method == "HEAD");
+    // Surpass partserve.rs: if a live .part file already holds the requested range locally,
+    // serve directly from disk for zero-latency preview scrubbing without redundant upstream traffic.
+    if (!src_opt->local_part_path.empty() &&
+        TryServeFromLocalPart(cs, *src_opt, req_start, req_end, head_only)) {
+        closesocket(cs);
+        return;
+    }
+
+    // Check bounded in-memory chunk cache for exact range requests (instant replay/scrub).
+    std::string cache_key;
+    if (!head_only && !src_opt->is_playlist && req_start.has_value() && req_end.has_value()) {
+        const uint64_t span = (*req_end >= *req_start) ? (*req_end - *req_start + 1) : 0;
+        if (span > 0 && span <= kPrefetchMaxChunkBytes) {
+            cache_key = src_opt->url + "#" + std::to_string(*req_start) + "-" + std::to_string(*req_end);
+            std::vector<uint8_t> cached;
+            if (TryGetCachedChunk(cache_key, cached)) {
+                std::ostringstream oss;
+                oss << "HTTP/1.1 206 Partial Content\r\n"
+                    << "Content-Length: " << cached.size() << "\r\n";
+                if (src_opt->total_size.has_value()) {
+                    oss << "Content-Range: bytes " << *req_start << "-" << *req_end
+                        << "/" << *src_opt->total_size << "\r\n";
+                }
+                oss << "Accept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+                const std::string hdr = oss.str();
+                SendAll(cs, hdr.data(), hdr.size());
+                SendAll(cs, reinterpret_cast<const char*>(cached.data()), cached.size());
+                bytes_served_.fetch_add(cached.size(), std::memory_order_relaxed);
+                cache_hits_.fetch_add(1, std::memory_order_relaxed);
+                closesocket(cs);
+                return;
+            }
+        }
+    }
+
     std::atomic<bool> cancel_flag{false};
     std::string active_url = src_opt->url;
     bool headers_sent = false;
     bool relink_attempted = false;
+    std::vector<uint8_t> cache_accum;
+    const bool should_cache = !cache_key.empty();
+    if (should_cache) {
+        cache_accum.reserve(static_cast<size_t>(std::min<uint64_t>(*req_end - *req_start + 1, kPrefetchMaxChunkBytes)));
+    }
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         auto res = radium::brisk::HttpClient::PerformGet(
@@ -655,10 +704,17 @@ void StreamPrefetchHttpServer::HandleClient(uintptr_t client_sock) {
             },
             [&](const uint8_t* data, size_t len) -> bool {
                 bytes_downloaded_.fetch_add(len, std::memory_order_relaxed);
+                if (should_cache && cache_accum.size() + len <= kPrefetchMaxChunkBytes) {
+                    cache_accum.insert(cache_accum.end(), data, data + len);
+                }
                 SendAll(cs, reinterpret_cast<const char*>(data), len);
                 bytes_served_.fetch_add(len, std::memory_order_relaxed);
                 return running_.load();
             });
+
+        if (res.ok() && should_cache && !cache_accum.empty()) {
+            PutCachedChunk(cache_key, std::move(cache_accum));
+        }
 
         if (res.ok() || headers_sent) {
             break;
@@ -666,7 +722,8 @@ void StreamPrefetchHttpServer::HandleClient(uintptr_t client_sock) {
         int status_hint = 0;
         if (res.error.has_value()) {
             const auto& code = res.error->code;
-            if (code == "ERR_HTTP_401" || code == "ERR_HTTP_403") status_hint = 403;
+            if (code == "ERR_HTTP_401") status_hint = 401;
+            else if (code == "ERR_HTTP_403") status_hint = 403;
             else if (code == "ERR_HTTP_404") status_hint = 404;
             else if (code == "ERR_HTTP_410") status_hint = 410;
         }
@@ -684,6 +741,183 @@ void StreamPrefetchHttpServer::HandleClient(uintptr_t client_sock) {
 #else
     (void)client_sock;
 #endif
+}
+
+bool StreamPrefetchHttpServer::TryServeFromLocalPart(
+    uintptr_t client_sock,
+    const PrefetchSource& src,
+    std::optional<uint64_t> req_start,
+    std::optional<uint64_t> req_end,
+    bool head_only) {
+#ifdef _WIN32
+    std::error_code ec;
+    const std::filesystem::path part_path(src.local_part_path);
+    if (!std::filesystem::exists(part_path, ec)) return false;
+    const uint64_t local_size = std::filesystem::file_size(part_path, ec);
+    if (ec || local_size == 0) return false;
+
+    const uint64_t start = req_start.value_or(0);
+    if (start >= local_size) return false;
+    const uint64_t desired_end = req_end.has_value() ? *req_end : (local_size - 1);
+    // Only serve locally when the entire requested range is already flushed to disk
+    // (or when no explicit end was given, serve up to local_size - 1).
+    if (req_end.has_value() && desired_end >= local_size) return false;
+    const uint64_t end = std::min<uint64_t>(desired_end, local_size - 1);
+    const uint64_t len = end - start + 1;
+
+    std::ifstream ifs(part_path, std::ios::binary);
+    if (!ifs.is_open()) return false;
+    ifs.seekg(static_cast<std::streamoff>(start), std::ios::beg);
+    if (!ifs) return false;
+
+    const SOCKET cs = static_cast<SOCKET>(client_sock);
+    std::ostringstream oss;
+    const bool partial = req_start.has_value() || req_end.has_value();
+    const uint64_t total_display = src.total_size.value_or(local_size);
+    oss << "HTTP/1.1 " << (partial ? "206 Partial Content" : "200 OK") << "\r\n"
+        << "Content-Length: " << len << "\r\n";
+    if (partial) {
+        oss << "Content-Range: bytes " << start << "-" << end << "/" << total_display << "\r\n";
+    }
+    oss << "Accept-Ranges: bytes\r\nX-Radium-Source: local-part\r\nConnection: close\r\n\r\n";
+    const std::string hdr = oss.str();
+    SendAll(cs, hdr.data(), hdr.size());
+
+    if (!head_only) {
+        char buf[65536];
+        uint64_t rem = len;
+        while (rem > 0 && ifs) {
+            const std::streamsize to_read = static_cast<std::streamsize>(std::min<uint64_t>(rem, sizeof(buf)));
+            ifs.read(buf, to_read);
+            const std::streamsize got = ifs.gcount();
+            if (got <= 0) break;
+            SendAll(cs, buf, static_cast<size_t>(got));
+            bytes_served_.fetch_add(static_cast<uint64_t>(got), std::memory_order_relaxed);
+            rem -= static_cast<uint64_t>(got);
+        }
+    }
+    local_part_hits_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+#else
+    (void)client_sock; (void)src; (void)req_start; (void)req_end; (void)head_only;
+    return false;
+#endif
+}
+
+bool StreamPrefetchHttpServer::TryGetCachedChunk(const std::string& key, std::vector<uint8_t>& out) {
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    for (auto it = chunk_cache_.begin(); it != chunk_cache_.end(); ++it) {
+        if (it->key == key) {
+            out = it->data;
+            // Move to back (LRU)
+            CachedChunk entry = std::move(*it);
+            chunk_cache_.erase(it);
+            chunk_cache_.push_back(std::move(entry));
+            return true;
+        }
+    }
+    return false;
+}
+
+void StreamPrefetchHttpServer::PutCachedChunk(const std::string& key, std::vector<uint8_t> data) {
+    if (data.empty() || data.size() > kMaxChunkCacheBytes) return;
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    for (auto it = chunk_cache_.begin(); it != chunk_cache_.end(); ++it) {
+        if (it->key == key) {
+            chunk_cache_bytes_ -= it->data.size();
+            chunk_cache_.erase(it);
+            break;
+        }
+    }
+    while (!chunk_cache_.empty() && chunk_cache_bytes_ + data.size() > kMaxChunkCacheBytes) {
+        chunk_cache_bytes_ -= chunk_cache_.front().data.size();
+        chunk_cache_.erase(chunk_cache_.begin());
+    }
+    chunk_cache_bytes_ += data.size();
+    chunk_cache_.push_back(CachedChunk{key, std::move(data)});
+}
+
+namespace {
+
+std::string ResolveRelativeHlsUri(std::string_view base_url, std::string_view ref) {
+    if (ref.rfind("http://", 0) == 0 || ref.rfind("https://", 0) == 0 ||
+        ref.rfind("data:", 0) == 0 || ref.rfind("skd://", 0) == 0) {
+        return std::string(ref);
+    }
+    const auto scheme_end = base_url.find("://");
+    if (scheme_end == std::string_view::npos) return std::string(ref);
+    const auto authority_end = base_url.find('/', scheme_end + 3);
+    const std::string_view origin = (authority_end == std::string_view::npos)
+        ? base_url
+        : base_url.substr(0, authority_end);
+    if (!ref.empty() && ref.front() == '/') {
+        return std::string(origin) + std::string(ref);
+    }
+    const auto last_slash = base_url.rfind('/');
+    if (last_slash == std::string_view::npos || last_slash < scheme_end + 3) {
+        return std::string(origin) + "/" + std::string(ref);
+    }
+    return std::string(base_url.substr(0, last_slash + 1)) + std::string(ref);
+}
+
+std::string RewriteUriAttribute(
+    std::string_view line,
+    std::string_view base_url,
+    const std::function<std::string(const std::string&)>& uri_mapper) {
+    constexpr std::string_view kKey = "URI=\"";
+    const auto pos = line.find(kKey);
+    if (pos == std::string_view::npos) return std::string(line);
+    const auto val_start = pos + kKey.size();
+    const auto val_end = line.find('"', val_start);
+    if (val_end == std::string_view::npos) return std::string(line);
+    const std::string orig = std::string(line.substr(val_start, val_end - val_start));
+    const std::string resolved = ResolveRelativeHlsUri(base_url, orig);
+    const std::string mapped = uri_mapper(resolved);
+    std::string out;
+    out.reserve(line.size() + mapped.size());
+    out.append(line.substr(0, val_start));
+    out.append(mapped);
+    out.append(line.substr(val_end));
+    return out;
+}
+
+}  // namespace
+
+std::string RewriteM3u8PlaylistUris(
+    std::string_view playlist_text,
+    std::string_view base_url,
+    const std::function<std::string(const std::string&)>& uri_mapper) {
+    if (!uri_mapper) return std::string(playlist_text);
+    std::string out;
+    out.reserve(playlist_text.size() + 256);
+    size_t pos = 0;
+    while (pos <= playlist_text.size()) {
+        const size_t nl = playlist_text.find('\n', pos);
+        const bool has_nl = (nl != std::string_view::npos);
+        std::string_view raw_line = has_nl ? playlist_text.substr(pos, nl - pos) : playlist_text.substr(pos);
+        const bool had_cr = (!raw_line.empty() && raw_line.back() == '\r');
+        if (had_cr) raw_line.remove_suffix(1);
+
+        if (!raw_line.empty()) {
+            if (raw_line.front() == '#') {
+                if (raw_line.rfind("#EXT-X-KEY:", 0) == 0 ||
+                    raw_line.rfind("#EXT-X-MAP:", 0) == 0 ||
+                    raw_line.rfind("#EXT-X-MEDIA:", 0) == 0) {
+                    out += RewriteUriAttribute(raw_line, base_url, uri_mapper);
+                } else {
+                    out.append(raw_line);
+                }
+            } else {
+                const std::string resolved = ResolveRelativeHlsUri(base_url, raw_line);
+                out += uri_mapper(resolved);
+            }
+        }
+        if (!has_nl) break;
+        if (had_cr) out.push_back('\r');
+        out.push_back('\n');
+        pos = nl + 1;
+    }
+    return out;
 }
 
 }  // namespace radium::engine_stream

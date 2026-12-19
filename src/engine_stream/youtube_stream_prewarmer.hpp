@@ -24,6 +24,7 @@
 #include "common/path_sanitizer.hpp"
 #include "common/process_utils.hpp"
 #include "engine_stream/nm3u8dl_re_adapter.hpp"
+#include "engine_stream/video_extractor.hpp"
 
 namespace radium::stream {
 
@@ -76,6 +77,26 @@ public:
         }
     }
 
+    static uint64_t ExtractExpireEpoch(const std::string& url) {
+        static const std::regex kExpireRe(R"([?&]expire=(\d{9,12}))");
+        std::smatch m;
+        if (std::regex_search(url, m, kExpireRe)) {
+            try {
+                return std::stoull(m[1].str());
+            } catch (...) {}
+        }
+        return 0;
+    }
+
+    static bool IsUrlFresh(const std::string& url, uint64_t known_expire = 0, uint64_t safety_skew_sec = 60) {
+        uint64_t exp = known_expire > 0 ? known_expire : ExtractExpireEpoch(url);
+        if (exp == 0) return true;
+        auto now_sec = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+        return now_sec + safety_skew_sec < exp;
+    }
+
     void PrewarmAsync(const std::string& video_id_in, const std::string& watch_url_in, const std::string& cookie_str = "") {
         std::string vid = video_id_in;
         std::string url = watch_url_in;
@@ -95,7 +116,8 @@ public:
                 if (it->second.is_fetching) return; // already in flight
                 if (it->second.is_ready) {
                     auto age_sec = std::chrono::duration_cast<std::chrono::seconds>(now - it->second.fetched_tp).count();
-                    if (age_sec < 7200) return; // cache valid for 2 hours
+                    const bool url_fresh = !it->second.best_video_url.empty() && IsUrlFresh(it->second.best_video_url);
+                    if (age_sec < 7200 && url_fresh) return; // respect actual URL expire= timestamp
                 }
             }
 
@@ -154,6 +176,30 @@ public:
             return it->second.title;
         }
         return "";
+    }
+
+    bool LookupEntry(const std::string& video_id_in,
+                     PrewarmedVideoEntry& out_entry,
+                     std::chrono::milliseconds wait_for_inflight = std::chrono::milliseconds(0)) {
+        if (video_id_in.empty()) return false;
+        std::unique_lock<std::mutex> lock(m_mutex);
+        auto it = m_cache.find(video_id_in);
+        if (it != m_cache.end() && it->second.is_ready) {
+            out_entry = it->second;
+            return true;
+        }
+        if (wait_for_inflight.count() > 0 && it != m_cache.end() && it->second.is_fetching) {
+            m_cv.wait_for(lock, wait_for_inflight, [&]() {
+                auto iter = m_cache.find(video_id_in);
+                return iter == m_cache.end() || !iter->second.is_fetching || iter->second.is_ready;
+            });
+            it = m_cache.find(video_id_in);
+            if (it != m_cache.end() && it->second.is_ready) {
+                out_entry = it->second;
+                return true;
+            }
+        }
+        return false;
     }
 
     bool ResolveSync(const std::string& video_id_in, const std::string& watch_url_in,
@@ -365,10 +411,10 @@ private:
                 L"--cache-dir",
                 cache_dir.wstring()
             };
-            std::filesystem::path node_bin = PathSanitizer::FindWorkerBinary("node", PathSanitizer::GetExecutableDir());
-            if (std::filesystem::exists(node_bin, ec)) {
+            if (auto rt = radium::engine_stream::VideoExtractionManager::FindBestJsRuntime(PathSanitizer::GetExecutableDir())) {
                 argv.push_back(L"--js-runtimes");
-                argv.push_back(L"node:" + node_bin.wstring());
+                std::wstring wname(rt->name.begin(), rt->name.end());
+                argv.push_back(wname + L":" + rt->path.wstring());
             }
             std::filesystem::path prewarm_dir = PathSanitizer::GetDefaultAppDataDir() / "tmp" / "prewarm";
             std::filesystem::path tmp_cookies;

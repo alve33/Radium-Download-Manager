@@ -26,6 +26,7 @@ void PrintUsage() {
         << "  radium-cli verify <file> [--sha256 <hex> | --crc32 <hex>] [--json]\n"
         << "  radium-cli extract <archive> [--out <dir>] [--json]\n"
         << "  radium-cli tasks [--db <path>] [--json]\n"
+        << "  radium-cli /d <url> [/p <dir>] [/f <name>] [/n] [/a] [/s] [/q]  (IDM-compatible switches)\n"
         << "  radium-cli --version\n";
 }
 
@@ -56,16 +57,49 @@ int main(int argc, char* argv[]) {
     bool json_out = false;
     std::string expected_sha256;
     std::string expected_crc32;
+    std::string custom_file_name;
+    bool idm_silent = false;
+    bool idm_queue_only = false;
 
-    for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--out" && i + 1 < argc) out_dir = argv[++i];
-        else if (a == "--db" && i + 1 < argc) db_path = argv[++i];
-        else if (a == "--connections" && i + 1 < argc) connections = static_cast<uint32_t>(std::stoul(argv[++i]));
-        else if (a == "--sha256" && i + 1 < argc) expected_sha256 = argv[++i];
-        else if (a == "--crc32" && i + 1 < argc) expected_crc32 = argv[++i];
-        else if (a == "--json") json_out = true;
-        else if (target.empty() && !a.empty() && a[0] != '-') target = a;
+    // IDM-compatible Windows switch normalization: /d <url> [/p <dir>] [/f <name>] [/n] [/a] [/s] [/q]
+    auto is_idm_switch = [](const std::string& s) {
+        return s.size() == 2 && (s[0] == '/' || s[0] == '-') &&
+               (s[1] == 'd' || s[1] == 'D' || s[1] == 'p' || s[1] == 'P' ||
+                s[1] == 'f' || s[1] == 'F' || s[1] == 'n' || s[1] == 'N' ||
+                s[1] == 'a' || s[1] == 'A' || s[1] == 's' || s[1] == 'S' ||
+                s[1] == 'q' || s[1] == 'Q');
+    };
+    if (is_idm_switch(cmd)) {
+        cmd = "download";
+        for (int i = 1; i < argc; ++i) {
+            std::string a = argv[i];
+            if ((a == "/d" || a == "/D" || a == "-d") && i + 1 < argc) target = argv[++i];
+            else if ((a == "/p" || a == "/P" || a == "-p") && i + 1 < argc) out_dir = argv[++i];
+            else if ((a == "/f" || a == "/F" || a == "-f") && i + 1 < argc) custom_file_name = argv[++i];
+            else if (a == "/n" || a == "/N" || a == "-n") idm_silent = true;
+            else if (a == "/a" || a == "/A" || a == "-a") idm_queue_only = true;
+            else if (a == "/s" || a == "/S" || a == "-s") idm_queue_only = false;
+            else if (a == "/q" || a == "/Q" || a == "-q") { (void)idm_silent; }
+            else if (a == "--json") json_out = true;
+        }
+    } else {
+        for (int i = 2; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--out" && i + 1 < argc) out_dir = argv[++i];
+            else if (a == "--db" && i + 1 < argc) db_path = argv[++i];
+            else if (a == "--connections" && i + 1 < argc) {
+                try {
+                    auto n = std::stoul(argv[++i]);
+                    connections = static_cast<uint32_t>(std::clamp<unsigned long>(n, 1UL, 32UL));
+                } catch (...) {
+                    connections = 8;
+                }
+            }
+            else if (a == "--sha256" && i + 1 < argc) expected_sha256 = argv[++i];
+            else if (a == "--crc32" && i + 1 < argc) expected_crc32 = argv[++i];
+            else if (a == "--json") json_out = true;
+            else if (target.empty() && !a.empty() && a[0] != '-') target = a;
+        }
     }
 
     if (cmd == "verify") {
@@ -163,15 +197,30 @@ int main(int argc, char* argv[]) {
         radium::TaskModel tm;
         tm.url = target;
         tm.save_dir = radium::PathSanitizer::PathToUtf8(out_dir);
+        if (!custom_file_name.empty()) {
+            tm.file_name = radium::PathSanitizer::SanitizeFileName(custom_file_name);
+        }
         tm.max_connections = connections;
         if (cmd == "stream") tm.task_type = radium::TaskType::kStreamHls;
-        auto add_res = controller.AddTask(std::move(tm), true);
+        auto add_res = controller.AddTask(std::move(tm), !idm_queue_only);
         if (!add_res.ok()) {
             std::cerr << "AddTask failed: " << (add_res.error ? add_res.error->message : "unknown") << "\n";
             controller.Shutdown();
             return 1;
         }
         const std::string tid = add_res.value->task_id;
+        if (idm_queue_only) {
+            if (json_out) {
+                radium::json::Object obj;
+                obj["task_id"] = tid;
+                obj["queued"] = true;
+                std::cout << radium::json::Value(std::move(obj)).dump() << "\n";
+            } else {
+                std::cout << tid << " -> QUEUED\n";
+            }
+            controller.Shutdown();
+            return 0;
+        }
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300000);
         std::optional<radium::TaskModel> final_t;
         while (std::chrono::steady_clock::now() < deadline) {
