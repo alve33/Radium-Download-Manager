@@ -178,6 +178,13 @@ void DownloadController::PersistLoop() {
 }
 
 void DownloadController::FlushDirtyProgressOnce() {
+    {
+        auto dirty_hp = brisk::policy::EndpointConcurrencyLimiter::ExportGlobalDirtyPolicies();
+        if (!dirty_hp.empty()) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            (void)m_store.UpsertHostPolicies(dirty_hp);
+        }
+    }
     std::vector<TaskProgressRecord> batch;
     {
         std::lock_guard<std::mutex> lock(m_mutex);

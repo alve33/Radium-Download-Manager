@@ -10961,13 +10961,24 @@ int main(int argc, char** argv) {
             std::filesystem::remove(tmp_db, ec);
             if (!ok) return false;
         }
-        // 6. RedactSensitiveQueryParams strips signed/token query keys from .radpart.json URLs
+        // 6. RedactSensitiveQueryParams & SerializeManifest strip userinfo, fragment, and signed/token query keys
         {
             using radium::brisk::handoff::RedactSensitiveQueryParams;
+            using radium::brisk::handoff::PortablePartManifest;
+            using radium::brisk::handoff::SerializeManifest;
             const std::string dirty =
-                "https://cdn.example.com/file.bin?v=2&X-Amz-Signature=deadbeef&token=secret&expires=9999&sig=abc&keep=1#frag";
+                "https://alice:hunter2@cdn.example.com/file.bin?v=2&X-Amz-Signature=deadbeef&token=secret&expires=9999&sig=abc&keep=1#frag";
             const std::string clean = RedactSensitiveQueryParams(dirty);
-            if (clean != "https://cdn.example.com/file.bin?v=2&keep=1#frag") return false;
+            if (clean != "https://cdn.example.com/file.bin?v=2&keep=1") return false;
+            PortablePartManifest m;
+            m.url = dirty;
+            m.file_name = "file.bin";
+            const std::string json_out = SerializeManifest(m);
+            if (json_out.find("hunter2") != std::string::npos ||
+                json_out.find("deadbeef") != std::string::npos ||
+                json_out.find("#frag") != std::string::npos) {
+                return false;
+            }
             const std::string untouched = "https://cdn.example.com/a.zip?version=10";
             if (RedactSensitiveQueryParams(untouched) != untouched) return false;
         }

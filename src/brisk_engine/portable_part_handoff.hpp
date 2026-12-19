@@ -86,18 +86,34 @@ inline std::vector<ByteRange> ComputeMissingRanges(const PortablePartManifest& m
     return missing;
 }
 
-// Strips sensitive/signed query parameters from URLs before persisting to a shareable .radpart.json sidecar.
+// Strips userinfo (user:pass@), fragment (#...), and sensitive/signed query parameters
+// from URLs before persisting to a shareable .radpart.json sidecar.
 inline std::string RedactSensitiveQueryParams(std::string_view url) {
+    // Strip userinfo (scheme://user:pass@host -> scheme://host)
+    std::string stripped;
+    const size_t scheme_end = url.find("://");
+    if (scheme_end != std::string_view::npos) {
+        const size_t auth_start = scheme_end + 3;
+        const size_t auth_end = url.find_first_of("/?#", auth_start);
+        const size_t at_pos = url.find('@', auth_start);
+        if (at_pos != std::string_view::npos &&
+            (auth_end == std::string_view::npos || at_pos < auth_end)) {
+            stripped.reserve(url.size());
+            stripped.append(url.substr(0, auth_start));
+            stripped.append(url.substr(at_pos + 1));
+            url = stripped;
+        }
+    }
+    // Always strip fragment (#...)
+    const size_t hash_pos = url.find('#');
+    if (hash_pos != std::string_view::npos) {
+        url = url.substr(0, hash_pos);
+    }
+
     const size_t qpos = url.find('?');
     if (qpos == std::string_view::npos) return std::string(url);
-    const size_t hash_pos = url.find('#', qpos);
     const std::string_view base = url.substr(0, qpos);
-    const std::string_view query = (hash_pos == std::string_view::npos)
-                                       ? url.substr(qpos + 1)
-                                       : url.substr(qpos + 1, hash_pos - qpos - 1);
-    const std::string_view frag = (hash_pos == std::string_view::npos)
-                                      ? std::string_view{}
-                                      : url.substr(hash_pos);
+    const std::string_view query = url.substr(qpos + 1);
 
     auto lower = [](std::string_view sv) {
         std::string s(sv);
@@ -117,7 +133,6 @@ inline std::string RedactSensitiveQueryParams(std::string_view url) {
 
     std::string kept;
     size_t pos = 0;
-    bool redacted_any = false;
     while (pos <= query.size()) {
         const size_t amp = query.find('&', pos);
         const std::string_view pair = (amp == std::string_view::npos)
@@ -126,9 +141,7 @@ inline std::string RedactSensitiveQueryParams(std::string_view url) {
         if (!pair.empty()) {
             const size_t eq = pair.find('=');
             const std::string_view key = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
-            if (is_sensitive_key(key)) {
-                redacted_any = true;
-            } else {
+            if (!is_sensitive_key(key)) {
                 if (!kept.empty()) kept.push_back('&');
                 kept.append(pair);
             }
@@ -136,20 +149,19 @@ inline std::string RedactSensitiveQueryParams(std::string_view url) {
         if (amp == std::string_view::npos) break;
         pos = amp + 1;
     }
-    if (!redacted_any) return std::string(url);
     std::string out(base);
     if (!kept.empty()) {
         out.push_back('?');
         out.append(kept);
     }
-    out.append(frag);
     return out;
 }
 
 inline std::string SerializeManifest(const PortablePartManifest& m) {
     json::Object root;
     root["schemaVersion"] = static_cast<int64_t>(m.schema_version);
-    root["url"] = m.url;
+    // Redact inside SerializeManifest itself so no caller can accidentally leak credentials.
+    root["url"] = RedactSensitiveQueryParams(m.url);
     root["fileName"] = m.file_name;
     root["totalBytes"] = static_cast<int64_t>(m.total_bytes);
     root["etag"] = m.etag;

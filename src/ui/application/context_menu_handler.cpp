@@ -307,6 +307,15 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                         }
                     }
                 }
+            } else if (cmd == IDM_CTX_PREVIEW_DOWNLOAD) {
+                if (!sel.empty()) {
+                    const std::string preview_url = ctx->controller->GetPreviewUrl(sel);
+                    if (!preview_url.empty()) {
+                        ShellExecuteW(hwnd, L"open", Utf8ToW(preview_url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    } else {
+                        MessageBoxW(hwnd, L"Preview proxy could not start for this download.", L"Preview Unavailable", MB_OK | MB_ICONINFORMATION);
+                    }
+                }
             } else if (cmd == IDM_CTX_EXPORT_TASKS) {
                 auto exp_str = ctx->controller->ExportTasksData(storage::ExportFormat::kJson);
                 if (exp_str.ok()) {

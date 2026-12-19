@@ -133,6 +133,34 @@ Result<void> DownloadController::Initialize() {
         if (auto hp_res = m_store.LoadHostPolicies(); hp_res.ok() && !hp_res.value->empty()) {
             brisk::policy::EndpointConcurrencyLimiter::ImportGlobalPolicies(*hp_res.value, NowEpochMs());
         }
+        // Map persisted AppSettings into FeatureModuleConfig so enabled services actually start.
+        if (m_settings.remote_control_enabled) {
+            m_cfg.features.enable_remote_control = true;
+            if (m_cfg.features.remote_control_port == 0) {
+                m_cfg.features.remote_control_port = m_settings.remote_control_port > 0
+                                                         ? m_settings.remote_control_port
+                                                         : static_cast<uint16_t>(8463);
+            }
+        }
+        if (m_settings.aria2_rpc_enabled) {
+            m_cfg.features.enable_aria2_rpc = true;
+            if (m_cfg.features.aria2_rpc_port == 0) {
+                m_cfg.features.aria2_rpc_port = m_settings.aria2_rpc_port > 0
+                                                    ? m_settings.aria2_rpc_port
+                                                    : static_cast<uint16_t>(6800);
+            }
+            if (m_cfg.features.aria2_rpc_secret.empty()) {
+                m_cfg.features.aria2_rpc_secret = m_settings.aria2_rpc_secret;
+            }
+        }
+        if (m_settings.cnl2_enabled) {
+            m_cfg.features.enable_cnl2 = true;
+            if (m_cfg.features.cnl2_port == 0) {
+                m_cfg.features.cnl2_port = m_settings.cnl2_port > 0
+                                               ? m_settings.cnl2_port
+                                               : static_cast<uint16_t>(9666);
+            }
+        }
 
         // Existing installations with persisted tasks must not be treated as a fresh install
         // for first-launch browser extension onboarding.
@@ -2153,6 +2181,12 @@ void DownloadController::StopPreviewServer() {
     if (server) {
         server->Stop();
     }
+}
+
+Result<void> DownloadController::ClearLearnedHostPolicies() {
+    brisk::policy::EndpointConcurrencyLimiter::ClearGlobalPolicies();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_store.ClearHostPolicies();
 }
 
 std::vector<brisk::grabber::GrabbedLink> DownloadController::ClassifyUrlsForGrabber(

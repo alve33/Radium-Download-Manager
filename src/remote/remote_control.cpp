@@ -752,6 +752,11 @@ std::string RemoteControlServer::HandleHttpRequest(
         out_status = 200;
         return json::Value(std::move(res)).dump();
     }
+    if (method == "POST" && path == "/api/host-policy/clear") {
+        auto r = m_controller.ClearLearnedHostPolicies();
+        out_status = r.ok() ? 200 : 500;
+        return r.ok() ? R"({"ok":true})" : R"({"error":"Failed to clear host policies"})";
+    }
     out_status = 404;
     return R"({"error":"Not found"})";
 }

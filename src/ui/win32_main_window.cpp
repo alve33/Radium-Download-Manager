@@ -1001,6 +1001,7 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                             (lower_name.size() >= 5 && lower_name.compare(lower_name.size() - 5, 5, ".webm") == 0);
             if (is_video) {
                 AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_TRIM_VIDEO, L"Trim Video Segment (FFmpeg)...");
+                AppendMenuW(hToolsSub, MF_STRING, IDM_CTX_PREVIEW_DOWNLOAD, L"Preview While Downloading...");
             }
             AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hToolsSub), L"More Tools");
 

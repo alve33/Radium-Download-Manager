@@ -160,6 +160,13 @@ public:
         return std::nullopt;
     }
 
+    static void ClearGlobalPolicies() {
+        auto& g = GlobalState();
+        std::unique_lock lock(g.mutex);
+        g.loaded.clear();
+        g.dirty.clear();
+    }
+
     static void RecordGlobalPolicyUpdate(const HostPolicyRow& row) {
         if (row.host.empty()) return;
         auto& g = GlobalState();

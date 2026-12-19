@@ -417,6 +417,7 @@ public:
     // Preview while downloading (loopback range-prefetch proxy) & Link Grabber classification
     std::string GetPreviewUrl(const std::string& task_id);
     void StopPreviewServer();
+    Result<void> ClearLearnedHostPolicies();
     static std::vector<brisk::grabber::GrabbedLink> ClassifyUrlsForGrabber(const std::string& text, size_t max_links = 5000);
 
 private:
