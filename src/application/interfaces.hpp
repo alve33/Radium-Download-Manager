@@ -120,6 +120,11 @@ public:
         }
     }
 
+    void Clear() {
+        ShutdownAll();
+        m_modules.clear();
+    }
+
     const std::vector<std::unique_ptr<IFeatureModule>>& Modules() const noexcept {
         return m_modules;
     }

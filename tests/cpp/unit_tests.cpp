@@ -11008,6 +11008,63 @@ int main(int argc, char** argv) {
         }
         return true;
     });
+    run(104, "TestPhase0LiveFeatureRestartPairingAndDpapiSecret", []() -> bool {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_phase0_e2e";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+
+        radium::ControllerConfig cfg;
+        cfg.state_db_path = tmp_dir / "state.db";
+        cfg.default_download_dir = tmp_dir / "downloads";
+        cfg.temp_root_dir = tmp_dir / "temp";
+        radium::DownloadController ctrl(cfg);
+        if (!ctrl.Initialize().ok()) {
+            std::filesystem::remove_all(tmp_dir, ec);
+            return false;
+        }
+        // Initially off by default
+        if (ctrl.IsRemoteControlRunning()) {
+            ctrl.Shutdown();
+            std::filesystem::remove_all(tmp_dir, ec);
+            return false;
+        }
+        if (ctrl.GenerateRemotePairingCode().ok()) {
+            ctrl.Shutdown();
+            std::filesystem::remove_all(tmp_dir, ec);
+            return false;
+        }
+
+        // Enable Remote Control live via UpdateSettings() + pass plaintext aria2_rpc_secret
+        auto s = ctrl.GetSettings();
+        s.remote_control_enabled = true;
+        s.remote_control_port = 18463;
+        s.aria2_rpc_secret = "my-plaintext-aria2-secret";
+        if (!ctrl.UpdateSettings(s).ok()) {
+            ctrl.Shutdown();
+            std::filesystem::remove_all(tmp_dir, ec);
+            return false;
+        }
+
+        // Verify aria2_rpc_secret was migrated to dpapi:<base64> at rest
+        const auto saved_secret = ctrl.GetSettings().aria2_rpc_secret;
+        const bool secret_protected = (saved_secret.rfind("dpapi:", 0) == 0 &&
+                                       saved_secret.find("my-plaintext-aria2-secret") == std::string::npos);
+
+        // Verify RemoteControlServer started live and generates real 6-digit code
+        const bool running = ctrl.IsRemoteControlRunning();
+        auto code_res = ctrl.GenerateRemotePairingCode();
+        const bool code_ok = (code_res.ok() && code_res.value->size() == 6);
+
+        // Disable Remote Control live via UpdateSettings() and verify clean shutdown
+        s.remote_control_enabled = false;
+        (void)ctrl.UpdateSettings(s);
+        const bool stopped = !ctrl.IsRemoteControlRunning();
+
+        ctrl.Shutdown();
+        std::filesystem::remove_all(tmp_dir, ec);
+        return secret_protected && running && code_ok && stopped;
+    });
 
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;

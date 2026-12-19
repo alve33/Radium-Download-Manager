@@ -317,15 +317,35 @@ std::shared_ptr<LiveSegment> SegmentScheduler::AcquireNextOrStealSegment(bool al
         return left_ms >= min_worth_ms;
     };
 
-    // Pass 1: candidate segments without split_pending
+    // Pass 1: candidate segments without split_pending.
+    // Pick the segment that would finish LAST (longest ETA = remaining / speed),
+    // falling back to largest remaining bytes when speed is not yet measured.
+    uint64_t best_eta_ms = 0;
+    auto estimated_eta_ms = [](const std::shared_ptr<LiveSegment>& seg, uint64_t rem) -> uint64_t {
+        const uint64_t spd = seg->last_speed_bps.load(std::memory_order_relaxed);
+        if (spd == 0) return 0; // unknown speed: compare by remaining bytes
+        return (rem * 1000ULL) / spd;
+    };
+    auto is_better_victim = [&](const std::shared_ptr<LiveSegment>& seg, uint64_t rem) -> bool {
+        if (!best_victim) return true;
+        const uint64_t eta = estimated_eta_ms(seg, rem);
+        if (eta > 0 && best_eta_ms > 0) {
+            return (eta != best_eta_ms) ? (eta > best_eta_ms) : (rem > max_remaining);
+        }
+        if (eta > 0 && best_eta_ms == 0) return true;
+        if (eta == 0 && best_eta_ms > 0) return false;
+        return rem > max_remaining;
+    };
+
     for (auto& seg : m_segments) {
         if (seg->completed.load() || seg->split_pending.load()) continue;
         uint64_t curr = seg->current_offset.load();
         uint64_t end = seg->end_offset.load();
         if (end > curr) {
             uint64_t rem = end - curr + 1;
-            if (rem >= 2 * min_separation && rem > max_remaining && worth_splitting(seg, rem)) {
+            if (rem >= 2 * min_separation && worth_splitting(seg, rem) && is_better_victim(seg, rem)) {
                 max_remaining = rem;
+                best_eta_ms = estimated_eta_ms(seg, rem);
                 best_victim = seg;
             }
         }

@@ -598,18 +598,44 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         return 0;
                     }
                     if (clicked_itm && clicked_itm->control_type == SettingControlType::kActionButton &&
+                        hit.task_id == "clear_host_policies") {
+                        auto r = ctx->controller->ClearLearnedHostPolicies();
+                        MessageBoxW(hwnd,
+                            r.ok() ? L"Cleared all persisted per-host concurrency limits."
+                                   : L"Failed to clear persisted host limits.",
+                            L"Connection Policy",
+                            MB_OK | (r.ok() ? MB_ICONINFORMATION : MB_ICONWARNING));
+                        return 0;
+                    }
+                    if (clicked_itm && clicked_itm->control_type == SettingControlType::kActionButton &&
                         hit.task_id == "remote_generate_pair_code") {
-                        remote::RemoteControlServer rc(*ctx->controller);
-                        std::string code = rc.GeneratePairingCode();
-                        std::wstring pair_msg = L"6-Digit Remote Pairing Code (valid 5 min):\n\n" + Utf8ToW(code);
-                        MessageBoxW(hwnd, pair_msg.c_str(), L"Remote Control Pairing", MB_OK | MB_ICONINFORMATION);
+                        auto code_res = ctx->controller->GenerateRemotePairingCode();
+                        if (code_res.ok()) {
+                            std::wstring pair_msg = L"6-Digit Remote Pairing Code (valid 5 min):\n\n" + Utf8ToW(*code_res.value);
+                            MessageBoxW(hwnd, pair_msg.c_str(), L"Remote Control Pairing", MB_OK | MB_ICONINFORMATION);
+                        } else {
+                            std::wstring err_msg = Utf8ToW(code_res.error ? code_res.error->message : "Enable Remote Control first.");
+                            MessageBoxW(hwnd, err_msg.c_str(), L"Remote Control Pairing", MB_OK | MB_ICONWARNING);
+                        }
                         return 0;
                     }
                     if (clicked_itm && clicked_itm->control_type == SettingControlType::kActionButton &&
                         hit.task_id == "aria2_set_secret") {
                         std::wstring val;
                         if (ShowSimpleInputDialogWin32(hwnd, L"Aria2 JSON-RPC Secret", L"Enter Aria2 RPC secret token:", L"", val)) {
-                            ctx->view->SetDraftSettingByKey("aria2_rpc_secret", WToUtf8(val));
+                            std::string plain = WToUtf8(val);
+                            auto d = ctx->view->GetDraftSettings();
+                            if (plain.empty()) {
+                                d.aria2_rpc_secret.clear();
+                                (void)ctx->controller->UpdateSettings(d);
+                            } else {
+                                auto enc = CryptoUtils::ProtectSecret(plain);
+                                if (enc.ok()) {
+                                    d.aria2_rpc_secret = "dpapi:" + CryptoUtils::Base64Encode(
+                                        std::string_view(reinterpret_cast<const char*>(enc.value->data()), enc.value->size()));
+                                    (void)ctx->controller->UpdateSettings(d);
+                                }
+                            }
                             InvalidateRect(hwnd, nullptr, FALSE);
                         }
                         return 0;

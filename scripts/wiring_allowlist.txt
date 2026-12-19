@@ -1,0 +1,28 @@
+# Known pre-existing unwired / dead-but-included headers tracked for Phases 1-9.
+# Format: relative/path.hpp | YYYY-MM-DD | reason
+# Any header NOT listed here (or past its expiry date) FAILS CI in scripts/check_wiring.py.
+
+# Duplicate native torrent stack (tracked for removal/consolidation in Phase 6)
+src/engine_torrent/dht_client.hpp | 2027-02-01 | Phase 6 - duplicate native torrent stack beside libtorrent
+src/engine_torrent/piece_manager.hpp | 2027-02-01 | Phase 6 - duplicate native torrent stack beside libtorrent
+src/engine_torrent/torrent_rate_meter.hpp | 2027-02-01 | Phase 6 - duplicate native torrent stack beside libtorrent
+src/engine_torrent/tracker_client.hpp | 2027-02-01 | Phase 6 - duplicate native torrent stack beside libtorrent
+
+# Compiled via CMake .cpp counterpart (direct header include check exception)
+src/brisk_engine/range_repair.hpp | 2027-02-01 | Phase 3 - generalized range repair wiring
+src/remote/aria2_notify.hpp | 2027-02-01 | Phase 8 - aria2 RPC notification wiring
+src/ui/dialogs/common_dialogs.hpp | 2027-02-01 | Phase 9 - common dialog header consolidation
+src/infrastructure/sqlite_download_repository.hpp | 2027-02-01 | Phase 2 - repository interface consolidation
+
+# Dead-but-included headers scheduled for Phases 1-9
+src/archive/external_archive_extractor.hpp | 2027-02-01 | Phase 9 - archive extractor UI wiring
+src/brisk_engine/mirror_selection_policy.hpp | 2027-02-01 | Phase 1 - mirror policy direct call-site cleanup
+src/brisk_engine/segment_planner.hpp | 2027-02-01 | Phase 1 - segment planner direct call-site cleanup
+src/brisk_engine/segment_scheduler.hpp | 2027-02-01 | Phase 1 - scheduler symbol check exception
+src/domain/errors.hpp | 2027-02-01 | Core error header used via transitive include
+src/engine_ftp/ftp_client.hpp | 2027-02-01 | Phase 1 - FTP client symbol check exception
+src/engine_stream/container_slicer.hpp | 2027-02-01 | Phase 5 - wire sidx slicer into download flow
+src/engine_stream/format_ranking.hpp | 2027-02-01 | Phase 5 - wire quality picker UI
+src/engine_stream/rtsp_mms_adapter.hpp | 2027-02-01 | Phase 5 - RTSP/MMS adapter symbol check exception
+src/engine_stream/sponsorblock.hpp | 2027-02-01 | Phase 5 - wire SponsorBlock UI toggle
+src/ui/design/theme_presets.hpp | 2027-02-01 | Phase 9 - wire theme preset picker UI

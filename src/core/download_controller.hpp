@@ -45,6 +45,10 @@ namespace radium::torrent {
 class TorrentWatchFolder;
 }
 
+namespace radium::core {
+class RemoteControlFeatureModule;
+}
+
 namespace radium {
 
 // Sliding-window download quota ("Download no more than N MBytes every H hours")
@@ -418,6 +422,8 @@ public:
     std::string GetPreviewUrl(const std::string& task_id);
     void StopPreviewServer();
     Result<void> ClearLearnedHostPolicies();
+    Result<std::string> GenerateRemotePairingCode();
+    bool IsRemoteControlRunning() const noexcept;
     static std::vector<brisk::grabber::GrabbedLink> ClassifyUrlsForGrabber(const std::string& text, size_t max_links = 5000);
 
 private:
@@ -505,6 +511,8 @@ private:
     std::thread m_cleanup_thread;
     SlidingWindowQuota m_quota;
     application::FeatureRegistry m_features;
+    core::RemoteControlFeatureModule* m_remote_module{nullptr};
+    void SyncFeatureModulesFromSettings();
     std::unique_ptr<torrent::TorrentWatchFolder> m_watch_folder;
     std::unique_ptr<engine_stream::StreamPrefetchHttpServer> m_preview_server;
     mutable std::atomic<bool> m_workers_available_cached{false};

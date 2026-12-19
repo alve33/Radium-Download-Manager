@@ -47,9 +47,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install cryptography
 
-      - name: Run Dead-Code & Call-Site Wiring Report
+      - name: Run Strict Dead-Code & Call-Site Wiring Gate
         shell: powershell
-        run: python scripts/check_wiring.py --report-only
+        run: python scripts/check_wiring.py
 
       - name: Resolve and Validate Release Version
         id: version

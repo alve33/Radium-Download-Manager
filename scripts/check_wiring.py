@@ -15,7 +15,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT / "src"
-ALLOWLIST_PATH = ROOT / "tools" / "wiring_allowlist.txt"
+ALLOWLIST_PATH = ROOT / "scripts" / "wiring_allowlist.txt"
 
 EXCLUDE_PARTS = {"third_party", "build", ".git"}
 
@@ -101,6 +101,11 @@ def main() -> int:
         if syms:
             combined_refs = "\n".join(files[r] for r in refs)
             if not any(re.search(rf"\b{re.escape(sym)}\b", combined_refs) for sym in syms):
+                if rel in allowlist:
+                    expiry, _reason = allowlist[rel]
+                    if expiry and expiry < today:
+                        expired.append((rel, expiry))
+                    continue
                 included_unused.append(rel)
 
     print(f"[check_wiring] Scanned {len(files)} source/header files under src/.")

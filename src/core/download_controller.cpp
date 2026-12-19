@@ -134,33 +134,7 @@ Result<void> DownloadController::Initialize() {
             brisk::policy::EndpointConcurrencyLimiter::ImportGlobalPolicies(*hp_res.value, NowEpochMs());
         }
         // Map persisted AppSettings into FeatureModuleConfig so enabled services actually start.
-        if (m_settings.remote_control_enabled) {
-            m_cfg.features.enable_remote_control = true;
-            if (m_cfg.features.remote_control_port == 0) {
-                m_cfg.features.remote_control_port = m_settings.remote_control_port > 0
-                                                         ? m_settings.remote_control_port
-                                                         : static_cast<uint16_t>(8463);
-            }
-        }
-        if (m_settings.aria2_rpc_enabled) {
-            m_cfg.features.enable_aria2_rpc = true;
-            if (m_cfg.features.aria2_rpc_port == 0) {
-                m_cfg.features.aria2_rpc_port = m_settings.aria2_rpc_port > 0
-                                                    ? m_settings.aria2_rpc_port
-                                                    : static_cast<uint16_t>(6800);
-            }
-            if (m_cfg.features.aria2_rpc_secret.empty()) {
-                m_cfg.features.aria2_rpc_secret = m_settings.aria2_rpc_secret;
-            }
-        }
-        if (m_settings.cnl2_enabled) {
-            m_cfg.features.enable_cnl2 = true;
-            if (m_cfg.features.cnl2_port == 0) {
-                m_cfg.features.cnl2_port = m_settings.cnl2_port > 0
-                                               ? m_settings.cnl2_port
-                                               : static_cast<uint16_t>(9666);
-            }
-        }
+        // Note: handled below via SyncFeatureModulesFromSettings() after releasing m_mutex.
 
         // Existing installations with persisted tasks must not be treated as a fresh install
         // for first-launch browser extension onboarding.
@@ -197,17 +171,7 @@ Result<void> DownloadController::Initialize() {
     }
 
     // Register & initialize feature modules via application::FeatureRegistry
-    m_features.Register(std::make_unique<core::SpecializedPacksFeatureModule>(m_cfg.features.enable_specialized_packs));
-    m_features.Register(std::make_unique<core::DebridFeatureModule>(m_cfg.features.enable_debrid));
-    m_features.Register(std::make_unique<core::RemoteControlFeatureModule>(
-        *this, m_cfg.features.remote_control_port, m_cfg.features.remote_control_token, m_cfg.features.enable_remote_control));
-    m_features.Register(std::make_unique<core::Aria2RpcFeatureModule>(
-        *this, m_cfg.features.aria2_rpc_port, m_cfg.features.aria2_rpc_secret, m_cfg.features.enable_aria2_rpc));
-    m_features.Register(std::make_unique<core::Cnl2FeatureModule>(
-        *this, m_cfg.features.cnl2_port, m_cfg.features.enable_cnl2));
-    if (auto feat_res = m_features.InitializeAll(); !feat_res.ok()) {
-        RADIUM_LOG_WARN("Controller", "Feature module init warning: " + feat_res.error->message);
-    }
+    SyncFeatureModulesFromSettings();
 
     RADIUM_LOG_INFO("Controller", "Initialize: Complete");
     return Result<void>::Ok();
@@ -246,7 +210,8 @@ void DownloadController::Shutdown() {
         m_cleanup_stopping = true;
     }
     m_cleanup_cv.notify_all();
-    m_features.ShutdownAll();
+    m_remote_module = nullptr;
+    m_features.Clear();
     if (m_watch_folder) {
         m_watch_folder->Stop();
         m_watch_folder.reset();
@@ -1696,10 +1661,28 @@ Result<void> DownloadController::UpdateSettings(const AppSettings& settings) {
         return Result<void>::Err("ERR_SETTINGS_PROXY_SERVER", "Manual proxy mode requires a server address");
     std::string serialized_settings;
     std::filesystem::path dir_to_create;
+    bool feature_settings_changed = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         const bool directory_changed = settings.default_download_dir != m_settings.default_download_dir;
+        feature_settings_changed =
+            settings.remote_control_enabled != m_settings.remote_control_enabled ||
+            settings.remote_control_port != m_settings.remote_control_port ||
+            settings.aria2_rpc_enabled != m_settings.aria2_rpc_enabled ||
+            settings.aria2_rpc_port != m_settings.aria2_rpc_port ||
+            settings.aria2_rpc_secret != m_settings.aria2_rpc_secret ||
+            settings.cnl2_enabled != m_settings.cnl2_enabled ||
+            settings.cnl2_port != m_settings.cnl2_port;
         m_settings = settings;
+        // Transparently DPAPI-protect plaintext aria2_rpc_secret at rest.
+        if (!m_settings.aria2_rpc_secret.empty() &&
+            m_settings.aria2_rpc_secret.rfind("dpapi:", 0) != 0) {
+            auto enc = CryptoUtils::ProtectSecret(m_settings.aria2_rpc_secret);
+            if (enc.ok()) {
+                m_settings.aria2_rpc_secret = "dpapi:" + CryptoUtils::Base64Encode(
+                    std::string_view(reinterpret_cast<const char*>(enc.value->data()), enc.value->size()));
+            }
+        }
         if (directory_changed) {
             const auto factory_dir = PathSanitizer::GetDefaultDownloadsDir(PathSanitizer::GetExecutableDir()).string();
             m_settings.default_download_dir_user_selected = settings.default_download_dir != factory_dir;
@@ -1736,6 +1719,9 @@ Result<void> DownloadController::UpdateSettings(const AppSettings& settings) {
     }
     auto sres = m_store.SetSetting("app_settings", serialized_settings);
     if (!sres.ok()) return sres;
+    if (feature_settings_changed) {
+        SyncFeatureModulesFromSettings();
+    }
     m_cv.notify_all();
     return Result<void>::Ok();
 }
@@ -2187,6 +2173,81 @@ Result<void> DownloadController::ClearLearnedHostPolicies() {
     brisk::policy::EndpointConcurrencyLimiter::ClearGlobalPolicies();
     std::lock_guard<std::mutex> lock(m_mutex);
     return m_store.ClearHostPolicies();
+}
+
+void DownloadController::SyncFeatureModulesFromSettings() {
+    core::FeatureModuleConfig fcfg;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        fcfg = m_cfg.features;
+        fcfg.enable_remote_control = fcfg.enable_remote_control || m_settings.remote_control_enabled;
+        if (m_settings.remote_control_enabled) {
+            fcfg.remote_control_port = m_settings.remote_control_port > 0
+                                           ? m_settings.remote_control_port
+                                           : static_cast<uint16_t>(8463);
+        }
+        fcfg.enable_aria2_rpc = fcfg.enable_aria2_rpc || m_settings.aria2_rpc_enabled;
+        if (m_settings.aria2_rpc_enabled) {
+            fcfg.aria2_rpc_port = m_settings.aria2_rpc_port > 0
+                                      ? m_settings.aria2_rpc_port
+                                      : static_cast<uint16_t>(6800);
+            if (!m_settings.aria2_rpc_secret.empty()) {
+                if (m_settings.aria2_rpc_secret.rfind("dpapi:", 0) == 0) {
+                    auto raw_b64 = m_settings.aria2_rpc_secret.substr(6);
+                    auto blob = CryptoUtils::Base64Decode(raw_b64);
+                    if (!blob.empty()) {
+                        auto dec = CryptoUtils::UnprotectSecret(blob);
+                        if (dec.ok()) {
+                            fcfg.aria2_rpc_secret = *dec.value;
+                        }
+                    }
+                } else {
+                    fcfg.aria2_rpc_secret = m_settings.aria2_rpc_secret;
+                }
+            }
+        }
+        fcfg.enable_cnl2 = fcfg.enable_cnl2 || m_settings.cnl2_enabled;
+        if (m_settings.cnl2_enabled) {
+            fcfg.cnl2_port = m_settings.cnl2_port > 0
+                                 ? m_settings.cnl2_port
+                                 : static_cast<uint16_t>(9666);
+        }
+    }
+
+    m_remote_module = nullptr;
+    m_features.Clear();
+    m_features.Register(std::make_unique<core::SpecializedPacksFeatureModule>(fcfg.enable_specialized_packs));
+    m_features.Register(std::make_unique<core::DebridFeatureModule>(fcfg.enable_debrid));
+    auto rc_mod = std::make_unique<core::RemoteControlFeatureModule>(
+        *this, fcfg.remote_control_port, fcfg.remote_control_token, fcfg.enable_remote_control);
+    m_remote_module = rc_mod.get();
+    m_features.Register(std::move(rc_mod));
+    m_features.Register(std::make_unique<core::Aria2RpcFeatureModule>(
+        *this, fcfg.aria2_rpc_port, fcfg.aria2_rpc_secret, fcfg.enable_aria2_rpc));
+    m_features.Register(std::make_unique<core::Cnl2FeatureModule>(
+        *this, fcfg.cnl2_port, fcfg.enable_cnl2));
+    if (auto feat_res = m_features.InitializeAll(); !feat_res.ok()) {
+        RADIUM_LOG_WARN("Controller", "Feature module init warning: " + feat_res.error->message);
+    }
+}
+
+Result<std::string> DownloadController::GenerateRemotePairingCode() {
+    if (!m_remote_module || !m_remote_module->IsRunning()) {
+        return Result<std::string>::Err(
+            "ERR_REMOTE_NOT_RUNNING",
+            "Remote Control server is not running. Enable it in Settings first.");
+    }
+    const std::string code = m_remote_module->GeneratePairingCode();
+    if (code.empty()) {
+        return Result<std::string>::Err(
+            "ERR_REMOTE_PAIR_FAILED",
+            "Could not generate pairing code on the running Remote Control server.");
+    }
+    return Result<std::string>::Ok(code);
+}
+
+bool DownloadController::IsRemoteControlRunning() const noexcept {
+    return m_remote_module && m_remote_module->IsRunning();
 }
 
 std::vector<brisk::grabber::GrabbedLink> DownloadController::ClassifyUrlsForGrabber(

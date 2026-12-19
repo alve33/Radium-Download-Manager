@@ -735,9 +735,15 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
     add_item(
         "aria2_set_secret", SettingsCategory::kBrowserIntegration, "Aria2 JSON-RPC Server",
         "Configure Aria2 RPC Secret",
-        "Set the token:<secret> authentication key required for Aria2 JSON-RPC calls.",
+        "Set the token:<secret> authentication key required for Aria2 JSON-RPC calls (DPAPI-protected at rest).",
         SettingControlType::kActionButton,
         s.aria2_rpc_secret.empty() ? "Set Secret" : "Update Secret", "", false, false);
+    add_item(
+        "clear_host_policies", SettingsCategory::kBrowserIntegration, "Connection Policy",
+        "Clear Learned Host Limits",
+        "Reset persisted per-host concurrency caps learned from previous server refusals.",
+        SettingControlType::kActionButton,
+        "Clear Limits", "", false, false);
     add_item(
         "cnl2_enabled", SettingsCategory::kBrowserIntegration, "Click'n'Load 2",
         "Enable Click'n'Load 2 Listener",

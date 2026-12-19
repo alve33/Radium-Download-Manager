@@ -52,6 +52,8 @@ public:
     bool IsEnabled() const noexcept override { return m_enabled; }
     Result<void> Initialize() override;
     void Shutdown() override;
+    std::string GeneratePairingCode();
+    bool IsRunning() const noexcept { return m_server != nullptr; }
 
 private:
     DownloadController& m_controller;
@@ -70,6 +72,7 @@ public:
     bool IsEnabled() const noexcept override { return m_enabled; }
     Result<void> Initialize() override;
     void Shutdown() override;
+    bool IsRunning() const noexcept { return m_server != nullptr; }
 
 private:
     DownloadController& m_controller;
@@ -88,6 +91,7 @@ public:
     bool IsEnabled() const noexcept override { return m_enabled; }
     Result<void> Initialize() override;
     void Shutdown() override;
+    bool IsRunning() const noexcept { return m_server != nullptr; }
 
 private:
     DownloadController& m_controller;

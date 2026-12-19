@@ -1,0 +1,11 @@
+{
+  "timestamp_utc": "2026-12-19T11:48:09Z",
+  "binary_sizes_bytes": {
+    "radium.exe": 16796160,
+    "radium-cli.exe": 15548928,
+    "radium-nmh.exe": 160256,
+    "N_m3u8DL-RE.exe": 581632
+  },
+  "binary_sizes_total_mib": 31.55,
+  "radium_cli_cold_median_ms": 34.13
+}

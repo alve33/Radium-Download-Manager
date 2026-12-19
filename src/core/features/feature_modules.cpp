@@ -33,6 +33,11 @@ void RemoteControlFeatureModule::Shutdown() {
     }
 }
 
+std::string RemoteControlFeatureModule::GeneratePairingCode() {
+    if (!m_server) return {};
+    return m_server->GeneratePairingCode();
+}
+
 Aria2RpcFeatureModule::Aria2RpcFeatureModule(
     DownloadController& controller, uint16_t port, std::string secret, bool enabled)
     : m_controller(controller), m_port(port), m_secret(std::move(secret)), m_enabled(enabled) {}
