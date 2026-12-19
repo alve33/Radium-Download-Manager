@@ -77,7 +77,9 @@ public:
     void SetStaticToken(std::string token);
     bool ValidateToken(const std::string& token) const;
     std::vector<PairedDevice> ListPairedDevices() const;
+    void ImportPairedDevices(const std::vector<PairedDevice>& devices);
     bool RevokeDevice(const std::string& token);
+    bool RevokeDeviceById(const std::string& device_id);
 
     std::string HandleHttpRequest(
         const std::string& method,
@@ -87,7 +89,7 @@ public:
         int& out_status,
         std::string& out_content_type);
 
-    bool Start(uint16_t port = kDefaultPort);
+    bool Start(uint16_t port = kDefaultPort, bool allow_lan = false);
     void Stop();
     bool IsRunning() const { return m_running.load(); }
 

@@ -8,8 +8,8 @@
 namespace radium::core {
 
 RemoteControlFeatureModule::RemoteControlFeatureModule(
-    DownloadController& controller, uint16_t port, std::string token, bool enabled)
-    : m_controller(controller), m_port(port), m_token(std::move(token)), m_enabled(enabled) {}
+    DownloadController& controller, uint16_t port, std::string token, bool enabled, bool allow_lan)
+    : m_controller(controller), m_port(port), m_token(std::move(token)), m_enabled(enabled), m_allow_lan(allow_lan) {}
 
 RemoteControlFeatureModule::~RemoteControlFeatureModule() = default;
 
@@ -19,7 +19,16 @@ Result<void> RemoteControlFeatureModule::Initialize() {
     if (!m_token.empty()) {
         m_server->SetStaticToken(m_token);
     }
-    if (!m_server->Start(m_port)) {
+    auto persisted = m_controller.LoadPersistedPairedDevices();
+    if (!persisted.empty()) {
+        std::vector<remote::PairedDevice> devs;
+        devs.reserve(persisted.size());
+        for (const auto& p : persisted) {
+            devs.push_back(remote::PairedDevice{p.token, p.name, p.paired_at_epoch_s});
+        }
+        m_server->ImportPairedDevices(devs);
+    }
+    if (!m_server->Start(m_port, m_allow_lan)) {
         m_server.reset();
         return Result<void>::Err(ErrorCategory::kNetwork, "ERR_REMOTE_BIND", "Failed to start RemoteControlServer");
     }

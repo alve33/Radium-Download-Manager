@@ -195,6 +195,12 @@ Result<void> SqliteStore::Open(const std::filesystem::path& db_path) {
             range_ok        INTEGER NOT NULL DEFAULT -1,
             updated_at_ms   INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS paired_devices (
+            device_id          TEXT PRIMARY KEY,
+            name               TEXT NOT NULL,
+            token_dpapi        TEXT NOT NULL,
+            paired_at_epoch_s  INTEGER NOT NULL
+        );
     )SQL");
     if (!v3_res.ok()) return v3_res;
 
@@ -1191,6 +1197,72 @@ Result<void> SqliteStore::ClearHostPolicies() {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_db) return Result<void>::Err("ERR_SQLITE_CLOSED", "Database not open");
     return ExecSql("DELETE FROM host_policy;");
+}
+
+Result<void> SqliteStore::UpsertPairedDevice(const PairedDeviceRow& row) {
+    if (row.device_id.empty() || row.token_dpapi.empty()) {
+        return Result<void>::Err("ERR_INVALID", "Missing device_id or token_dpapi");
+    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return Result<void>::Err("ERR_SQLITE_CLOSED", "Database not open");
+    const char* sql = R"SQL(
+        INSERT INTO paired_devices (device_id, name, token_dpapi, paired_at_epoch_s)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(device_id) DO UPDATE SET
+            name=excluded.name,
+            token_dpapi=excluded.token_dpapi,
+            paired_at_epoch_s=excluded.paired_at_epoch_s;
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        return Result<void>::Err("ERR_SQLITE_PREPARE", sqlite3_errmsg(m_db));
+    }
+    sqlite3_bind_text(stmt, 1, row.device_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, row.name.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, row.token_dpapi.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 4, row.paired_at_epoch_s);
+    int rc = sqlite3_step(stmt);
+    std::string err = (rc != SQLITE_DONE) ? sqlite3_errmsg(m_db) : "";
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) return Result<void>::Err("ERR_SQLITE_STEP", err);
+    return Result<void>::Ok();
+}
+
+Result<std::vector<SqliteStore::PairedDeviceRow>> SqliteStore::LoadPairedDevices() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return Result<std::vector<PairedDeviceRow>>::Err("ERR_SQLITE_CLOSED", "Database not open");
+    std::vector<PairedDeviceRow> out;
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "SELECT device_id, name, token_dpapi, paired_at_epoch_s FROM paired_devices ORDER BY paired_at_epoch_s DESC;";
+    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        return Result<std::vector<PairedDeviceRow>>::Err("ERR_SQLITE_PREPARE", sqlite3_errmsg(m_db));
+    }
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        PairedDeviceRow r;
+        r.device_id = ColText(stmt, 0);
+        r.name = ColText(stmt, 1);
+        r.token_dpapi = ColText(stmt, 2);
+        r.paired_at_epoch_s = sqlite3_column_int64(stmt, 3);
+        out.push_back(std::move(r));
+    }
+    sqlite3_finalize(stmt);
+    return Result<std::vector<PairedDeviceRow>>::Ok(std::move(out));
+}
+
+Result<void> SqliteStore::DeletePairedDevice(const std::string& device_id) {
+    if (device_id.empty()) return Result<void>::Ok();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return Result<void>::Err("ERR_SQLITE_CLOSED", "Database not open");
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, "DELETE FROM paired_devices WHERE device_id = ?;", -1, &stmt, nullptr) != SQLITE_OK) {
+        return Result<void>::Err("ERR_SQLITE_PREPARE", sqlite3_errmsg(m_db));
+    }
+    sqlite3_bind_text(stmt, 1, device_id.c_str(), -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(stmt);
+    std::string err = (rc != SQLITE_DONE) ? sqlite3_errmsg(m_db) : "";
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) return Result<void>::Err("ERR_SQLITE_STEP", err);
+    return Result<void>::Ok();
 }
 
 } // namespace radium

@@ -1,11 +1,17 @@
 {
-  "timestamp_utc": "2026-12-19T11:53:44Z",
+  "timestamp_utc": "2026-12-19T12:13:48Z",
   "binary_sizes_bytes": {
-    "radium.exe": 16797184,
-    "radium-cli.exe": 15548928,
+    "radium.exe": 16843264,
+    "radium-cli.exe": 15590400,
     "radium-nmh.exe": 160256,
     "N_m3u8DL-RE.exe": 581632
   },
-  "binary_sizes_total_mib": 31.56,
-  "radium_cli_cold_median_ms": 36.68
+  "binary_sizes_total_mib": 31.64,
+  "radium_cli_cold_median_ms": 40.68,
+  "gui_idle": {
+    "status": "measured",
+    "working_set_mib": 35.83,
+    "private_bytes_mib": 12.26,
+    "cpu_ms": 3140.62
+  }
 }

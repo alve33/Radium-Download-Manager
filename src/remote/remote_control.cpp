@@ -439,6 +439,7 @@ Result<PairedDevice> RemoteControlServer::PairWithCode(const std::string& code, 
     dev.name = device_name.empty() ? "Paired Device" : device_name;
     dev.paired_at_epoch_s = now;
     m_devices.push_back(dev);
+    (void)m_controller.PersistPairedDevice(dev.name, dev.token, dev.paired_at_epoch_s);
     return Result<PairedDevice>::Ok(dev);
 }
 
@@ -528,6 +529,7 @@ Result<PairedDevice> RemoteControlServer::CompletePairingChallenge(
     dev.name = device_name.empty() ? "Paired Device" : device_name;
     dev.paired_at_epoch_s = now;
     m_devices.push_back(dev);
+    (void)m_controller.PersistPairedDevice(dev.name, dev.token, dev.paired_at_epoch_s);
     return Result<PairedDevice>::Ok(dev);
 }
 
@@ -757,11 +759,63 @@ std::string RemoteControlServer::HandleHttpRequest(
         out_status = r.ok() ? 200 : 500;
         return r.ok() ? R"({"ok":true})" : R"({"error":"Failed to clear host policies"})";
     }
+    if (method == "GET" && path == "/api/devices") {
+        auto devs = ListPairedDevices();
+        json::Array arr;
+        for (const auto& d : devs) {
+            json::Object o;
+            o["device_id"] = CryptoUtils::ComputeBufferSha256Hex(d.token);
+            o["name"] = d.name;
+            o["paired_at_epoch_s"] = d.paired_at_epoch_s;
+            arr.push_back(json::Value(std::move(o)));
+        }
+        json::Object res;
+        res["devices"] = json::Value(std::move(arr));
+        out_status = 200;
+        return json::Value(std::move(res)).dump();
+    }
+    if (method == "POST" && path == "/api/devices/revoke") {
+        auto j = json::Parse(body);
+        const std::string dev_id = j["device_id"].as_string();
+        const std::string raw_tok = j["token"].as_string();
+        bool revoked = false;
+        if (!dev_id.empty()) {
+            revoked = RevokeDeviceById(dev_id);
+        } else if (!raw_tok.empty()) {
+            revoked = RevokeDevice(raw_tok);
+        }
+        out_status = revoked ? 200 : 404;
+        return revoked ? R"({"ok":true})" : R"({"error":"Device not found"})";
+    }
     out_status = 404;
     return R"({"error":"Not found"})";
 }
 
-bool RemoteControlServer::Start(uint16_t port) {
+void RemoteControlServer::ImportPairedDevices(const std::vector<PairedDevice>& devices) {
+    std::lock_guard<std::mutex> lk(m_auth_mu);
+    m_devices = devices;
+}
+
+bool RemoteControlServer::RevokeDeviceById(const std::string& device_id) {
+    if (device_id.empty()) return false;
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lk(m_auth_mu);
+        auto it = std::remove_if(m_devices.begin(), m_devices.end(), [&](const PairedDevice& d) {
+            return CryptoUtils::ConstantTimeEquals(CryptoUtils::ComputeBufferSha256Hex(d.token), device_id);
+        });
+        if (it != m_devices.end()) {
+            m_devices.erase(it, m_devices.end());
+            removed = true;
+        }
+    }
+    if (removed) {
+        (void)m_controller.DeletePairedDeviceById(device_id);
+    }
+    return removed;
+}
+
+bool RemoteControlServer::Start(uint16_t port, bool allow_lan) {
 #ifdef _WIN32
     if (m_running.load()) return true;
     WSADATA wsa{};
@@ -770,7 +824,7 @@ bool RemoteControlServer::Start(uint16_t port) {
     if (ls == INVALID_SOCKET) return false;
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_addr.s_addr = htonl(allow_lan ? INADDR_ANY : INADDR_LOOPBACK);
     addr.sin_port = htons(port);
     if (bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(ls, 16) != 0) {
         closesocket(ls);

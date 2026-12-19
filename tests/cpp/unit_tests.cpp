@@ -11086,6 +11086,65 @@ int main(int argc, char** argv) {
         const std::string dumped = SerializeManifest(m);
         return dumped.find("abc") == std::string::npos && dumped.find("xyz") == std::string::npos;
     });
+    run(106, "TestRound2PairedDevicePersistenceAndDebridWiring", []() -> bool {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_round2_p1_p2";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+
+        std::string saved_token;
+        {
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir / "downloads";
+            cfg.temp_root_dir = tmp_dir / "temp";
+            radium::DownloadController ctrl(cfg);
+            if (!ctrl.Initialize().ok()) {
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            if (!ctrl.PersistPairedDevice("Laptop", "tok-round2-secret-999", 1700000000).ok()) {
+                ctrl.Shutdown();
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            saved_token = "tok-round2-secret-999";
+            // Debrid production path: AddTask must invoke ResolveUrl and surface ERR_DEBRID_NO_TOKEN
+            auto s = ctrl.GetSettings();
+            s.debrid_enabled = true;
+            s.debrid_api_key_encrypted.clear();
+            (void)ctrl.UpdateSettings(s);
+            radium::TaskModel dt;
+            dt.url = "https://real-debrid.com/d/TEST123";
+            auto dr = ctrl.AddTask(std::move(dt), false);
+            if (dr.ok() || !dr.error || dr.error->code != "ERR_DEBRID_NO_TOKEN") {
+                ctrl.Shutdown();
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            ctrl.Shutdown();
+        }
+        // Reopen fresh controller: paired device must survive restart
+        {
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir / "downloads";
+            cfg.temp_root_dir = tmp_dir / "temp";
+            radium::DownloadController ctrl(cfg);
+            if (!ctrl.Initialize().ok()) {
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            auto devs = ctrl.LoadPersistedPairedDevices();
+            const bool found = (devs.size() == 1 && devs[0].token == saved_token && devs[0].name == "Laptop");
+            const std::string dev_id = radium::CryptoUtils::ComputeBufferSha256Hex(saved_token);
+            const bool revoked_ok = ctrl.DeletePairedDeviceById(dev_id).ok();
+            const bool gone = ctrl.LoadPersistedPairedDevices().empty();
+            ctrl.Shutdown();
+            std::filesystem::remove_all(tmp_dir, ec);
+            return found && revoked_ok && gone;
+        }
+    });
 
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;

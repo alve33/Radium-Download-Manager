@@ -29,6 +29,7 @@ namespace radium::core {
 
 struct FeatureModuleConfig {
     bool enable_remote_control{false};
+    bool remote_control_allow_lan{false};
     uint16_t remote_control_port{0};
     std::string remote_control_token;
 
@@ -45,7 +46,7 @@ struct FeatureModuleConfig {
 
 class RemoteControlFeatureModule final : public application::IFeatureModule {
 public:
-    RemoteControlFeatureModule(DownloadController& controller, uint16_t port, std::string token, bool enabled);
+    RemoteControlFeatureModule(DownloadController& controller, uint16_t port, std::string token, bool enabled, bool allow_lan = false);
     ~RemoteControlFeatureModule() override;
 
     std::string_view Name() const noexcept override { return "RemoteControlServer"; }
@@ -60,6 +61,7 @@ private:
     uint16_t m_port{0};
     std::string m_token;
     bool m_enabled{false};
+    bool m_allow_lan{false};
     std::unique_ptr<remote::RemoteControlServer> m_server;
 };
 

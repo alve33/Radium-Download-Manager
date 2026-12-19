@@ -312,6 +312,7 @@ struct AppSettings {
 
     // Integrations, Remote Control, Aria2 RPC, Click'n'Load 2 & Debrid
     bool remote_control_enabled{false};
+    bool remote_control_allow_lan{false};
     uint16_t remote_control_port{8463};
     bool aria2_rpc_enabled{false};
     uint16_t aria2_rpc_port{6800};
@@ -366,6 +367,7 @@ struct AppSettings {
                quota_window_hours == other.quota_window_hours &&
                enable_category_subfolders == other.enable_category_subfolders &&
                remote_control_enabled == other.remote_control_enabled &&
+               remote_control_allow_lan == other.remote_control_allow_lan &&
                remote_control_port == other.remote_control_port &&
                aria2_rpc_enabled == other.aria2_rpc_enabled &&
                aria2_rpc_port == other.aria2_rpc_port &&

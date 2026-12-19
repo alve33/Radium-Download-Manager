@@ -47,6 +47,7 @@ class TorrentWatchFolder;
 
 namespace radium::core {
 class RemoteControlFeatureModule;
+class DebridFeatureModule;
 }
 
 namespace radium {
@@ -424,6 +425,14 @@ public:
     Result<void> ClearLearnedHostPolicies();
     Result<std::string> GenerateRemotePairingCode();
     bool IsRemoteControlRunning() const noexcept;
+    struct PersistedPairedDevice {
+        std::string token;
+        std::string name;
+        int64_t paired_at_epoch_s{0};
+    };
+    Result<void> PersistPairedDevice(const std::string& name, const std::string& raw_token, int64_t paired_at_epoch_s);
+    std::vector<PersistedPairedDevice> LoadPersistedPairedDevices() const;
+    Result<void> DeletePairedDeviceById(const std::string& device_id);
     static std::vector<brisk::grabber::GrabbedLink> ClassifyUrlsForGrabber(const std::string& text, size_t max_links = 5000);
 
 private:
@@ -512,6 +521,7 @@ private:
     SlidingWindowQuota m_quota;
     application::FeatureRegistry m_features;
     core::RemoteControlFeatureModule* m_remote_module{nullptr};
+    core::DebridFeatureModule* m_debrid_module{nullptr};
     void SyncFeatureModulesFromSettings();
     std::unique_ptr<torrent::TorrentWatchFolder> m_watch_folder;
     std::unique_ptr<engine_stream::StreamPrefetchHttpServer> m_preview_server;

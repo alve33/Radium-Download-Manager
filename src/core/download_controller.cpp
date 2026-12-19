@@ -211,6 +211,7 @@ void DownloadController::Shutdown() {
     }
     m_cleanup_cv.notify_all();
     m_remote_module = nullptr;
+    m_debrid_module = nullptr;
     m_features.Clear();
     if (m_watch_folder) {
         m_watch_folder->Stop();
@@ -357,6 +358,25 @@ Result<TaskModel> DownloadController::AddTask(TaskModel task, bool start_immedia
         if (auto matched = TryMatchFreshLink(task)) {
             return Result<TaskModel>::Ok(*matched);
         }
+    }
+
+    // Production Debrid resolution: resolve supported hoster URLs or magnets into direct links
+    // before queueing into Radium's multi-connection engine.
+    if (m_debrid_module && m_debrid_module->IsEnabled() && m_debrid_module->CanHandleUrl(task.url)) {
+        std::atomic<bool> cancel_flag{false};
+        const bool is_magnet = (task.url.rfind("magnet:?", 0) == 0);
+        Result<std::string> resolved = is_magnet
+                                           ? m_debrid_module->ResolveMagnet(task.url, cancel_flag)
+                                           : m_debrid_module->ResolveUrl(task.url, cancel_flag);
+        if (!resolved.ok() || !resolved.value || resolved.value->empty()) {
+            return Result<TaskModel>::Err(
+                resolved.error ? resolved.error->code : "ERR_DEBRID_RESOLVE",
+                resolved.error ? resolved.error->message : "Debrid resolution failed");
+        }
+        task.page_url = task.url;
+        task.url = *resolved.value;
+        task.task_type = TaskType::kHttpFile;
+        task.status_detail = "Resolved via Debrid";
     }
 
     std::unique_lock<std::mutex> lock(m_mutex);
@@ -1667,6 +1687,7 @@ Result<void> DownloadController::UpdateSettings(const AppSettings& settings) {
         const bool directory_changed = settings.default_download_dir != m_settings.default_download_dir;
         feature_settings_changed =
             settings.remote_control_enabled != m_settings.remote_control_enabled ||
+            settings.remote_control_allow_lan != m_settings.remote_control_allow_lan ||
             settings.remote_control_port != m_settings.remote_control_port ||
             settings.aria2_rpc_enabled != m_settings.aria2_rpc_enabled ||
             settings.aria2_rpc_port != m_settings.aria2_rpc_port ||
@@ -2184,6 +2205,7 @@ void DownloadController::SyncFeatureModulesFromSettings() {
         std::lock_guard<std::mutex> lock(m_mutex);
         fcfg = m_cfg.features;
         fcfg.enable_remote_control = fcfg.enable_remote_control || m_settings.remote_control_enabled;
+        fcfg.remote_control_allow_lan = m_settings.remote_control_allow_lan;
         if (m_settings.remote_control_enabled) {
             fcfg.remote_control_port = m_settings.remote_control_port > 0
                                            ? m_settings.remote_control_port
@@ -2218,6 +2240,7 @@ void DownloadController::SyncFeatureModulesFromSettings() {
     }
 
     m_remote_module = nullptr;
+    m_debrid_module = nullptr;
     m_features.Clear();
     m_features.Register(std::make_unique<core::SpecializedPacksFeatureModule>(fcfg.enable_specialized_packs));
     auto debrid_mod = std::make_unique<core::DebridFeatureModule>(fcfg.enable_debrid || m_settings.debrid_enabled);
@@ -2230,9 +2253,10 @@ void DownloadController::SyncFeatureModulesFromSettings() {
             }
         }
     }
+    m_debrid_module = debrid_mod.get();
     m_features.Register(std::move(debrid_mod));
     auto rc_mod = std::make_unique<core::RemoteControlFeatureModule>(
-        *this, fcfg.remote_control_port, fcfg.remote_control_token, fcfg.enable_remote_control);
+        *this, fcfg.remote_control_port, fcfg.remote_control_token, fcfg.enable_remote_control, fcfg.remote_control_allow_lan);
     m_remote_module = rc_mod.get();
     m_features.Register(std::move(rc_mod));
     m_features.Register(std::make_unique<core::Aria2RpcFeatureModule>(
@@ -2261,6 +2285,46 @@ Result<std::string> DownloadController::GenerateRemotePairingCode() {
 
 bool DownloadController::IsRemoteControlRunning() const noexcept {
     return m_remote_module && m_remote_module->IsRunning();
+}
+
+Result<void> DownloadController::PersistPairedDevice(
+    const std::string& name,
+    const std::string& raw_token,
+    int64_t paired_at_epoch_s) {
+    if (raw_token.empty()) return Result<void>::Err("ERR_INVALID", "Empty pairing token");
+    auto enc = CryptoUtils::ProtectSecret(raw_token);
+    if (!enc.ok()) {
+        return Result<void>::Err("ERR_DPAPI_PROTECT", "Failed to DPAPI-protect paired device token");
+    }
+    SqliteStore::PairedDeviceRow row;
+    row.device_id = CryptoUtils::ComputeBufferSha256Hex(raw_token);
+    row.name = name.empty() ? "Paired Device" : name;
+    row.token_dpapi = "dpapi:" + CryptoUtils::Base64Encode(
+        std::string_view(reinterpret_cast<const char*>(enc.value->data()), enc.value->size()));
+    row.paired_at_epoch_s = paired_at_epoch_s;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_store.UpsertPairedDevice(row);
+}
+
+std::vector<DownloadController::PersistedPairedDevice> DownloadController::LoadPersistedPairedDevices() const {
+    std::vector<PersistedPairedDevice> out;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto rows = const_cast<SqliteStore&>(m_store).LoadPairedDevices();
+    if (!rows.ok()) return out;
+    for (const auto& r : *rows.value) {
+        if (r.token_dpapi.rfind("dpapi:", 0) != 0) continue;
+        auto blob = CryptoUtils::Base64Decode(r.token_dpapi.substr(6));
+        if (blob.empty()) continue;
+        auto dec = CryptoUtils::UnprotectSecret(blob);
+        if (!dec.ok() || dec.value->empty()) continue;
+        out.push_back(PersistedPairedDevice{*dec.value, r.name, r.paired_at_epoch_s});
+    }
+    return out;
+}
+
+Result<void> DownloadController::DeletePairedDeviceById(const std::string& device_id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_store.DeletePairedDevice(device_id);
 }
 
 std::vector<brisk::grabber::GrabbedLink> DownloadController::ClassifyUrlsForGrabber(

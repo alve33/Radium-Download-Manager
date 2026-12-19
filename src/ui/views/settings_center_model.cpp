@@ -700,11 +700,18 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
     // 7b. Integrations & Remote (Remote Control, Aria2 RPC, Click'n'Load 2, Debrid)
     add_item(
         "remote_control_enabled", SettingsCategory::kBrowserIntegration, "Remote Control Server",
-        "Enable LAN Remote Control",
-        "Start the local Remote Control HTTP API for mobile/LAN companion pairing.",
+        "Enable Remote Control API",
+        "Start the local Remote Control HTTP API (loopback by default unless LAN access is enabled).",
         SettingControlType::kToggleSwitch,
         s.remote_control_enabled ? "Enabled" : "Disabled", "Disabled",
         s.remote_control_enabled, s.remote_control_enabled != saved.remote_control_enabled);
+    add_item(
+        "remote_control_allow_lan", SettingsCategory::kBrowserIntegration, "Remote Control Server",
+        "Allow LAN Connections (Opt-in)",
+        "Bind Remote Control to all network interfaces so paired devices on your LAN can connect. Pairing/auth stays mandatory.",
+        SettingControlType::kToggleSwitch,
+        s.remote_control_allow_lan ? "Enabled" : "Loopback Only", "Loopback Only",
+        s.remote_control_allow_lan, s.remote_control_allow_lan != saved.remote_control_allow_lan);
     add_item(
         "remote_control_port", SettingsCategory::kBrowserIntegration, "Remote Control Server",
         "Remote Control Port",

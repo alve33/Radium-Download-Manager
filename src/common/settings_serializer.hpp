@@ -239,6 +239,7 @@ public:
         obj["quotaWindowHours"] = static_cast<int64_t>(settings.quota_window_hours);
         obj["enableCategorySubfolders"] = settings.enable_category_subfolders;
         obj["remoteControlEnabled"] = settings.remote_control_enabled;
+        obj["remoteControlAllowLan"] = settings.remote_control_allow_lan;
         obj["remoteControlPort"] = static_cast<int64_t>(settings.remote_control_port);
         obj["aria2RpcEnabled"] = settings.aria2_rpc_enabled;
         obj["aria2RpcPort"] = static_cast<int64_t>(settings.aria2_rpc_port);

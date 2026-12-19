@@ -79,6 +79,17 @@ public:
     Result<std::vector<brisk::policy::HostPolicyRow>> LoadHostPolicies();
     Result<void> ClearHostPolicies();
 
+    // Persistent paired remote-control devices (tokens stored DPAPI-protected at rest)
+    struct PairedDeviceRow {
+        std::string device_id;      // SHA-256 hex of raw token
+        std::string name;
+        std::string token_dpapi;    // "dpapi:<base64>"
+        int64_t paired_at_epoch_s{0};
+    };
+    Result<void> UpsertPairedDevice(const PairedDeviceRow& row);
+    Result<std::vector<PairedDeviceRow>> LoadPairedDevices();
+    Result<void> DeletePairedDevice(const std::string& device_id);
+
 private:
     Result<void> ExecSql(const std::string& sql);
     void FinalizeCachedStatementsLocked();

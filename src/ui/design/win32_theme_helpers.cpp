@@ -310,6 +310,12 @@ void ApplyThemePresetById(HWND hwnd, std::string_view preset_id) {
     ApplyWin32AppDarkModePreference(preset.is_dark);
     if (hwnd) {
         ApplyDwmDarkModeAttribute(hwnd, preset.is_dark);
+        if (IsWindows11OrGreater()) {
+            COLORREF caption = static_cast<COLORREF>(preset.window_bg.ToColorRef());
+            DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
+            COLORREF text = static_cast<COLORREF>(preset.text_primary.ToColorRef());
+            DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &text, sizeof(text));
+        }
         InvalidateRect(hwnd, nullptr, TRUE);
     }
 }
