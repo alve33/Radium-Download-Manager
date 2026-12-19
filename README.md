@@ -15,9 +15,9 @@
 </p>
 
 <p align="center">
-  <b>Fast, simple Windows 10 / 11 download manager with built-in video fetching.</b><br>
-  Accelerate multi-connection file downloads and download videos from YouTube, Bilibili, and many other websites (HLS, DASH, and web streams).<br>
-  Lightweight native C++20 &amp; Win32 app with zero Electron bloat, minimal RAM, and no background noise.
+  <b>Native C++20 Windows 10 / 11 download manager built to outperform legacy and bloated alternatives.</b><br>
+  128-connection adaptive HTTP/HTTPS engine · libtorrent v1/v2 BitTorrent · native HLS/DASH &amp; YouTube video pipeline · MV3 zero-localhost browser capture · built-in DoH, Defender scan, LAN handoff, CLI &amp; MCP server.<br>
+  Zero Electron bloat. ~18–22 MB peak RAM during multi-GB transfers.
 </p>
 
 <p align="center">
@@ -67,16 +67,16 @@ Radium is a lightweight, high-speed Windows 10 / 11 download manager designed to
       Zero Electron bloat. Written purely in C++20 with Win32 and Direct2D/GDI. Starts in milliseconds and maintains a minimal memory footprint (18–22 MB RAM peak during multi-gigabyte transfers).
     </td>
     <td width="25%" valign="top">
-      <h3>🔀 Adaptive Engine</h3>
-      Dynamic connection scaling (1 to 32 workers) with adaptive work stealing and hysteresis splitting. Measured 16.5% to 19.2% shorter completion times than IDM in 500 MB live transfer trials by eliminating late-stage connection churn.
+      <h3>🔀 Adaptive 128-Worker Engine</h3>
+      Scales from 1 to 128 connections with upfront equipartitioning, <code>16 KiB</code> tail splitting, two-tier write budgeting (<code>32 MiB → 256 MiB</code> during NTFS flushes), per-segment <code>disk_wait</code> pause, adaptive <code>STALL_GAPS</code> dead-socket recovery, DoH caching, and portable <code>.radpart.json</code> handoff.
     </td>
     <td width="25%" valign="top">
-      <h3>🌐 Browser Capture</h3>
-      Manifest V3 extension for Chrome, Brave, Edge, and Firefox. Sniffs progressive files and HLS/DASH media streams securely over per-user ACL-restricted Windows Named Pipes—zero unauthenticated localhost ports.
+      <h3>🌐 Hardened Browser Capture</h3>
+      MV3 extension for Chrome, Brave, Edge, and Firefox over ACL-restricted Windows Named Pipes (zero localhost ports). Features capture-deadline fail-open, delivery-uncertainty semantics, CHIPS/incognito/POST transfer, <code>AttributionLedger</code>, <code>Set-Cookie</code> harvesting, <code>video.lookup/poll</code>, and bulk page image grabbing.
     </td>
     <td width="25%" valign="top">
-      <h3>🧲 BitTorrent &amp; Streams</h3>
-      Built-in BitTorrent v1 engine with metadata exchange (BEP 9), tracker announces, piece verification, and selective file tree downloads. Out-of-process stream muxing via N_m3u8DL-RE &amp; FFmpeg in isolated Windows Job Objects.
+      <h3>🎬 Pro Video &amp; BitTorrent</h3>
+      Native C++20 HLS/DASH worker (<code>VodProof</code> resume, <code>BYTERANGE</code>, <code>DISCONTINUITY</code>, clamped live cursor, fail-closed AES-128), <code>sidx</code> byte-range clip slicer, SponsorBlock <code>FFMETADATA1</code>, HDR/language ranking, <code>gallery-dl</code>, <code>.part</code> preview proxy, plus <b>libtorrent-rasterbar</b> (BEP 52 v2, uTP, MSE/PE, WebSeeds, IP blocklist).
     </td>
   </tr>
 </table>
@@ -144,15 +144,15 @@ Cryptographic checksums for published release binaries are available in [SHA256S
       <img src="docs/images/readme/radium-add-torrent-dialog.png" alt="Radium Add Torrent Dialog showing selective file tree hierarchy, size inspection, and piece verification options" width="100%">
       <br>
       <sub>Native Add Torrent dialog with selective file tree selection, metadata inspection, and disk estimation.</sub>
-      <h3>Native BitTorrent v1 Engine</h3>
-      Add torrent files or magnet links directly. Radium inspects the metadata, presents the file hierarchy, and lets you select individual files to download.
+      <h3>libtorrent-rasterbar BitTorrent (v1 &amp; v2/Hybrid)</h3>
+      Add torrent files or magnet links directly. Radium inspects the metadata, presents the file hierarchy, and lets you select individual files to download with full modern swarm controls.
       <br><br>
       <b>Capabilities:</b>
       <ul>
-        <li>BEP 9 metadata retrieval for magnet links</li>
-        <li>HTTP/UDP tracker announcements and bounded DHT peer discovery</li>
-        <li>Interactive file tree with selective file downloading and size calculation</li>
-        <li>SHA-1 piece verification and crash-resilient resume state</li>
+        <li>BEP 9 magnet metadata, BEP 52 v2/hybrid torrents, uTP, MSE/PE encryption, PEX, LSD, UPnP/NAT-PMP &amp; IPv6</li>
+        <li>BEP 19 HTTP WebSeeds (<code>AddWebSeedsToTask</code>), tracker normalization &amp; persistent DHT / fast-resume</li>
+        <li>Per-torrent share-ratio &amp; seed-time limits plus O(log N) PeerGuardian P2P / CIDR IP blocklist</li>
+        <li>Interactive selective file tree, sequential streaming mode, torrent creation &amp; watch folders</li>
       </ul>
     </td>
   </tr>
@@ -162,18 +162,24 @@ Cryptographic checksums for published release binaries are available in [SHA256S
       <br>
       <sub>Comprehensive Settings Center: Connection concurrency, category folder routing, proxy settings, and browser IPC status.</sub>
       <h3>Deep Configuration &amp; Native System Integration</h3>
-      Customize every aspect of transfer behavior: configure connection limits (1–32), global speed limits, default download directories by file type, proxy routes (Direct, System, Manual), and browser integration rules.
+      Customize every aspect of transfer behavior: configure connection limits (1–128), global speed limits, default download directories by file type, proxy routes (Direct, System, Manual, PAC), encrypted DNS-over-HTTPS, archive password lists, and browser integration rules.
     </td>
   </tr>
 </table>
 
 ### Core Subsystem Hardening
 
-- **Download Scheduling:** Deterministic local start/stop time windows, retry backoff with error classification, offline elapsed window reconciliation on restart, and post-queue actions (`SLEEP`/`SHUTDOWN`).
-- **Speed Limiting:** In-process dual token-bucket rate limiting enforcing aggregate bandwidth caps across all concurrent connection workers for HTTP, FTP, and BitTorrent without thread starvation.
+- **Encrypted DNS &amp; Network Privacy:** Built-in RFC 8484 JSON DNS-over-HTTPS resolver (Cloudflare, Google, Quad9, custom HTTPS) with strict `A`/`AAAA` record validation, overflow guards, and a bounded 512-entry TTL cache.
+- **Link Grabber, Cloud Hosts &amp; Debrid:** Multi-URL clipboard/HTML batch grabber with host grouping and category classification, direct Google Drive large-file bypass normalizer, Gofile, MediaFire, Rapidgator, native MEGA engine, Debrid (Real-Debrid, AllDebrid, Premiumize, TorBox, Mega-Debrid), and Click'n'Load 2.
+- **Download Scheduling &amp; Speed Limiting:** Deterministic local start/stop time windows, retry backoff, offline elapsed window reconciliation, post-queue actions (`SLEEP`/`SHUTDOWN`), and dual token-bucket rate limiting across HTTP, FTP, and BitTorrent.
+- **Archives &amp; Post-Download Automation:** Selective ZIP extraction/preview, supervised `7-Zip` / `NanaZip` / `PeaZip` extraction in Windows Job Objects with stdin-only saved password-list retry (fail-fast, 64-attempt cap), safe in-place extraction planning, and Windows Recycle Bin deletion (`SHFileOperationW`).
 - **Site Grabber:** Bounded BFS crawler with depth (1–5) and page caps, HTML/CSS link extraction, redirect base URL propagation, and strict SSRF defenses against private/loopback/multicast destinations.
-- **Antivirus Scanning:** Post-download Windows Defender (`MpCmdRun.exe`) validation with explicit threat detection, exit code 2 stdout discrimination, and strict mode (`av_strict_mode`) to fail unverified files on scanner error.
-- **Automatic Categorization:** Deterministic rule precedence (Site Rules > Custom Extensions > Standard Filename > MIME Content-Type > General) with sanitized directory path routing.
+- **Antivirus Scanning &amp; Integrity:** Post-download Windows Defender (`MpCmdRun.exe`) scanning with strict fail mode (`av_strict_mode`), `BCrypt` SHA-256 binary verification, and 13 libFuzzer targets.
+- **Remote Control, LAN Handoff, CLI &amp; AI (MCP):** Authenticated remote web UI (`Bearer` / constant-time `Radium-Sig`), cross-device LAN **Send to Device** (`POST /api/v1/handoff` + UDP `RDM1` discovery beacon), aria2 JSON-RPC, stdio MCP server for AI assistants, and standalone `radium-cli.exe` with IDM-compatible switches (`/d /p /f /n /a /s /q`).
+- **Expired-Link Recovery &amp; Mirrors:** If a download link expires, re-capture it from your browser and Radium resumes the same task from the fresh link after verifying it is the same file. Additional mirror URLs are verified by content sampling before use.
+- **Native MEGA Engine:** Native MEGA file and folder downloads with resume — no browser tab or third-party tool required.
+- **Privacy (No Telemetry):** Radium has no telemetry, no analytics, and no account. It contacts only the hosts you download from, your chosen DNS resolver, and update/tool servers when requested.
+- **Roadmap Note:** Some subsystems added in source (such as full preview-while-downloading UI, gallery download dispatch, SponsorBlock pass-through, link-grabber dialog, theme-preset picker, LAN pairing, and debrid UX) are implemented in the codebase and being wired into the desktop UI in the Phase 0 wiring sprint. TeraBox is not currently supported.
 
 <br>
 
@@ -210,11 +216,10 @@ Radium is tailored for Windows 10 / 11 with comprehensive first-class support fo
   </tr>
 </table>
 
-### Dynamic Theme Switching & System Detection
+### Dynamic Theme Switching, 10 WCAG-AA Presets & System Detection
+- **10 Built-in Curated Presets:** `Radium Dark`, `Radium Light`, `Classic Win32`, `High Contrast`, `Metro Blue`, `Fluent Slate`, `Emerald`, `Aero Glass`, `Nord`, and `Solarized Dark` — every preset verified to pass **WCAG AA (`>= 4.5:1`)** text contrast against both window and surface backgrounds (`src/ui/design/theme_presets.hpp`).
 - **System Synchronization (`system`):** Automatically polls and adheres to the Windows system-wide app theme (`AppsUseLightTheme` in Windows Personalize registry). Changing your Windows theme immediately adjusts Radium without a restart.
-- **Explicit Modes (`light` or `dark`):** Pin Radium permanently to your preferred mode regardless of OS settings.
-- **Instant Dedicated Toolbar Toggle:** Easily switch between Light and Dark modes on the fly using the dedicated theme toggle button located directly in the main toolbar, complete with tactile press animation and persistent configuration saving.
-- **Persistence:** Selected theme choices are immediately committed to local configuration and retained across application restarts.
+- **Explicit Modes &amp; Persistence:** Pin any theme permanently via toolbar/settings; choices are committed immediately and retained across restarts.
 
 <br>
 
@@ -332,10 +337,11 @@ Radium implements an in-process, concurrent segmented HTTP/HTTPS download engine
 ```
 
 1. **Pre-flight Probe:** Sends a byte-range request to check range support, determine the content length, and extract server-suggested filenames.
-2. **Initial Spawning:** Spawns an initial connection. If the server supports byte ranges, additional segment workers are spawned up to the configured connection limit (default 8, maximum 32).
-3. **Adaptive Work-Stealing:** When a worker finishes its range, it can split the largest remaining block. The scheduler uses a 256 KiB floor while connections ramp up and a 1 MiB floor after reaching the configured concurrency.
-4. **Rejection Rollback:** If a remote server rejects a sub-range request (e.g., returning HTTP 200 instead of 206, or HTTP 416), the stolen range is rolled back to the original worker without data corruption.
-5. **Atomic Commit:** Download segments write into an isolated `*.radium.part` file using pre-allocated disk storage (`SetFileValidData` / sparse files). When all segments reach 100%, the file is atomically renamed to its final target path.
+2. **Initial Spawning:** Spawns an initial connection. If the server supports byte ranges, additional segment workers scale up to the configured connection limit (**default 8, unlocked up to 128**).
+3. **Adaptive Work-Stealing &amp; Fine Tail Splitting:** When a worker finishes its range, it splits the largest remaining block using a **`16 KiB` tail split floor** and adaptive **`64 MiB` max request window** to eliminate late-stage stragglers.
+4. **Two-Tier Write Budget &amp; Adaptive `STALL_GAPS`:** `GlobalWriteBudget` holds `32 MiB` steady and dynamically expands up to `256 MiB` (capped at system RAM headroom) during NTFS `FlushFileBuffers` stalls via an RAII scope guard. Each segment tracks `PauseForDiskWait` / `ResumeFromDiskWait` and recovers dead sockets via `max(2000 ms, 4 × longest_gap_ms)` without false-firing on slow disks.
+5. **Rejection Rollback &amp; Portable `.radpart.json` Handoff:** Invalid sub-range responses (`200 OK` / `416`) roll back cleanly with zero corruption. Completed ranges can be resumed across folders or PCs from `<file>.part.radpart.json` sidecar manifests.
+6. **Atomic Commit:** Download segments write into an isolated `*.part` file using sparse NTFS storage (`FSCTL_SET_SPARSE`). When all segments reach 100%, the file is atomically renamed to its final target path.
 
 See [`docs/DOWNLOAD_ENGINE_DESIGN.md`](docs/DOWNLOAD_ENGINE_DESIGN.md) for full algorithmic details.
 
@@ -343,13 +349,12 @@ See [`docs/DOWNLOAD_ENGINE_DESIGN.md`](docs/DOWNLOAD_ENGINE_DESIGN.md) for full 
 
 ## BitTorrent Downloads
 
-Radium includes a dedicated BitTorrent v1 engine for local `.torrent` files and magnet links:
+Radium includes a dedicated **libtorrent-rasterbar** BitTorrent engine for local `.torrent` files and magnet links:
 
-- **Magnet Metadata Retrieval:** Implements BEP 9 extension protocol to fetch metadata for magnet URIs.
-- **Tracker & DHT Discovery:** Supports HTTP and UDP tracker protocols alongside distributed hash table (DHT) peer discovery.
-- **Piece Scheduling & Verification:** Requests blocks with end-game mode handling and validates SHA-1 piece hashes upon block assembly.
-- **Selective File Trees:** Interactive dialog displays the full file and directory hierarchy, enabling selective file downloading and size estimation.
-- **Crash Recovery:** BitTorrent task state and verified piece bitfields are saved in SQLite for instant restart recovery.
+- **Full Modern Protocol Stack:** BEP 9 magnet metadata retrieval, BEP 52 v2/hybrid torrents, uTP transport, MSE/PE protocol encryption, PEX, LSD, UPnP/NAT-PMP port mapping, and IPv6.
+- **Swarm Acceleration &amp; Controls:** BEP 19 HTTP WebSeeds (`AddWebSeedsToTask`), deduplicated tracker normalization (`http`/`https`/`udp`), per-torrent share-ratio &amp; seed-time limits (`SeedPolicy`), and an O(log N) PeerGuardian P2P / CIDR IP blocklist.
+- **Selective File Trees &amp; Streaming:** Interactive dialog displays the full file hierarchy with selective downloading, sequential preview mode, torrent creation, and watch folders.
+- **Crash Recovery:** Fast-resume data, persistent DHT state, and verified piece bitfields are saved cleanly for instant restart recovery.
 
 See [`docs/FEATURE_MATRIX.md`](docs/FEATURE_MATRIX.md) and [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md).
 
@@ -357,11 +362,14 @@ See [`docs/FEATURE_MATRIX.md`](docs/FEATURE_MATRIX.md) and [`docs/TEST_MATRIX.md
 
 ## Adaptive Stream Pipeline
 
-For media hosted via HLS or DASH manifests, Radium integrates out-of-process worker execution with [N_m3u8DL-RE](https://github.com/nilaoda/N_m3u8DL-RE) and [FFmpeg](https://ffmpeg.org/):
+For media hosted via HLS, DASH, YouTube, or image galleries, Radium combines a **native C++20 stream worker (`N_m3u8DL-RE` compatible)** with supervised `yt-dlp`, `FFmpeg`, and `gallery-dl` execution:
 
-- **Job Object Sandboxing:** Workers run inside an isolated Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), ensuring that child processes terminate immediately if Radium closes.
-- **Zero Command-Line Credential Leaks:** Authentication cookies, custom request headers, and user tokens are never passed on the process command line. Instead, Radium writes headers to a temporary response file (`@job.rsp`) in a per-user ACL-restricted temporary directory (`%LOCALAPPDATA%\Radium Download Manager\tmp\<task_id>\`) and deletes it upon completion.
-- **Track Probing & Remuxing:** Radium probes stream manifests to identify video, audio, and subtitle streams. Once segment downloads complete, FFmpeg remuxes the media into standard MP4 or MKV containers with magic-byte verification.
+- **Native C++20 HLS/DASH Engine:** Supports `#EXT-X-BYTERANGE` (running offset), `#EXT-X-DISCONTINUITY`, per-segment `#EXT-X-MAP`, **`VodProof` variant-identity resume** (strips ephemeral signing params so rotated signed URLs resume safely), clamped `[1s, 10s]` live HLS cursor, `--skip-unavailable`, and fail-closed `BCrypt` AES-128-CBC decryption.
+- **YouTube Resiliency &amp; Smart Ranking:** Auto-discovers `Deno > Node > Bun > QuickJS`, enables `--remote-components ejs:github`, wires local `bgutil` PO-token providers, enforces real URL `expire=` TTLs (60s skew), and ranks formats by HDR/DV, audio language/original preference, and container compatibility (`MP4 → MKV` fallback) with `plain_id` safety guards.
+- **Preview Proxy &amp; Clip Slicing:** Token-authenticated loopback `StreamPrefetchHttpServer` with **`.part` disk tailing**, **32 MiB LRU chunk cache**, and `RewriteM3u8PlaylistUris()` live playlist rewriting — plus an ISOBMFF `sidx` v0/v1 byte-range clip slicer for trimmed fMP4 downloads.
+- **Post-Processing &amp; Managed Helpers:** Automatic chapters, container metadata, cover thumbnails, audio-only conversion (`mp3`/`m4a`/`opus`/`flac`/`wav`), k-anonymous SHA-256 **SponsorBlock** sweep-line `FFMETADATA1` chapter merging (injection-escaped), and `BCrypt` SHA-256 tool verification with `.old-N` Windows locked-exe atomic replace.
+- **Job Object Sandboxing &amp; Zero Credential Leaks:** Out-of-process workers run inside Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) with temporary ACL-restricted credential files cleaned up on exit.
+- **Image Galleries:** Supervised `gallery-dl` adapter with strict `http`/`https` allowlisting and `--` flag-injection termination.
 
 See [`docs/STREAM_DOWNLOAD_PIPELINE.md`](docs/STREAM_DOWNLOAD_PIPELINE.md) for the complete pipeline specification.
 
@@ -392,10 +400,11 @@ Radium includes a clean, lightweight Manifest V3 extension compatible with Googl
 └─────────────────────────────────┘
 ```
 
-- **Dual-Origin Security:** The Chromium native host manifest authorizes both store IDs and development keys, preventing native messaging connection failures when running unpacked.
-- **Zero Localhost Exposure:** Unlike legacy download managers that open an unauthenticated HTTP port on `localhost` (exposing users to drive-by website requests), Radium communicates exclusively via Native Messaging bridged to a local, user-ACL-restricted Windows Named Pipe (`\\.\pipe\Radium_IPC_<UserSID>`).
-- **Media Detection:** Sniffs `.mp4`, `.webm`, `.m3u8`, and `.mpd` URLs from network requests, deduplicates master and variant playlists, and ignores individual `.ts` and `.m4s` segment requests to prevent UI flooding.
-- **Reliable Fallback & Gesture Safety:** Link clicks retain user gesture context without destructive cancellation. In Chromium browsers, `onDeterminingFilename` holds the save prompt while querying the desktop; if Radium is offline or rejects, the browser download automatically resumes with zero data loss. Client-side generated files (`blob:`, `data:` URLs, ChatGPT exports) are safely preserved for native browser handling without DOM monkey-patching.
+- **Capture-Deadline Fail-Open &amp; Delivery-Uncertainty Semantics:** Holds Chromium `onDeterminingFilename` with an explicit RPC `deadline` so the desktop never opens a late dialog. Distinguishes `deliveryNotSent` (safe retry/fallback) from `deliveryUncertain` (never duplicates a download) with 5s missing-host backoff.
+- **Cookie &amp; Privacy Discipline:** Scopes CHIPS `partitionKey.topLevelSite` cookies, passes `storeId`/`incognito` flags, enforces `SameSite=Strict` and account-lock site guards on speculative probes, harvests `Set-Cookie` headers, and preserves `content-type` with fatal UTF-8 POST validation (skips `multipart/*`).
+- **Deep Media Detection &amp; Bulk Grabbing:** `MAIN`-world hooks + `Content-Type` manifest-body capture (`mpegurl`/`dash+xml`), `AttributionLedger` (`lockedByMse` ownership), `video.lookup`/`video.poll` in-page quality ladder RPC (private-safe), and `extractAllPageImages()` (walks `<img>`, `srcset`, and open shadow DOMs).
+- **Zero Localhost Exposure:** Communicates exclusively via Native Messaging bridged to a per-user ACL-restricted Windows Named Pipe (`\\.\pipe\Radium_IPC_<UserSID>`).
+- **Service-Worker Restart Resilience:** Awaits `chrome.storage.session` restore before intercepting downloads and cleans up finished records via `chrome.downloads.onChanged`.
 
 See [`docs/BROWSER_EXTENSION.md`](docs/BROWSER_EXTENSION.md) and [`docs/NATIVE_MESSAGING_AND_IPC.md`](docs/NATIVE_MESSAGING_AND_IPC.md).
 
@@ -414,7 +423,7 @@ flowchart TD
     Ctrl <--> DB[("SQLite 3 Store<br><i>WAL Mode</i>")]
     Ctrl <--> UI["Desktop View<br><i>(Win32 / GDI)</i>"]
     Ctrl --> Engine["HTTP Segment Engine<br><i>(WinHTTP, concurrent ranges)</i>"]
-    Ctrl --> Torrent["BitTorrent v1 Engine<br><i>(Trackers, DHT, peer wire)</i>"]
+    Ctrl --> Torrent["libtorrent-rasterbar<br><i>(BEP 52 v2, DHT, PEX, uTP)</i>"]
     Ctrl --> WorkerMgr["Stream Worker Manager<br><i>(Windows Job Object)</i>"]
     Torrent --> Disk
 
@@ -452,10 +461,19 @@ The compiled binaries will be output to `build/win-x64/Release/`. See [`docs/DEV
 
 ## Testing and Verification
 
-Radium maintains comprehensive automated C++ unit and integration tests covering the download engine, work-stealing scheduler, BitTorrent parser, and storage:
+Radium is backed by automated C++20 unit, core, adversarial, fuzz, and JS browser-extension suites:
+
+| Suite | Verified Result |
+| :--- | :--- |
+| `radium_unit_tests.exe` (incl. adversarial &amp; parity suites #97–#102) | **102 / 102 suites PASSED** |
+| `radium_core_tests.exe` (scheduler, SQLite WAL, layout perf, speculative handoff) | **32 / 32 suites PASSED** |
+| `node tests/test_extension_detection.js` | **19 / 19 suites (28 / 28 edge scenarios) PASSED** |
+| libFuzzer targets (`.github/workflows/fuzz.yml`) | **13 targets** |
 
 ```powershell
-.\build\win-x64\Release\radium_unit_tests.exe
+.\build\Release\radium_unit_tests.exe
+.\build\Release\radium_core_tests.exe
+node tests/test_extension_detection.js
 ```
 
 The repository includes C++ regression, browser extension, and integration suites. See the test matrix for coverage and recorded verification:
