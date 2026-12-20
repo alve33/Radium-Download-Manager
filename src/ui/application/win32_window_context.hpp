@@ -141,6 +141,7 @@ constexpr int IDM_CTX_PRIORITY_NORMAL     = 3039;
 constexpr int IDM_CTX_PRIORITY_LOW        = 3040;
 constexpr int IDM_CTX_PREVIEW_DOWNLOAD    = 3041;
 constexpr int IDM_CTX_RETRY_DEBRID        = 3042;
+constexpr int IDM_CTX_VERIFY_REPAIR       = 3043;
 constexpr int IDHOT_SHOW_RADIUM           = 9001;
 
 struct Win32WindowContext {

@@ -2,6 +2,7 @@
 #include "core/download_controller.hpp"
 #include "core/detail/controller_helpers.hpp"
 #include "brisk_engine/http_client.hpp"
+#include "brisk_engine/single_use_url.hpp"
 #include "engine_stream/container_trim.hpp"
 #include "engine_stream/video_extractor.hpp"
 #include "engine_torrent/torrent_watch_folder.hpp"
@@ -1316,6 +1317,8 @@ Result<void> DownloadController::RefreshTaskUrl(
     it->second.retry_count = 0;
     it->second.waits_for_address = false;
     it->second.pause_reason = PauseReason::kNone;
+    m_auto_refresh_last_ms.erase(task_id);
+    m_auto_refresh_attempts.erase(task_id);
     m_notified_task_ids.erase(task_id);
     it->second.state = TaskState::kQueued;
     it->second.status_detail = "Queued (Refreshed URL)";
@@ -1831,6 +1834,11 @@ brisk::EngineConfig DownloadController::BuildHttpEngineConfig(
     ecfg.stall_timeout_ms = stall_timeout_ms;
     ecfg.min_split_bytes = min_split_bytes;
     ecfg.allow_loopback_redirect = m_cfg.allow_loopback;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        ecfg.tail_race_enabled = m_settings.tail_race_enabled;
+        ecfg.single_use_url_auto_detect = m_settings.single_use_url_auto_detect;
+    }
 
     std::string p_mode, p_serv, p_by, p_user, p_pass_enc, s_user, s_pass_enc;
     {
@@ -2445,6 +2453,183 @@ brisk::relink::IdentityCheckResult DownloadController::VerifyRelinkIdentity(
     orig.etag = it->second.etag;
     orig.last_modified = it->second.last_modified;
     return brisk::relink::CheckRelinkIdentity(orig, candidate);
+}
+
+Result<bool> DownloadController::TryAutoRefreshExpiredUrl(
+    const std::string& task_id,
+    std::string_view origin_html_override,
+    const std::optional<brisk::relink::ResourceIdentity>& candidate_identity_override) {
+    TaskModel task;
+    std::map<std::string, std::string> req_headers;
+    uint32_t attempt = 0;
+    const int64_t now_ms = NowEpochMs();
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (!m_settings.auto_refresh_origin_url) {
+            return Result<bool>::Ok(false);
+        }
+        auto it = m_tasks.find(task_id);
+        if (it == m_tasks.end()) {
+            return Result<bool>::Err("ERR_NOT_FOUND", "Task not found.");
+        }
+        task = it->second;
+        if (!task.waits_for_address || task.page_url.empty()) {
+            return Result<bool>::Ok(false);
+        }
+        if (task.page_url.rfind("http://", 0) != 0 && task.page_url.rfind("https://", 0) != 0) {
+            it->second.status_detail = "Waiting for new address (invalid origin page URL)";
+            return Result<bool>::Ok(false);
+        }
+        attempt = m_auto_refresh_attempts[task_id];
+        if (attempt >= 3) {
+            it->second.status_detail = "Waiting for new address (auto-refresh limit reached)";
+            return Result<bool>::Ok(false);
+        }
+        const int64_t backoff_ms = 3000LL << attempt; // 3s, 6s, 12s
+        if (auto lit = m_auto_refresh_last_ms.find(task_id);
+            lit != m_auto_refresh_last_ms.end() && (now_ms - lit->second) < backoff_ms) {
+            return Result<bool>::Ok(false);
+        }
+        m_auto_refresh_last_ms[task_id] = now_ms;
+        m_auto_refresh_attempts[task_id] = attempt + 1;
+        for (const auto& [k, v] : task.headers) req_headers[k] = v;
+        for (const auto& [k, v] : task.auth_headers) req_headers[k] = v;
+    }
+
+    auto set_wait_reason = [&](const std::string& reason) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (auto it = m_tasks.find(task_id); it != m_tasks.end()) {
+            it->second.waits_for_address = true;
+            it->second.status_detail = "Waiting for new address (" + reason + ")";
+            it->second.updated_at_ms = NowEpochMs();
+            (void)m_store.UpsertTask(it->second);
+            m_metadata_gen.fetch_add(1, std::memory_order_acq_rel);
+        }
+    };
+
+    std::string html;
+    if (!origin_html_override.empty()) {
+        html.assign(origin_html_override);
+    } else {
+        std::atomic<bool> cancel_flag{false};
+        constexpr size_t kMaxOriginBytes = 512 * 1024;
+        auto get_res = brisk::HttpClient::PerformGet(
+            task.page_url, req_headers, std::nullopt, std::nullopt,
+            8000, m_cfg.allow_loopback, cancel_flag,
+            [](const brisk::HttpResponseMeta& meta) {
+                return meta.status_code >= 200 && meta.status_code < 400;
+            },
+            [&](const uint8_t* data, size_t len) {
+                if (html.size() >= kMaxOriginBytes) return false;
+                const size_t take = std::min(len, kMaxOriginBytes - html.size());
+                html.append(reinterpret_cast<const char*>(data), take);
+                return html.size() < kMaxOriginBytes;
+            });
+        if (!get_res.ok() || html.empty()) {
+            set_wait_reason("origin page fetch failed");
+            return Result<bool>::Ok(false);
+        }
+    }
+
+    // Extract candidate href/src/content URLs from origin HTML matching filename or same registrable domain.
+    std::string candidate_url;
+    const std::string orig_domain = ExtractRegistrableDomain(task.url);
+    const std::string target_fname = task.file_name;
+    auto is_http_char = [](unsigned char c) {
+        return std::isalnum(c) || c == ':' || c == '/' || c == '.' || c == '-' ||
+               c == '_' || c == '?' || c == '=' || c == '&' || c == '%' || c == '+' || c == '~';
+    };
+    size_t scan = 0;
+    while (scan < html.size()) {
+        const size_t p_https = html.find("https://", scan);
+        const size_t p_http = html.find("http://", scan);
+        size_t pos = std::min(p_https, p_http);
+        if (pos == std::string::npos) break;
+        size_t end = pos;
+        while (end < html.size() && is_http_char(static_cast<unsigned char>(html[end]))) {
+            ++end;
+        }
+        std::string found = html.substr(pos, end - pos);
+        // Basic HTML entity unescape for &amp;
+        size_t amp = 0;
+        while ((amp = found.find("&amp;", amp)) != std::string::npos) {
+            found.replace(amp, 5, "&");
+            amp += 1;
+        }
+        scan = end;
+        if (found == task.url || found == task.page_url) continue;
+        const bool fname_match = !target_fname.empty() && found.find(target_fname) != std::string::npos;
+        const bool domain_match = !orig_domain.empty() && ExtractRegistrableDomain(found) == orig_domain;
+        if (fname_match && (domain_match || found.find("token") != std::string::npos || found.find("sig") != std::string::npos)) {
+            candidate_url = std::move(found);
+            break;
+        }
+        if (candidate_url.empty() && fname_match) {
+            candidate_url = found;
+        }
+    }
+
+    if (candidate_url.empty()) {
+        set_wait_reason("no fresh download URL found on origin page");
+        return Result<bool>::Ok(false);
+    }
+
+    brisk::relink::ResourceIdentity cand_id;
+    if (candidate_identity_override.has_value()) {
+        cand_id = *candidate_identity_override;
+    } else if (!(m_settings.single_use_url_auto_detect && brisk::IsLikelySingleUseSignedUrl(candidate_url))) {
+        auto probe = brisk::HttpClient::ProbeResource(
+            candidate_url, task.headers, task.auth_headers, {}, m_cfg.allow_loopback, 6000);
+        if (!probe.ok() || !probe.value) {
+            set_wait_reason("candidate URL probe failed");
+            return Result<bool>::Ok(false);
+        }
+        cand_id.total_bytes = probe.value->content_length;
+        cand_id.etag = probe.value->etag;
+        cand_id.last_modified = probe.value->last_modified;
+    } else {
+        // Single-use URLs must not be burned by a HEAD probe; accept only if origin matched filename.
+        cand_id.total_bytes = task.total_bytes;
+        cand_id.etag = task.etag;
+        cand_id.last_modified = task.last_modified;
+    }
+
+    auto verdict = VerifyRelinkIdentity(task_id, cand_id);
+    if (!verdict.safe_to_resume) {
+        set_wait_reason("identity mismatch: " + verdict.reason);
+        return Result<bool>::Ok(false);
+    }
+
+    auto ref = RefreshTaskUrl(task_id, candidate_url, task.headers, task.auth_headers);
+    if (!ref.ok()) {
+        set_wait_reason("relink failed: " + (ref.error ? ref.error->message : "unknown"));
+        return Result<bool>::Ok(false);
+    }
+    return Result<bool>::Ok(true);
+}
+
+Result<size_t> DownloadController::VerifyAndRepairTask(
+    const std::string& task_id,
+    const std::vector<std::pair<uint64_t, uint64_t>>& damaged_ranges) {
+    TaskModel t;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        auto it = m_tasks.find(task_id);
+        if (it == m_tasks.end()) {
+            return Result<size_t>::Err("ERR_NOT_FOUND", "Task not found");
+        }
+        t = it->second;
+    }
+    if (t.url.empty() || t.total_bytes == 0) {
+        return Result<size_t>::Err("ERR_REPAIR_INVALID", "Task lacks URL or known total size for range repair");
+    }
+    const std::filesystem::path target = std::filesystem::path(t.save_dir) / t.file_name;
+    if (!std::filesystem::exists(target)) {
+        return Result<size_t>::Err("ERR_REPAIR_MISSING_FILE", "Target file does not exist on disk");
+    }
+    brisk::EngineConfig ecfg = BuildHttpEngineConfig(t, m_cfg.stall_timeout_ms, m_cfg.min_split_bytes);
+    brisk::HttpDownloadEngine engine(ecfg);
+    return engine.RepairDamagedZipRanges(t.url, target, t.total_bytes, damaged_ranges);
 }
 
 void DownloadController::SetDebridMockResolver(

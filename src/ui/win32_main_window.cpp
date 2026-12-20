@@ -946,6 +946,17 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
             ctx->view->HandleMouseClick(x, y, msg == WM_LBUTTONDBLCLK, scroll_offset);
 
+            if (msg == WM_LBUTTONDBLCLK && hit.type == HitTargetType::kTaskRow) {
+                std::string sel_id = ctx->view->GetSelectedTaskId();
+                if (!sel_id.empty()) {
+                    if (auto sel_task = ctx->controller->GetTask(sel_id); sel_task.has_value() && sel_task->waits_for_address) {
+                        ExecuteContextCommandWin32(hwnd, ctx, IDM_CTX_REFRESH_URL, sel_task);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                }
+            }
+
             if (hit.type == HitTargetType::kToolbarButton || hit.type == HitTargetType::kAddDownloadButton) {
                 geom = ctx->view->ComputeLayoutGeometry(scroll_offset);
                 if (hit.type == HitTargetType::kAddDownloadButton) {
@@ -1042,6 +1053,7 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
             HMENU hToolsSub = CreatePopupMenu();
             AppendMenuW(hToolsSub, is_completed ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_FILE_INTEGRITY, L"File Integrity (SHA-256)...");
+            AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_VERIFY_REPAIR, L"Verify && Repair Damaged Ranges...");
             AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_ANTIVIRUS, L"Scan with Antivirus...");
             std::string lower_name = ToLower(sel_task->file_name);
             bool is_zip = (lower_name.size() >= 4 && lower_name.compare(lower_name.size() - 4, 4, ".zip") == 0);
@@ -1760,7 +1772,9 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return 0;
         }
         case WM_CLIPBOARDUPDATE: {
-            if (ctx && ctx->controller && ctx->controller->GetSettings().monitor_clipboard) {
+            if (ctx && ctx->controller &&
+                (ctx->controller->GetSettings().monitor_clipboard ||
+                 ctx->controller->GetSettings().clipboard_watch_relink)) {
                 if (OpenClipboard(hwnd)) {
                     HANDLE hData = GetClipboardData(CF_UNICODETEXT);
                     if (hData) {
@@ -1778,7 +1792,27 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                                  text.rfind("ftp://", 0) == 0 || text.rfind("magnet:?", 0) == 0) &&
                                 text != ctx->last_clipboard_url) {
                                 ctx->last_clipboard_url = text;
-                                ShowNewDownloadDialogWin32(hwnd, *ctx->view, *ctx->controller, text);
+                                auto waiting_match = ctx->controller->FindWaitingTaskForClipboardUrl(text);
+                                if (waiting_match.has_value()) {
+                                    auto wt = ctx->controller->GetTask(*waiting_match);
+                                    if (wt.has_value()) {
+                                        std::wstring prompt_w =
+                                            L"Copied URL matches a download waiting for a refreshed address:\n\n" +
+                                            Utf8ToW(wt->file_name) +
+                                            L"\n\nRelink this waiting download with the copied URL?";
+                                        if (MessageBoxW(hwnd, prompt_w.c_str(), L"Relink Expired Download", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                                            auto rr = ctx->controller->RefreshTaskUrl(*waiting_match, text);
+                                            if (rr.ok()) {
+                                                ctx->view->SetFeedbackMessage("Relinked waiting download from clipboard");
+                                            }
+                                        }
+                                        CloseClipboard();
+                                        return 0;
+                                    }
+                                }
+                                if (ctx->controller->GetSettings().monitor_clipboard) {
+                                    ShowNewDownloadDialogWin32(hwnd, *ctx->view, *ctx->controller, text);
+                                }
                             }
                         }
                     }

@@ -183,6 +183,8 @@ public:
     void WaitForWork(int timeout_ms, const std::function<bool()>& stop_pred) const;
     void WaitForCompletionOrTick(int timeout_ms, const std::function<bool()>& stop_pred) const;
     void SetPreemptAfterMs(int64_t ms);
+    void SetTailRaceEnabled(bool enabled) noexcept { m_tail_race_enabled.store(enabled, std::memory_order_release); }
+    bool IsTailRaceEnabled() const noexcept { return m_tail_race_enabled.load(std::memory_order_acquire); }
 
     // Concurrency and rate limiting management
     uint32_t GetMaxConnections() const;
@@ -206,6 +208,7 @@ private:
     uint32_t m_consecutive_failures{0};
     uint32_t m_consecutive_successes{0};
     std::atomic<uint32_t> m_active_workers_approx{0};
+    std::atomic<bool> m_tail_race_enabled{true};
     std::vector<std::shared_ptr<LiveSegment>> m_segments;
 };
 

@@ -894,11 +894,17 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
             const double ratio = (task.total_bytes > 0)
                 ? (static_cast<double>(task.uploaded_bytes) / static_cast<double>(task.total_bytes))
                 : 0.0;
-            if (max_seed_ratio > 0.0 && ratio >= max_seed_ratio) break;
+            if (max_seed_ratio > 0.0 && ratio >= max_seed_ratio) {
+                task.status_detail = "Seeding complete (ratio limit reached)";
+                break;
+            }
             if (max_seed_time_sec > 0) {
                 auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - seed_start).count();
-                if (elapsed >= max_seed_time_sec) break;
+                if (elapsed >= max_seed_time_sec) {
+                    task.status_detail = "Seeding complete (time limit reached)";
+                    break;
+                }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }

@@ -4,6 +4,7 @@
 #include "engine_stream/container_slicer.hpp"
 #include "engine_stream/format_ranking.hpp"
 #include "engine_stream/managed_tools.hpp"
+#include "engine_stream/video_core_helpers.hpp"
 #include "engine_stream/sponsorblock.hpp"
 #include "engine_stream/video_extractor.hpp"
 
@@ -2838,18 +2839,31 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
             }
 
             if (!parsed_yt && native_meta.ok() && native_meta.value && !native_meta.value->formats.empty()) {
-                auto best_fmt = engine_stream::VideoExtractionManager::Instance().SelectBestFormat(
-                    *native_meta.value, req_filter);
-                if (best_fmt.ok() && best_fmt.value) {
-                    const auto& bf = *best_fmt.value;
+                int max_h = 0;
+                if (req_filter.find("2160") != std::string::npos || req_filter.find("4k") != std::string::npos) max_h = 2160;
+                else if (req_filter.find("1440") != std::string::npos || req_filter.find("2k") != std::string::npos) max_h = 1440;
+                else if (req_filter.find("1080") != std::string::npos) max_h = 1080;
+                else if (req_filter.find("720") != std::string::npos) max_h = 720;
+                else if (req_filter.find("480") != std::string::npos) max_h = 480;
+                else if (req_filter.find("360") != std::string::npos) max_h = 360;
+
+                auto pair = engine_stream::ranking::SelectBestFormatPair(
+                    native_meta.value->formats, max_h, "", "", fmt, /*demote_dv=*/true);
+                if (pair.video.has_value()) {
+                    const auto& bf = *pair.video;
+                    if (!pair.recommended_container.empty() && pair.recommended_container != fmt &&
+                        engine_stream::ranking::IsSafePlainFormatId(pair.recommended_container) == false) {
+                        fmt = pair.recommended_container;
+                    }
                     if (bf.protocol == "m3u8_native" || bf.video_url.find(".m3u8") != std::string::npos) {
                         hls_manifest_url = bf.video_url;
                     } else if (bf.protocol == "http_dash_segments" || bf.video_url.find(".mpd") != std::string::npos) {
                         dash_manifest_url = bf.video_url;
                     } else {
                         video_url = bf.video_url;
-                        audio_url = bf.audio_url;
-                        requires_audio_mux = bf.requires_merge && !audio_url.empty();
+                        audio_url = pair.audio.has_value() ? pair.audio->video_url : bf.audio_url;
+                        requires_audio_mux = (pair.audio.has_value() && !audio_url.empty()) ||
+                                             (bf.requires_merge && !audio_url.empty());
                     }
                     for (const auto& [hk, hv] : bf.required_headers) {
                         combined_headers[hk] = hv;
@@ -2860,6 +2874,15 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                         base_stem = PathSanitizer::SanitizeFileName(native_meta.value->title);
                         desired_final_name = base_stem + "." + fmt;
                         task.file_name = desired_final_name;
+                    }
+                } else {
+                    auto best_fmt = engine_stream::VideoExtractionManager::Instance().SelectBestFormat(
+                        *native_meta.value, req_filter);
+                    if (best_fmt.ok() && best_fmt.value) {
+                        const auto& bf = *best_fmt.value;
+                        video_url = bf.video_url;
+                        audio_url = bf.audio_url;
+                        requires_audio_mux = bf.requires_merge && !audio_url.empty();
                     }
                 }
             } else if (!parsed_yt && !trimmed_page.empty() && trimmed_page.front() == '{') {

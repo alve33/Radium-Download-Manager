@@ -9,6 +9,7 @@
 #include "security/admin_check.hpp"
 #include "common/startup_diagnostic.hpp"
 #include "brisk_engine/http_client.hpp"
+#include "brisk_engine/single_use_url.hpp"
 #include "common/central_config.hpp"
 #include "common/crypto_utils.hpp"
 #include "common/json_mini.hpp"
@@ -121,16 +122,61 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
             } else if (cmd == IDM_CTX_REFRESH_URL) {
                 if (has_sel) {
                     std::wstring new_url_w;
-                    if (ShowSimpleInputDialogWin32(hwnd, L"Refresh / Change URL", L"Enter updated download URL (e.g. refreshed signed link):", Utf8ToW(sel_task->url), new_url_w)) {
+                    std::wstring prompt_w = sel_task->waits_for_address
+                        ? L"This download is waiting for a refreshed address. Paste the new URL below:"
+                        : L"Enter updated download URL (e.g. refreshed signed link):";
+                    if (ShowSimpleInputDialogWin32(hwnd, L"Refresh / Relink Download URL", prompt_w, Utf8ToW(sel_task->url), new_url_w)) {
                         std::string new_u = WToUtf8(new_url_w);
                         while (!new_u.empty() && (new_u.front() == ' ' || new_u.front() == '\t')) new_u.erase(0, 1);
                         while (!new_u.empty() && (new_u.back() == ' ' || new_u.back() == '\t')) new_u.pop_back();
                         if (!new_u.empty()) {
-                            auto r = ctx->controller->RefreshTaskUrl(sel, new_u);
-                            if (r.ok()) {
-                                ctx->view->SetFeedbackMessage("Updated download URL");
-                            } else {
-                                MessageBoxW(hwnd, Utf8ToW(r.error->message).c_str(), L"Failed to Update URL", MB_OK | MB_ICONERROR);
+                            bool proceed = true;
+                            bool restart_from_zero = false;
+                            const bool has_orig_identity =
+                                (sel_task->total_bytes > 0 || !sel_task->etag.empty() || !sel_task->last_modified.empty());
+                            const bool is_single_use =
+                                ctx->controller->GetSettings().single_use_url_auto_detect &&
+                                brisk::IsLikelySingleUseSignedUrl(new_u);
+                            if (has_orig_identity && !is_single_use) {
+                                auto probe = brisk::HttpClient::ProbeResource(
+                                    new_u, sel_task->headers, sel_task->auth_headers, {}, false, 6000);
+                                if (probe.ok() && probe.value) {
+                                    brisk::relink::ResourceIdentity cand;
+                                    cand.total_bytes = probe.value->content_length;
+                                    cand.etag = probe.value->etag;
+                                    cand.last_modified = probe.value->last_modified;
+                                    auto check = ctx->controller->VerifyRelinkIdentity(sel, cand);
+                                    if (!check.safe_to_resume) {
+                                        std::wstring warn_w =
+                                            L"The new URL does not match the original partial download:\n\n" +
+                                            Utf8ToW(check.reason) +
+                                            L"\n\nYes = Restart download from 0 bytes with the new URL\nNo = Cancel and keep waiting";
+                                        int ans = MessageBoxW(hwnd, warn_w.c_str(), L"Relink Identity Mismatch", MB_YESNO | MB_ICONWARNING);
+                                        if (ans == IDYES) {
+                                            restart_from_zero = true;
+                                        } else {
+                                            proceed = false;
+                                        }
+                                    }
+                                }
+                            }
+                            if (proceed) {
+                                if (restart_from_zero) {
+                                    TaskModel reset_task = *sel_task;
+                                    reset_task.downloaded_bytes = 0;
+                                    reset_task.segments.clear();
+                                    reset_task.etag.clear();
+                                    reset_task.last_modified.clear();
+                                    ctx->controller->UpdateTask(reset_task);
+                                }
+                                auto r = ctx->controller->RefreshTaskUrl(sel, new_u);
+                                if (r.ok()) {
+                                    ctx->view->SetFeedbackMessage(
+                                        restart_from_zero ? "Relinked URL and restarted from 0 bytes"
+                                                          : "Identity verified; relinked download URL");
+                                } else {
+                                    MessageBoxW(hwnd, Utf8ToW(r.error->message).c_str(), L"Failed to Update URL", MB_OK | MB_ICONERROR);
+                                }
                             }
                         }
                     }
@@ -323,6 +369,44 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                         MessageBoxW(hwnd,
                             Utf8ToW(rr.error ? rr.error->message : "Could not retry Debrid resolution.").c_str(),
                             L"Debrid Resolution", MB_OK | MB_ICONWARNING);
+                    }
+                }
+            } else if (cmd == IDM_CTX_VERIFY_REPAIR) {
+                if (!sel.empty()) {
+                    auto t = ctx->controller->GetTask(sel);
+                    if (!t.has_value() || t->total_bytes == 0) {
+                        MessageBoxW(hwnd, L"Select a file with a known total size to repair.", L"Verify & Repair", MB_OK | MB_ICONINFORMATION);
+                    } else {
+                        std::wstring range_input;
+                        if (ShowSimpleInputDialogWin32(
+                                hwnd, L"Verify & Repair Damaged Ranges",
+                                L"Enter byte range start-end to re-fetch (e.g. 0-65536):",
+                                L"0-65536", range_input)) {
+                            const std::string sr = WToUtf8(range_input);
+                            const auto dash = sr.find('-');
+                            uint64_t rstart = 0, rend = 0;
+                            bool parsed = false;
+                            if (dash != std::string::npos) {
+                                try {
+                                    rstart = std::stoull(sr.substr(0, dash));
+                                    rend = std::stoull(sr.substr(dash + 1));
+                                    parsed = (rend > rstart);
+                                } catch (...) {}
+                            }
+                            if (!parsed) {
+                                MessageBoxW(hwnd, L"Invalid byte range format. Use start-end (e.g. 0-65536).", L"Verify & Repair", MB_OK | MB_ICONWARNING);
+                            } else {
+                                auto rep = ctx->controller->VerifyAndRepairTask(sel, {{rstart, rend}});
+                                if (rep.ok()) {
+                                    std::wstring ok_msg = L"Repaired " + std::to_wstring(*rep.value) + L" damaged byte range(s).";
+                                    MessageBoxW(hwnd, ok_msg.c_str(), L"Verify & Repair", MB_OK | MB_ICONINFORMATION);
+                                } else {
+                                    MessageBoxW(hwnd,
+                                        Utf8ToW(rep.error ? rep.error->message : "Range repair failed.").c_str(),
+                                        L"Verify & Repair", MB_OK | MB_ICONWARNING);
+                                }
+                            }
+                        }
                     }
                 }
             } else if (cmd == IDM_CTX_EXPORT_TASKS) {

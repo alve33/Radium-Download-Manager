@@ -256,10 +256,14 @@ std::shared_ptr<LiveSegment> SegmentScheduler::AcquireNextOrStealSegment(bool al
             candidates.push_back(tc);
         }
         const uint32_t free_workers = (m_max_connections > active_segs) ? (m_max_connections - active_segs) : 0;
+        const uint64_t dup_budget = m_tail_race_enabled.load(std::memory_order_acquire)
+                                        ? ComputeTailRaceBudgetBytes(m_total_bytes)
+                                        : 0ULL;
         const TailDecision td = DecideTailAction(
             candidates, free_workers, active_segs,
-            /*duplicate_budget_left=*/0, peer_recent,
-            /*takeover_enabled=*/true, /*race_enabled=*/false);
+            /*duplicate_budget_left=*/dup_budget, peer_recent,
+            /*takeover_enabled=*/true,
+            /*race_enabled=*/m_tail_race_enabled.load(std::memory_order_acquire));
         if (td.action == TailAction::kTakeover) {
             for (auto& seg : m_segments) {
                 if (seg->segment_id != td.segment_id || seg->completed.load()) continue;

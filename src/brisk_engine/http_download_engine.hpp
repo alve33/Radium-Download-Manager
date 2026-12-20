@@ -91,6 +91,8 @@ struct EngineConfig {
     int max_retries_per_worker{6};
     uint64_t min_split_bytes{131072}; // 128 KiB minimum split remainder
     bool allow_loopback_redirect{false};
+    bool tail_race_enabled{true};
+    bool single_use_url_auto_detect{true};
     HttpClient::HttpNetworkOptions net_opts{};
 };
 

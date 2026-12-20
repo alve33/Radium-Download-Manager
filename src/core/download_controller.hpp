@@ -239,6 +239,9 @@ public:
     static std::string ExtractRegistrableDomain(const std::string& url);
     static bool IsExpiringSiteUrl(const std::string& url);
     std::optional<TaskModel> TryMatchFreshLink(const TaskModel& offer);
+    Result<bool> TryAutoRefreshExpiredUrl(const std::string& task_id,
+                                          std::string_view origin_html_override = {},
+                                          const std::optional<brisk::relink::ResourceIdentity>& candidate_identity_override = std::nullopt);
 
     // Queue & bandwidth controls (FR-024, FR-025)
     void SetMaxConcurrentTasks(uint32_t max_tasks);
@@ -443,6 +446,9 @@ public:
     brisk::relink::IdentityCheckResult VerifyRelinkIdentity(
         const std::string& task_id,
         const brisk::relink::ResourceIdentity& candidate) const;
+    Result<size_t> VerifyAndRepairTask(
+        const std::string& task_id,
+        const std::vector<std::pair<uint64_t, uint64_t>>& damaged_ranges);
     void SetDebridMockResolver(std::function<Result<std::string>(const std::string&, std::atomic<bool>&)> fn);
     void SetDebridMockAccountVerifier(std::function<Result<core::DebridAccountStatus>(std::atomic<bool>&)> fn);
     static std::vector<brisk::grabber::GrabbedLink> ClassifyUrlsForGrabber(const std::string& text, size_t max_links = 5000);
@@ -541,6 +547,8 @@ private:
         std::thread thread;
     };
     std::vector<DebridResolveJob> m_debrid_jobs;
+    std::map<std::string, int64_t> m_auto_refresh_last_ms;
+    std::map<std::string, uint32_t> m_auto_refresh_attempts;
     std::optional<core::DebridAccountStatus> m_last_debrid_status;
     void StartDebridResolveJob(std::string task_id, std::string raw_url, bool is_magnet, bool auto_start, std::string prov);
     void ReapCompletedDebridJobs();

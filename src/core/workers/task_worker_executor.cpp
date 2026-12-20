@@ -479,11 +479,11 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
             m_global_limiter,
             &m_global_speed_limit_bps,
             32,
-            false,
-            1.0,
-            0,
+            (m_settings.torrent_max_seed_ratio_x100 > 0 || m_settings.torrent_max_seed_minutes > 0),
+            static_cast<double>(m_settings.torrent_max_seed_ratio_x100) / 100.0,
+            m_settings.torrent_max_seed_minutes * 60u,
             std::move(metadata_selection),
-            false,
+            m_settings.torrent_sequential_default,
             &ctrl->task_priority,
             &ctrl->priority_speed_limit_bps) : Result<void>::Err(local_task.error_code, local_task.error_message);
         if (!tor_dl.ok() && parse_res.ok()) {
@@ -899,6 +899,12 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
                         it->second.retry_count = to_save.retry_count + 1;
                     }
                 }
+            }
+        } else if (to_save.state == TaskState::kFailed && to_save.waits_for_address &&
+                   !to_save.page_url.empty() && m_settings.auto_refresh_origin_url) {
+            auto ar_res = TryAutoRefreshExpiredUrl(task_id);
+            if (ar_res.ok() && ar_res.value.has_value() && *ar_res.value) {
+                auto_relinked = true;
             }
         }
         if (auto_relinked) {

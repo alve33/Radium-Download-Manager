@@ -52,6 +52,9 @@
 #include "engine_stream/managed_tools.hpp"
 #include "engine_stream/sponsorblock.hpp"
 #include "engine_stream/stream_prefetch_proxy.hpp"
+#include "engine_stream/format_ranking.hpp"
+#include "engine_stream/sponsorblock.hpp"
+#include "engine_stream/video_core_helpers.hpp"
 #include "engine_stream/video_extractor.hpp"
 #include "archive/zip_preview.hpp"
 #include "crawler/site_grabber.hpp"
@@ -11702,6 +11705,420 @@ int main(int argc, char** argv) {
             std::filesystem::remove_all(tmp_dir, ec);
             return rt_ok;
         }
+    });
+
+    run(112, "TestBlock1DeadSettingsWiredAndRepair", []() -> bool {
+        // 1. Tail race gating: disabled setting strictly suppresses hedged racing; enabled obeys budget
+        {
+            using namespace radium::brisk;
+            SegmentScheduler sched(8ULL * 1024ULL * 1024ULL, 4);
+            sched.Initialize();
+            sched.SetTailRaceEnabled(false);
+            if (sched.IsTailRaceEnabled()) return false;
+            sched.SetTailRaceEnabled(true);
+            if (!sched.IsTailRaceEnabled()) return false;
+
+            TailCandidate c;
+            c.segment_id = 0;
+            c.remaining_bytes = 2ULL * 1024ULL * 1024ULL;
+            c.silent_ms = 500;
+            c.speed_bps = 100ULL * 1024ULL; // ETA = 20s >= 3s
+            c.receiving = true;
+            c.written_offset = 0;
+            c.end_offset = c.remaining_bytes - 1;
+            std::vector<TailCandidate> segs{c};
+
+            const uint64_t budget = ComputeTailRaceBudgetBytes(8ULL * 1024ULL * 1024ULL);
+            auto d_off = DecideTailAction(segs, 1, 1, budget, false, /*takeover=*/false, /*race=*/false);
+            if (d_off.action != TailAction::kNone) return false;
+            auto d_on = DecideTailAction(segs, 1, 1, budget, false, /*takeover=*/false, /*race=*/true);
+            if (d_on.action != TailAction::kRace || d_on.race_budget_bytes == 0 || d_on.race_budget_bytes > budget) {
+                return false;
+            }
+            auto d_nobudget = DecideTailAction(segs, 1, 1, 0, false, /*takeover=*/false, /*race=*/true);
+            if (d_nobudget.action != TailAction::kNone) return false;
+        }
+
+        // 2. Single-use signed URL skips ProbeResource inside HttpDownloadEngineAdapter::Inspect
+        {
+            radium::brisk::EngineConfig ecfg;
+            ecfg.single_use_url_auto_detect = true;
+            ecfg.allow_loopback_redirect = true;
+            radium::brisk::HttpDownloadEngineAdapter adapter(ecfg);
+            radium::application::DownloadRequest req;
+            // Deliberately unreachable port: if Inspect called ProbeResource it would fail/err
+            req.url = "http://127.0.0.1:1/file.bin?X-Amz-Signature=deadbeef&expires=9999999999";
+            auto meta = adapter.Inspect(req);
+            if (!meta.ok() || !meta.value || meta.value->total_bytes != 0 || meta.value->range_supported) {
+                return false;
+            }
+        }
+
+        // 3. Relink identity check, clipboard waiting-task matcher & auto-refresh origin URL
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_block1_wired_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        {
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir / "downloads";
+            cfg.temp_root_dir = tmp_dir / "temp";
+            cfg.allow_loopback = true;
+            radium::DownloadController ctrl(cfg);
+            if (!ctrl.Initialize().ok()) return false;
+
+            auto s = ctrl.GetSettings();
+            s.clipboard_watch_relink = false;
+            s.auto_refresh_origin_url = false;
+            s.tail_race_enabled = false;
+            s.single_use_url_auto_detect = true;
+            if (!ctrl.UpdateSettings(s).ok()) { ctrl.Shutdown(); return false; }
+
+            radium::TaskModel tm;
+            tm.task_id = "wait-task-1";
+            tm.url = "https://cdn.example.org/files/archive.tar.gz?token=expired";
+            tm.page_url = "https://example.org/download";
+            tm.file_name = "archive.tar.gz";
+            tm.save_dir = (tmp_dir / "downloads").string();
+            tm.total_bytes = 65536;
+            tm.etag = "\"etag-v1\"";
+            tm.last_modified = "Mon, 01 Jan 2026 00:00:00 GMT";
+            tm.state = radium::TaskState::kFailed;
+            tm.waits_for_address = true;
+            auto add_res = ctrl.AddTask(tm, /*auto_start=*/false);
+            if (!add_res.ok()) { ctrl.Shutdown(); return false; }
+            tm.task_id = add_res.value->task_id;
+            ctrl.UpdateTask(tm);
+
+            // Clipboard relink disabled -> must return nullopt
+            if (ctrl.FindWaitingTaskForClipboardUrl("https://cdn.example.org/files/archive.tar.gz?token=fresh").has_value()) {
+                ctrl.Shutdown();
+                return false;
+            }
+            // Enable clipboard relink -> must match waiting task
+            s.clipboard_watch_relink = true;
+            ctrl.UpdateSettings(s);
+            auto matched = ctrl.FindWaitingTaskForClipboardUrl("https://cdn.example.org/files/archive.tar.gz?token=fresh");
+            if (!matched.has_value()) {
+                ctrl.Shutdown();
+                return false;
+            }
+
+            // Identity mismatch must block resume
+            radium::brisk::relink::ResourceIdentity bad_cand{12345, "\"etag-v1\"", "", {}};
+            if (ctrl.VerifyRelinkIdentity(*matched, bad_cand).safe_to_resume) {
+                ctrl.Shutdown();
+                return false;
+            }
+            radium::brisk::relink::ResourceIdentity good_cand{65536, "\"etag-v1\"", "", {}};
+            if (!ctrl.VerifyRelinkIdentity(*matched, good_cand).safe_to_resume) {
+                ctrl.Shutdown();
+                return false;
+            }
+
+            // Auto-refresh disabled -> returns Ok(false)
+            const std::string mock_html =
+                "<a href=\"https://cdn.example.org/files/archive.tar.gz?token=fresh123\">Download</a>";
+            auto ar_off = ctrl.TryAutoRefreshExpiredUrl(*matched, mock_html, good_cand);
+            if (!ar_off.ok() || !ar_off.value || *ar_off.value) {
+                ctrl.Shutdown();
+                return false;
+            }
+
+            // Enable auto-refresh -> mismatch identity keeps waits_for_address=true
+            s.auto_refresh_origin_url = true;
+            ctrl.UpdateSettings(s);
+            auto ar_mismatch = ctrl.TryAutoRefreshExpiredUrl(*matched, mock_html, bad_cand);
+            if (!ar_mismatch.ok() || !ar_mismatch.value || *ar_mismatch.value) {
+                ctrl.Shutdown();
+                return false;
+            }
+            auto after_mismatch = ctrl.GetTask(*matched);
+            if (!after_mismatch || !after_mismatch->waits_for_address) {
+                ctrl.Shutdown();
+                return false;
+            }
+            ctrl.Shutdown();
+        }
+
+        // 4. RepairDamagedZipRanges against local loopback server: repairs 3 corrupted ranges byte-identically
+        //    and proves the server ONLY received requests for those 3 damaged byte ranges.
+#ifdef _WIN32
+        {
+            constexpr uint64_t kTotalSize = 16384;
+            std::vector<uint8_t> good_data(kTotalSize);
+            for (uint64_t i = 0; i < kTotalSize; ++i) {
+                good_data[static_cast<size_t>(i)] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+            }
+
+            std::filesystem::path target_file = tmp_dir / "repair_target.bin";
+            {
+                std::vector<uint8_t> corrupt = good_data;
+                // Corrupt 3 disjoint ranges
+                for (uint64_t i = 100; i < 200; ++i) corrupt[static_cast<size_t>(i)] ^= 0xFFu;
+                for (uint64_t i = 4096; i < 4200; ++i) corrupt[static_cast<size_t>(i)] ^= 0xAAu;
+                for (uint64_t i = 12000; i < 12128; ++i) corrupt[static_cast<size_t>(i)] ^= 0x55u;
+                std::ofstream ofs(target_file, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char*>(corrupt.data()), static_cast<std::streamsize>(corrupt.size()));
+            }
+
+            SOCKET listen_sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (listen_sock == INVALID_SOCKET) {
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            if (::bind(listen_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+                ::listen(listen_sock, 8) != 0) {
+                ::closesocket(listen_sock);
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            int addr_len = sizeof(addr);
+            ::getsockname(listen_sock, reinterpret_cast<sockaddr*>(&addr), &addr_len);
+            const int port = ntohs(addr.sin_port);
+
+            std::atomic<bool> stop_srv{false};
+            std::vector<std::pair<uint64_t, uint64_t>> seen_ranges;
+            std::mutex seen_mu;
+            std::thread srv([&]() {
+                while (!stop_srv.load(std::memory_order_acquire)) {
+                    fd_set fds;
+                    FD_ZERO(&fds);
+                    FD_SET(listen_sock, &fds);
+                    timeval tv{0, 100000};
+                    if (::select(0, &fds, nullptr, nullptr, &tv) <= 0) continue;
+                    SOCKET cli = ::accept(listen_sock, nullptr, nullptr);
+                    if (cli == INVALID_SOCKET) continue;
+                    char buf[2048]{};
+                    int n = ::recv(cli, buf, sizeof(buf) - 1, 0);
+                    if (n > 0) {
+                        std::string req(buf, static_cast<size_t>(n));
+                        uint64_t rstart = 0, rend = kTotalSize - 1;
+                        auto rpos = req.find("Range: bytes=");
+                        if (rpos == std::string::npos) rpos = req.find("range: bytes=");
+                        if (rpos != std::string::npos) {
+                            auto dash = req.find('-', rpos + 13);
+                            auto crlf = req.find("\r\n", rpos + 13);
+                            if (dash != std::string::npos && crlf != std::string::npos && dash < crlf) {
+                                rstart = std::stoull(req.substr(rpos + 13, dash - (rpos + 13)));
+                                rend = std::stoull(req.substr(dash + 1, crlf - (dash + 1)));
+                            }
+                            {
+                                std::lock_guard<std::mutex> lk(seen_mu);
+                                seen_ranges.push_back({rstart, rend});
+                            }
+                            const uint64_t len = (rend >= rstart && rend < kTotalSize) ? (rend - rstart + 1) : 0;
+                            std::string hdr =
+                                "HTTP/1.1 206 Partial Content\r\n"
+                                "Content-Range: bytes " + std::to_string(rstart) + "-" + std::to_string(rend) +
+                                "/" + std::to_string(kTotalSize) + "\r\n"
+                                "Content-Length: " + std::to_string(len) + "\r\n"
+                                "Connection: close\r\n\r\n";
+                            ::send(cli, hdr.data(), static_cast<int>(hdr.size()), 0);
+                            if (len > 0) {
+                                ::send(cli, reinterpret_cast<const char*>(good_data.data() + rstart),
+                                       static_cast<int>(len), 0);
+                            }
+                        }
+                    }
+                    ::closesocket(cli);
+                }
+            });
+
+            radium::brisk::EngineConfig ecfg;
+            ecfg.allow_loopback_redirect = true;
+            radium::brisk::HttpDownloadEngine engine(ecfg);
+            std::vector<std::pair<uint64_t, uint64_t>> damaged{{100, 200}, {4096, 4200}, {12000, 12128}};
+            const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/repair_target.bin";
+            auto rep = engine.RepairDamagedZipRanges(url, target_file, kTotalSize, damaged);
+
+            stop_srv.store(true, std::memory_order_release);
+            srv.join();
+            ::closesocket(listen_sock);
+
+            if (!rep.ok() || !rep.value || *rep.value != 3) {
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            if (seen_ranges.size() != 3) {
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            // Verify byte-identical file restoration
+            std::vector<uint8_t> repaired(kTotalSize);
+            std::ifstream ifs(target_file, std::ios::binary);
+            ifs.read(reinterpret_cast<char*>(repaired.data()), static_cast<std::streamsize>(kTotalSize));
+            if (repaired != good_data) {
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+        }
+#endif
+        std::filesystem::remove_all(tmp_dir, ec);
+        return true;
+    });
+
+    run(113, "TestBlock2VideoCoreHelpersFormatRankingSponsorBlockAndTools", []() -> bool {
+        // 1. Managed tool binary SHA-256 verification refuses tampered & unverified binaries
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_block2_video_core_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        {
+            using namespace radium::engine_stream::video_core;
+            using radium::engine_stream::managed_tools::ComputeFileSha256Hex;
+
+            const auto bin_path = tmp_dir / "fake_ytdlp.bin";
+            {
+                std::ofstream ofs(bin_path, std::ios::binary | std::ios::trunc);
+                ofs << "RADIUM_TEST_HELPER_BINARY_V1";
+            }
+            const std::string real_hash = ComputeFileSha256Hex(bin_path);
+            if (real_hash.size() != 64) { std::filesystem::remove_all(tmp_dir, ec); return false; }
+
+            auto ok_res = VerifyPinnedToolBinary(bin_path, real_hash, false);
+            if (!ok_res.allowed_to_run || ok_res.status != ToolVerifyStatus::kVerified) {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            // Tampered hash must refuse
+            std::string bad_hash = real_hash;
+            bad_hash[0] = (bad_hash[0] == '0') ? '1' : '0';
+            auto bad_res = VerifyPinnedToolBinary(bin_path, bad_hash, false);
+            if (bad_res.allowed_to_run || bad_res.status != ToolVerifyStatus::kHashMismatch) {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            // Missing hash with allow_unpinned_local=false must refuse
+            auto unp_res = VerifyPinnedToolBinary(bin_path, "", false);
+            if (unp_res.allowed_to_run || unp_res.status != ToolVerifyStatus::kUnverifiedRefused) {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            // Missing file
+            auto miss_res = VerifyPinnedToolBinary(tmp_dir / "missing.exe", real_hash, false);
+            if (miss_res.allowed_to_run || miss_res.status != ToolVerifyStatus::kMissing) {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+        }
+
+        // 2. Format ranking: height cap, HDR/DV demotion, audio language preference, MP4->MKV fallback, plain id guard
+        {
+            using namespace radium::engine_stream::ranking;
+            using radium::engine_stream::ExtractedFormat;
+
+            ExtractedFormat v4k;
+            v4k.format_id = "401"; v4k.has_video = true; v4k.height = 2160; v4k.fps = 60.0;
+            v4k.vcodec = "av01.0.12M.08"; v4k.dynamic_range = "HDR10"; v4k.tbr_kbps = 18000;
+            v4k.video_url = "https://cdn.example/4k";
+
+            ExtractedFormat v1080_dv;
+            v1080_dv.format_id = "301"; v1080_dv.has_video = true; v1080_dv.height = 1080; v1080_dv.fps = 30.0;
+            v1080_dv.vcodec = "hvc1"; v1080_dv.dynamic_range = "DV"; v1080_dv.tbr_kbps = 8000;
+            v1080_dv.video_url = "https://cdn.example/1080dv";
+
+            ExtractedFormat v1080_hdr;
+            v1080_hdr.format_id = "302"; v1080_hdr.has_video = true; v1080_hdr.height = 1080; v1080_hdr.fps = 30.0;
+            v1080_hdr.vcodec = "vp9"; v1080_hdr.dynamic_range = "HDR10"; v1080_hdr.tbr_kbps = 6000;
+            v1080_hdr.video_url = "https://cdn.example/1080hdr";
+
+            ExtractedFormat a_en;
+            a_en.format_id = "251-en"; a_en.has_audio = true; a_en.has_video = false;
+            a_en.acodec = "opus"; a_en.language = "en"; a_en.abr_kbps = 128;
+            a_en.video_url = "https://cdn.example/en.opus";
+
+            ExtractedFormat a_fr;
+            a_fr.format_id = "251-fr"; a_fr.has_audio = true; a_fr.has_video = false;
+            a_fr.acodec = "opus"; a_fr.language = "fr"; a_fr.abr_kbps = 160;
+            a_fr.video_url = "https://cdn.example/fr.opus";
+
+            auto pair_cap = SelectBestFormatPair(
+                {v4k, v1080_dv, v1080_hdr, a_en, a_fr}, 1080, "", "en", "mp4", /*demote_dv=*/true);
+            if (!pair_cap.video || pair_cap.video->format_id != "302") {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            if (!pair_cap.audio || pair_cap.audio->format_id != "251-en") {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            // Incompatible Vorbis audio inside MP4 must fall back to MKV
+            if (ResolveSafeContainer("mp4", "avc1", "vorbis") != "mkv") {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            if (IsSafePlainFormatId("bestvideo") || IsSafePlainFormatId("137;rm") || !IsSafePlainFormatId("137")) {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+        }
+
+        // 3. SponsorBlock k-anonymous prefix, chapter sweep-line merge & FFMETADATA1 escaping
+        {
+            using namespace radium::engine_stream::sponsorblock;
+            const std::string pfx = Sha256Prefix4Hex("dQw4w9WgXcQ");
+            if (pfx.size() != 4) { std::filesystem::remove_all(tmp_dir, ec); return false; }
+            auto merged = MergeIntoChapters(
+                100.0,
+                {{0.0, 100.0, "Main=Topic;Test"}},
+                {{20.0, 40.0, "sponsor"}});
+            if (merged.size() != 3 || merged[1].title != "[SponsorBlock]: sponsor") {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            const std::string ffmeta = ToFfmetadata(merged);
+            if (ffmeta.find("Main\\=Topic\\;Test") == std::string::npos) {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+        }
+
+        // 4. Subtitle sidecar naming & filtering
+        {
+            using namespace radium::engine_stream::video_core;
+            using radium::engine_stream::SubtitleTrack;
+            if (FormatSubtitleSidecarName("My:Video/2026", "EN-US", ".vtt", false) != "My_Video_2026.en-us.vtt") {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            if (FormatSubtitleSidecarName("clip", "ja", "srt", true) != "clip.ja.auto.srt") {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            std::vector<SubtitleTrack> tracks{
+                {"es", "Spanish", "u1", "vtt", false},
+                {"en", "English", "u2", "vtt", true},
+                {"en", "English", "u3", "vtt", false},
+                {"fr", "French", "u4", "vtt", false}
+            };
+            auto filt = FilterAndOrderSubtitles(tracks, {"en", "fr"}, /*include_auto=*/false);
+            if (filt.size() != 2 || filt[0].language_code != "en" || filt[0].is_auto_generated ||
+                filt[1].language_code != "fr") {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+        }
+
+        // 5. Honest short-playlist summary & yt-dlp error classification
+        {
+            using namespace radium::engine_stream::video_core;
+            PlaylistOutcome po{3, 5, 2, 0, {"vid4", "vid5"}};
+            if (FormatPlaylistSummary(po) != "3 of 5 downloaded, 2 unavailable") {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            auto c_bot = ClassifyYtDlpError("ERROR: [youtube] Sign in to confirm you're not a bot");
+            if (c_bot.kind != YtDlpErrorKind::kBotCheck || !c_bot.needs_browser_cookies || !c_bot.retryable_with_backoff) {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            auto c_drm = ClassifyYtDlpError("ERROR: This video is DRM protected (Widevine)");
+            if (c_drm.kind != YtDlpErrorKind::kDrmProtected || c_drm.retryable_with_backoff) {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            auto c_429 = ClassifyYtDlpError("HTTP Error 429: Too Many Requests");
+            if (c_429.kind != YtDlpErrorKind::kRateLimited || !c_429.retryable_with_backoff) {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            auto c_geo = ClassifyYtDlpError("This video is not available in your country");
+            if (c_geo.kind != YtDlpErrorKind::kGeoBlocked || c_geo.retryable_with_backoff) {
+                std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+        }
+
+        std::filesystem::remove_all(tmp_dir, ec);
+        return true;
     });
 
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";

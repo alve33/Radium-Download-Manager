@@ -386,7 +386,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         return false;
     };
 
-    const bool is_single_use_signed = IsLikelySingleUseSignedUrl(task.url);
+    const bool is_single_use_signed = m_cfg.single_use_url_auto_detect && IsLikelySingleUseSignedUrl(task.url);
     if (is_single_use_signed) {
         RADIUM_LOG_INFO("BriskEngine", "Detected single-use/signed URL; skipping speculative probe");
     }
@@ -1592,6 +1592,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                         else if (total_bytes <= 2ULL * 1024ULL * 1024ULL) initial_conns = std::min(initial_conns, 2u);
                     }
                     scheduler = std::make_unique<SegmentScheduler>(total_bytes, max_conns, m_cfg.min_split_bytes);
+    scheduler->SetTailRaceEnabled(m_cfg.tail_race_enabled && !is_single_use_signed);
                     scheduler->SetPreemptAfterMs(std::max<int64_t>(1000, 4 * t_connect_ms.load(std::memory_order_relaxed)));
                     if (is_resume && !task.segments.empty()) {
                         scheduler->Initialize(task.segments);
@@ -2322,6 +2323,13 @@ Result<size_t> HttpDownloadEngine::RepairDamagedZipRanges(
 
 Result<application::DownloadMetadata> HttpDownloadEngineAdapter::Inspect(
     const application::DownloadRequest& request) {
+    if (m_cfg.single_use_url_auto_detect && IsLikelySingleUseSignedUrl(request.url)) {
+        application::DownloadMetadata meta;
+        meta.file_name = PathSanitizer::SanitizeFileName("");
+        meta.total_bytes = 0;
+        meta.range_supported = false;
+        return Result<application::DownloadMetadata>::Ok(std::move(meta));
+    }
     auto probe = HttpClient::ProbeResource(
         request.url, request.headers, request.auth_headers,
         m_cfg.net_opts, m_cfg.allow_loopback_redirect);
