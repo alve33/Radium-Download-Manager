@@ -691,6 +691,7 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
             m_cfg.temp_root_dir,
             m_cfg.allow_loopback
         };
+        scfg.sponsorblock_mode = m_settings.sponsorblock_mode;
         stream::Nm3u8dlReAdapter adapter(std::move(scfg));
         Result<std::filesystem::path> res;
         bool is_yt = (task_type_str == "YOUTUBE_EXTRACTION" ||

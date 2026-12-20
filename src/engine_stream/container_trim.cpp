@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "engine_stream/container_trim.hpp"
+#include "engine_stream/container_slicer.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -83,7 +84,18 @@ std::optional<ContainerIndexSpan> ContainerTrimmer::FindMp4MoovRange(
     }
 
     auto chosen = moov_span.has_value() ? moov_span : sidx_span;
-    if (!chosen.has_value()) return std::nullopt;
+    if (!chosen.has_value()) {
+        if (auto fmp4 = engine_stream::slicer::ParseFmp4SidxIndex(std::span<const uint8_t>(head, head_len));
+            fmp4.has_value() && fmp4->sidx_end_byte > fmp4->sidx_start_byte) {
+            ContainerIndexSpan out;
+            out.offset = fmp4->sidx_start_byte;
+            out.size = fmp4->sidx_end_byte - fmp4->sidx_start_byte;
+            out.is_webm = false;
+            out.ftyp_box = std::move(ftyp_bytes);
+            return out;
+        }
+        return std::nullopt;
+    }
 
     ContainerIndexSpan out;
     out.offset = chosen->first;

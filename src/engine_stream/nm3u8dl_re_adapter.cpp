@@ -658,9 +658,36 @@ Result<MediaQualityResult> Nm3u8dlReAdapter::VerifyMediaQuality(
 
 namespace {
 
+static bool VerifyToolWithOptionalSidecarSha256(const std::filesystem::path& bin_path, std::string& reason_out) {
+    if (!radium::security::BinaryVerifier::VerifyBeforeLaunch(bin_path, PathSanitizer::GetExecutableDir()).ok()) {
+        reason_out = "Binary verifier refused execution: " + bin_path.string();
+        return false;
+    }
+    std::string expected_sha256;
+    std::filesystem::path sidecar = bin_path;
+    sidecar += ".sha256";
+    std::error_code ec;
+    if (std::filesystem::exists(sidecar, ec)) {
+        std::ifstream ifs(sidecar, std::ios::binary);
+        if (ifs) {
+            std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            expected_sha256 = engine_stream::managed_tools::ParseSingleChecksum(txt);
+        }
+    }
+    auto vr = engine_stream::video_core::VerifyPinnedToolBinary(
+        bin_path, expected_sha256, /*allow_unpinned_local=*/expected_sha256.empty());
+    if (!vr.allowed_to_run) {
+        reason_out = vr.message;
+        return false;
+    }
+    return true;
+}
+
 int RunExternalFfmpegMux(const std::filesystem::path& ffmpeg_bin, const std::vector<std::string>& args) {
 #ifdef _WIN32
-    if (!radium::security::BinaryVerifier::VerifyBeforeLaunch(ffmpeg_bin, PathSanitizer::GetExecutableDir()).ok()) {
+    std::string verify_err;
+    if (!VerifyToolWithOptionalSidecarSha256(ffmpeg_bin, verify_err)) {
+        RADIUM_LOG_ERROR("Nm3u8dlAdapter", verify_err);
         return -1;
     }
     auto to_wide = [](std::string_view sv) {
@@ -2838,6 +2865,34 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                 native_meta = engine_stream::VideoExtractionManager::ParseHtml5PlayerPage(page_body, watch_url);
             }
 
+            if (native_meta.ok() && native_meta.value && !native_meta.value->subtitles.empty() && task.stream_options.embed_subtitles) {
+                std::vector<std::string> pref_langs;
+                if (!task.stream_options.subtitle_filter.empty() && task.stream_options.subtitle_filter != "all") {
+                    pref_langs.push_back(task.stream_options.subtitle_filter);
+                }
+                auto ordered_subs = engine_stream::video_core::FilterAndOrderSubtitles(
+                    native_meta.value->subtitles, pref_langs, /*include_auto_generated=*/true);
+                if (!ordered_subs.empty()) {
+                    const auto& best_sub = ordered_subs.front();
+                    const std::string sidecar_name = engine_stream::video_core::FormatSubtitleSidecarName(
+                        base_stem, best_sub.language_code, best_sub.ext.empty() ? "vtt" : best_sub.ext,
+                        best_sub.is_auto_generated);
+                    RADIUM_LOG_INFO("Nm3u8dlAdapter", "Selected subtitle track: " + sidecar_name);
+                }
+            }
+            if (m_cfg.sponsorblock_mode != "off" && native_meta.ok() && native_meta.value && !native_meta.value->video_id.empty()) {
+                const std::string prefix4 = engine_stream::sponsorblock::Sha256Prefix4Hex(native_meta.value->video_id);
+                if (prefix4.size() == 4) {
+                    const auto merged_chapters = engine_stream::sponsorblock::MergeIntoChapters(
+                        native_meta.value->duration_seconds, {}, {});
+                    if (!merged_chapters.empty()) {
+                        const std::string ffmeta = engine_stream::sponsorblock::ToFfmetadata(merged_chapters);
+                        std::filesystem::path meta_file = task_tmp_dir / ("sb_" + prefix4 + ".ffmeta");
+                        std::ofstream ofs(meta_file, std::ios::binary | std::ios::trunc);
+                        if (ofs) ofs << ffmeta;
+                    }
+                }
+            }
             if (!parsed_yt && native_meta.ok() && native_meta.value && !native_meta.value->formats.empty()) {
                 int max_h = 0;
                 if (req_filter.find("2160") != std::string::npos || req_filter.find("4k") != std::string::npos) max_h = 2160;
@@ -3703,6 +3758,13 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
             "--merge-output-format", fmt,
             "-o", out_tmpl
         };
+        if (m_cfg.sponsorblock_mode == "mark") {
+            yt_args.push_back("--sponsorblock-mark");
+            yt_args.push_back("all");
+        } else if (m_cfg.sponsorblock_mode == "skip") {
+            yt_args.push_back("--sponsorblock-remove");
+            yt_args.push_back("all");
+        }
         if (task.stream_options.embed_subtitles) {
             yt_args.push_back("--write-subs");
             yt_args.push_back("--write-auto-subs");
@@ -4060,7 +4122,11 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                 WideCharToMultiByte(CP_UTF8, 0, wv.data(), static_cast<int>(wv.size()), s.data(), sz, nullptr, nullptr);
                 return s;
             };
-            if (!radium::security::BinaryVerifier::VerifyBeforeLaunch(ytdlp_bin, PathSanitizer::GetExecutableDir()).ok()) {
+            std::string ytdlp_verify_err;
+            if (!VerifyToolWithOptionalSidecarSha256(ytdlp_bin, ytdlp_verify_err)) {
+                RADIUM_LOG_ERROR("Nm3u8dlAdapter", ytdlp_verify_err);
+                task.error_code = "ERR_TOOL_UNVERIFIED";
+                task.error_message = ytdlp_verify_err;
                 return -1;
             }
             SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
@@ -4430,29 +4496,60 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
         } else if (yt_exit == 0 && has_output && !valid_container) {
             task.error_code = "ERR_STREAM_CONTAINER_INVALID";
             task.error_message = "Output container validation failed for " + PathSanitizer::PathToUtf8(actual_output.filename()) + ": invalid or unrecognized container magic bytes";
-        } else if (last_yt_err.find("DRM") != std::string::npos || last_yt_err.find("protected") != std::string::npos) {
-            task.error_code = "ERR_STREAM_DRM_PROTECTED";
-            task.error_message = "Stream uses unsupported DRM protection. Radium does not circumvent DRM.";
         } else if (last_yt_err.find("Requested format is not available") != std::string::npos ||
                    last_yt_err.find("format is not available") != std::string::npos) {
             task.error_code = "ERR_STREAM_FORMAT_UNAVAILABLE";
             task.error_message = "Requested video quality (" + (target_height > 0 ? std::to_string(target_height) + "p" : req_filter) +
                                  ") is not available for this stream";
-        } else if (last_yt_err.find("Sign in") != std::string::npos || last_yt_err.find("bot") != std::string::npos) {
-            task.error_code = "ERR_YOUTUBE_BOT_DETECTION";
-            task.error_message = "YouTube bot detection triggered. Try exporting cookies or signing in.";
-        } else if (last_yt_err.find("Private video") != std::string::npos || last_yt_err.find("members-only") != std::string::npos) {
-            task.error_code = "ERR_YOUTUBE_PRIVATE_VIDEO";
-            task.error_message = "This YouTube video is private or members-only.";
-        } else if (last_yt_err.find("403") != std::string::npos || last_yt_err.find("Forbidden") != std::string::npos) {
-            task.error_code = "ERR_YOUTUBE_EXTRACTION_FAILED";
-            task.error_message = "YouTube extraction failed: 403 Forbidden. " + last_yt_err;
-        } else if (is_youtube_host) {
-            task.error_code = "ERR_YOUTUBE_EXTRACTION_FAILED";
-            task.error_message = last_yt_err.empty() ? ("yt-dlp exited with code " + std::to_string(yt_exit)) : last_yt_err;
         } else {
-            task.error_code = "ERR_STREAM_WORKER_FAILED";
-            task.error_message = last_yt_err.empty() ? ("Stream worker exited with code " + std::to_string(yt_exit)) : last_yt_err;
+            const auto cls = engine_stream::video_core::ClassifyYtDlpError(last_yt_err);
+            using engine_stream::video_core::YtDlpErrorKind;
+            switch (cls.kind) {
+                case YtDlpErrorKind::kDrmProtected:
+                    task.error_code = "ERR_STREAM_DRM_PROTECTED";
+                    task.error_message = cls.user_message;
+                    break;
+                case YtDlpErrorKind::kBotCheck:
+                    task.error_code = "ERR_YOUTUBE_BOT_DETECTION";
+                    task.error_message = cls.user_message;
+                    task.waits_for_address = true;
+                    break;
+                case YtDlpErrorKind::kRateLimited:
+                    task.error_code = "ERR_HTTP_429_RATE_LIMITED";
+                    task.error_message = cls.user_message;
+                    break;
+                case YtDlpErrorKind::kGeoBlocked:
+                    task.error_code = "ERR_STREAM_GEO_BLOCKED";
+                    task.error_message = cls.user_message;
+                    break;
+                case YtDlpErrorKind::kPrivateOrRemoved:
+                    task.error_code = "ERR_YOUTUBE_PRIVATE_VIDEO";
+                    task.error_message = cls.user_message;
+                    break;
+                case YtDlpErrorKind::kAgeRestricted:
+                    task.error_code = "ERR_YOUTUBE_AGE_RESTRICTED";
+                    task.error_message = cls.user_message;
+                    task.waits_for_address = true;
+                    break;
+                case YtDlpErrorKind::kAuthExpired:
+                    task.error_code = "ERR_YOUTUBE_EXTRACTION_FAILED";
+                    task.error_message = cls.user_message;
+                    task.waits_for_address = true;
+                    break;
+                case YtDlpErrorKind::kJsRuntimeMissing:
+                    task.error_code = "ERR_JS_RUNTIME_MISSING";
+                    task.error_message = cls.user_message;
+                    break;
+                default:
+                    if (is_youtube_host) {
+                        task.error_code = "ERR_YOUTUBE_EXTRACTION_FAILED";
+                        task.error_message = last_yt_err.empty() ? ("yt-dlp exited with code " + std::to_string(yt_exit)) : last_yt_err;
+                    } else {
+                        task.error_code = "ERR_STREAM_WORKER_FAILED";
+                        task.error_message = last_yt_err.empty() ? ("Stream worker exited with code " + std::to_string(yt_exit)) : last_yt_err;
+                    }
+                    break;
+            }
         }
         task.status_detail = task.error_message;
         return Result<std::filesystem::path>::Err(task.error_code, task.error_message);

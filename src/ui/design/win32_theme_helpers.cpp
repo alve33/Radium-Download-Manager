@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/design/win32_theme_helpers.hpp"
+#include "ui/design/theme_presets.hpp"
 #include "ui/localization.hpp"
 #include "common/path_sanitizer.hpp"
 
@@ -302,6 +303,42 @@ std::string FormatConflictPolicyLabel(ConflictPolicy p) {
         case ConflictPolicy::kFailIfExists: return "Skip / Fail if File Exists";
     }
     return "Auto-Rename (file (1).ext)";
+}
+
+ThemePalette BuildPaletteFromThemePreset(std::string_view preset_id) {
+    const auto& p = themes::FindThemeById(preset_id);
+    ThemePalette pal = p.is_dark ? DesignSystem::GetRedesignPalette() : DesignSystem::GetLightPalette();
+    pal.mode = p.is_dark ? ThemeMode::kDark : ThemeMode::kLight;
+    auto to_c = [](themes::Rgb c, uint8_t a = 255) -> ColorRgba {
+        return ColorRgba{c.r, c.g, c.b, a};
+    };
+    pal.app_background   = to_c(p.window_bg);
+    pal.surface_primary  = to_c(p.surface_bg);
+    pal.surface_elevated = to_c(p.surface_bg);
+    pal.surface_hover    = ColorRgba{
+        static_cast<uint8_t>(std::min(255, int(p.surface_bg.r) + (p.is_dark ? 14 : -10) < 0 ? 0 : std::min(255, int(p.surface_bg.r) + (p.is_dark ? 14 : -10)))),
+        static_cast<uint8_t>(std::min(255, int(p.surface_bg.g) + (p.is_dark ? 14 : -10) < 0 ? 0 : std::min(255, int(p.surface_bg.g) + (p.is_dark ? 14 : -10)))),
+        static_cast<uint8_t>(std::min(255, int(p.surface_bg.b) + (p.is_dark ? 14 : -10) < 0 ? 0 : std::min(255, int(p.surface_bg.b) + (p.is_dark ? 14 : -10)))),
+        255};
+    pal.surface_selected = ColorRgba{p.accent.r, p.accent.g, p.accent.b, static_cast<uint8_t>(p.is_dark ? 52 : 36)};
+    pal.border_subtle    = to_c(p.border);
+    pal.border_focus     = to_c(p.accent);
+    pal.text_primary     = to_c(p.text_primary);
+    pal.text_muted       = to_c(p.text_muted);
+    pal.text_secondary   = (themes::ContrastRatio(p.text_muted, p.surface_bg) >= 4.5)
+                               ? to_c(p.text_muted)
+                               : to_c(p.text_primary);
+    pal.accent_primary   = to_c(p.accent);
+    pal.accent_hover     = ColorRgba{
+        static_cast<uint8_t>(std::min(255, int(p.accent.r) + 18)),
+        static_cast<uint8_t>(std::min(255, int(p.accent.g) + 18)),
+        static_cast<uint8_t>(std::min(255, int(p.accent.b) + 18)),
+        255};
+    pal.status_success   = to_c(p.success);
+    pal.status_warning   = to_c(p.warning);
+    pal.status_danger    = to_c(p.danger);
+    pal.progress_track   = to_c(p.border);
+    return pal;
 }
 
 #ifdef _WIN32

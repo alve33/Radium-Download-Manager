@@ -20,7 +20,4 @@ src/brisk_engine/segment_planner.hpp | 2027-02-01 | Phase 1 - segment planner di
 src/brisk_engine/segment_scheduler.hpp | 2027-02-01 | Phase 1 - scheduler symbol check exception
 src/domain/errors.hpp | 2027-02-01 | Core error header used via transitive include
 src/engine_ftp/ftp_client.hpp | 2027-02-01 | Phase 1 - FTP client symbol check exception
-src/engine_stream/container_slicer.hpp | 2027-02-01 | Phase 5 - wire sidx slicer into download flow
 src/engine_stream/rtsp_mms_adapter.hpp | 2027-02-01 | Phase 5 - RTSP/MMS adapter symbol check exception
-src/engine_stream/sponsorblock.hpp | 2027-02-01 | Phase 5 - wire SponsorBlock UI toggle
-src/ui/design/theme_presets.hpp | 2027-02-01 | Phase 9 - wire theme preset picker UI

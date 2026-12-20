@@ -65,6 +65,7 @@ struct StreamAdapterConfig {
     bool allow_loopback_manifests{false};
     std::filesystem::path fallback_worker_path{};
     std::filesystem::path ffprobe_binary_path{};
+    std::string sponsorblock_mode{"off"}; // "off", "mark", "skip"
 };
 
 class Nm3u8dlReAdapter {

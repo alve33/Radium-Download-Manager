@@ -834,6 +834,14 @@ RectI DesktopView::GetRowRect(size_t row_index) const {
 }
 
 void DesktopView::SetTheme(std::string_view theme_name, bool os_prefers_light) {
+    if (theme_name == "classic" || theme_name == "high_contrast" || theme_name == "metro" ||
+        theme_name == "fluent_slate" || theme_name == "emerald" || theme_name == "aero" ||
+        theme_name == "nord" || theme_name == "solarized" || theme_name == "nord_dark") {
+        const std::string_view mapped = (theme_name == "nord_dark") ? "nord" : theme_name;
+        m_theme_name = std::string(mapped);
+        m_palette = BuildPaletteFromThemePreset(mapped);
+        return;
+    }
     if (theme_name == "light" || theme_name == "system" || theme_name == "dark" || theme_name == "coral" || theme_name == "coral_dark" || theme_name == "redesign" || theme_name == "classic_blue") {
         m_theme_name = std::string(theme_name);
     } else {

@@ -27,6 +27,7 @@ bool ApplyDwmDarkModeAttribute(HWND hwnd, bool use_dark);
 void ApplyNativeEditTheme(HWND hwnd, bool use_dark);
 void ApplyNativeWindowTheme(HWND hwnd, const ThemePalette& palette);
 void ApplyThemePresetById(HWND hwnd, std::string_view preset_id);
+ThemePalette BuildPaletteFromThemePreset(std::string_view preset_id);
 #else
 bool IsWindowsAppThemeLight();
 #endif

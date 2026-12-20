@@ -52,10 +52,12 @@
 #include "engine_stream/managed_tools.hpp"
 #include "engine_stream/sponsorblock.hpp"
 #include "engine_stream/stream_prefetch_proxy.hpp"
+#include "engine_stream/container_trim.hpp"
 #include "engine_stream/format_ranking.hpp"
 #include "engine_stream/sponsorblock.hpp"
 #include "engine_stream/video_core_helpers.hpp"
 #include "engine_stream/video_extractor.hpp"
+#include "ui/design/theme_presets.hpp"
 #include "archive/zip_preview.hpp"
 #include "crawler/site_grabber.hpp"
 #include "engine_ftp/ftp_client.hpp"
@@ -12118,6 +12120,91 @@ int main(int argc, char** argv) {
         }
 
         std::filesystem::remove_all(tmp_dir, ec);
+        return true;
+    });
+
+    run(114, "TestAllCategoriesThemePresetsSidxTrimAndSettingsIndex", []() -> bool {
+        // 1. U1: Every one of the 10 curated theme presets produces real WCAG AA (>=4.5:1) contrast
+        //    and recolors DesktopView::GetPalette() via SetTheme().
+        {
+            using namespace radium::ui::themes;
+            for (const auto& p : kThemePresets) {
+                if (ContrastRatio(p.text_primary, p.window_bg) < 4.5) return false;
+                if (ContrastRatio(p.text_primary, p.surface_bg) < 4.5) return false;
+            }
+            const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_u1_theme_test";
+            std::error_code ec;
+            std::filesystem::remove_all(tmp_dir, ec);
+            std::filesystem::create_directories(tmp_dir, ec);
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir / "downloads";
+            cfg.temp_root_dir = tmp_dir / "temp";
+            radium::DownloadController ctrl(cfg);
+            if (!ctrl.Initialize().ok()) { std::filesystem::remove_all(tmp_dir, ec); return false; }
+
+            radium::ui::DesktopView view(ctrl);
+            view.SetTheme("nord", false);
+            const auto nord_bg = view.GetPalette().app_background;
+            view.SetTheme("solarized", false);
+            const auto sol_bg = view.GetPalette().app_background;
+            view.SetTheme("high_contrast", false);
+            const auto hc_bg = view.GetPalette().app_background;
+            view.SetTheme("aero", false);
+            const auto aero_bg = view.GetPalette().app_background;
+            if (nord_bg.r == sol_bg.r && nord_bg.g == sol_bg.g && nord_bg.b == sol_bg.b) {
+                ctrl.Shutdown(); std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            if (hc_bg.r != 0 || hc_bg.g != 0 || hc_bg.b != 0) {
+                ctrl.Shutdown(); std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            if (view.GetPalette().mode != radium::ui::ThemeMode::kLight) {
+                ctrl.Shutdown(); std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            if (aero_bg.b <= aero_bg.r) {
+                ctrl.Shutdown(); std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+
+            // 2. U2: Every setting item returned by BuildSettingsCenterView() has non-empty key and label
+            view.OpenSettingsCenter(radium::ui::SettingsCategory::kGeneral);
+            const auto sc_view = view.BuildSettingsCenterView();
+            if (sc_view.visible_items.empty()) {
+                ctrl.Shutdown(); std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            for (const auto& it : sc_view.visible_items) {
+                if (it.key.empty() || it.label.empty()) {
+                    ctrl.Shutdown(); std::filesystem::remove_all(tmp_dir, ec); return false;
+                }
+            }
+            ctrl.Shutdown();
+            std::filesystem::remove_all(tmp_dir, ec);
+        }
+
+        // 3. V8: ContainerTrimmer::FindMp4MoovRange handles fMP4 sidx index box via container_slicer.hpp
+        {
+            // Minimal valid fMP4 with a 44-byte version-0 sidx box (1 entry)
+            std::vector<uint8_t> buf(44, 0);
+            auto put_be32 = [&](size_t off, uint32_t v) {
+                buf[off]     = static_cast<uint8_t>((v >> 24) & 0xFF);
+                buf[off + 1] = static_cast<uint8_t>((v >> 16) & 0xFF);
+                buf[off + 2] = static_cast<uint8_t>((v >> 8) & 0xFF);
+                buf[off + 3] = static_cast<uint8_t>(v & 0xFF);
+            };
+            put_be32(0, 44);
+            buf[4] = 's'; buf[5] = 'i'; buf[6] = 'd'; buf[7] = 'x';
+            buf[8] = 0; // version 0
+            put_be32(16, 1000); // timescale
+            put_be32(20, 0);    // earliest_pts
+            put_be32(24, 0);    // first_offset
+            buf[30] = 0; buf[31] = 1; // reference_count = 1
+            put_be32(32, 1024); // ref_size = 1024
+            put_be32(36, 2000); // subsegment_duration = 2s
+            put_be32(40, 0x80000000U); // starts_with_sap
+            auto span = radium::stream::ContainerTrimmer::FindMp4MoovRange(buf.data(), buf.size(), 2048);
+            if (!span.has_value() || span->offset != 0 || span->size != 44 || span->is_webm) {
+                return false;
+            }
+        }
         return true;
     });
 
