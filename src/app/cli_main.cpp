@@ -21,6 +21,12 @@ void PrintUsage() {
     std::cout
         << "Radium CLI v" << RADIUM_VERSION_STRING << "\n"
         << "Usage:\n"
+        << "  radium-cli add <url> [--out <dir>] [--connections <n>] [--db <path>] [--json]\n"
+        << "  radium-cli list [--db <path>] [--json]\n"
+        << "  radium-cli status <task_id> [--db <path>] [--json]\n"
+        << "  radium-cli pause <task_id> [--db <path>] [--json]\n"
+        << "  radium-cli resume <task_id> [--db <path>] [--json]\n"
+        << "  radium-cli remove <task_id> [--db <path>] [--json]\n"
         << "  radium-cli download <url> [--out <dir>] [--connections <n>] [--json]\n"
         << "  radium-cli stream <url> [--out <dir>] [--json]\n"
         << "  radium-cli verify <file> [--sha256 <hex> | --crc32 <hex>] [--json]\n"
@@ -164,7 +170,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    if (cmd == "tasks") {
+    if (cmd == "tasks" || cmd == "list") {
         auto list = controller.ListTasks();
         if (json_out) {
             radium::json::Array arr;
@@ -186,6 +192,110 @@ int main(int argc, char* argv[]) {
         }
         controller.Shutdown();
         return 0;
+    }
+
+    if (cmd == "add") {
+        if (target.empty()) {
+            std::cerr << "Missing URL for add.\n";
+            controller.Shutdown();
+            return 2;
+        }
+        radium::TaskModel tm;
+        tm.url = target;
+        tm.save_dir = radium::PathSanitizer::PathToUtf8(out_dir);
+        if (!custom_file_name.empty()) {
+            tm.file_name = radium::PathSanitizer::SanitizeFileName(custom_file_name);
+        }
+        tm.max_connections = connections;
+        auto add_res = controller.AddTask(std::move(tm), /*start_immediately=*/false);
+        if (!add_res.ok()) {
+            if (json_out) {
+                radium::json::Object o;
+                o["ok"] = false;
+                o["error"] = add_res.error ? add_res.error->message : "AddTask failed";
+                std::cout << radium::json::Value(std::move(o)).dump() << "\n";
+            } else {
+                std::cerr << "Add failed: " << (add_res.error ? add_res.error->message : "unknown") << "\n";
+            }
+            controller.Shutdown();
+            return 1;
+        }
+        if (json_out) {
+            radium::json::Object o;
+            o["ok"] = true;
+            o["id"] = add_res.value->task_id;
+            o["file"] = add_res.value->file_name;
+            o["state"] = radium::TaskStateToString(add_res.value->state);
+            std::cout << radium::json::Value(std::move(o)).dump() << "\n";
+        } else {
+            std::cout << add_res.value->task_id << " [" << radium::TaskStateToString(add_res.value->state) << "] " << add_res.value->file_name << "\n";
+        }
+        controller.Shutdown();
+        return 0;
+    }
+
+    if (cmd == "status") {
+        if (target.empty()) {
+            std::cerr << "Missing task_id for status.\n";
+            controller.Shutdown();
+            return 2;
+        }
+        auto t = controller.GetTask(target);
+        if (!t.has_value()) {
+            if (json_out) {
+                radium::json::Object o;
+                o["ok"] = false;
+                o["error"] = "Task not found";
+                std::cout << radium::json::Value(std::move(o)).dump() << "\n";
+            } else {
+                std::cerr << "Task not found: " << target << "\n";
+            }
+            controller.Shutdown();
+            return 3;
+        }
+        if (json_out) {
+            radium::json::Object o;
+            o["ok"] = true;
+            o["id"] = t->task_id;
+            o["url"] = t->url;
+            o["file"] = t->file_name;
+            o["state"] = radium::TaskStateToString(t->state);
+            o["downloaded"] = static_cast<int64_t>(t->downloaded_bytes);
+            o["total"] = static_cast<int64_t>(t->total_bytes);
+            o["status_detail"] = t->status_detail;
+            std::cout << radium::json::Value(std::move(o)).dump() << "\n";
+        } else {
+            std::cout << t->task_id << " [" << radium::TaskStateToString(t->state) << "] "
+                      << t->file_name << " (" << t->downloaded_bytes << "/" << t->total_bytes << ")\n";
+        }
+        controller.Shutdown();
+        return 0;
+    }
+
+    if (cmd == "pause" || cmd == "resume" || cmd == "remove") {
+        if (target.empty()) {
+            std::cerr << "Missing task_id for " << cmd << ".\n";
+            controller.Shutdown();
+            return 2;
+        }
+        radium::Result<void> r = radium::Result<void>::Err("ERR_INVALID", "Invalid action");
+        if (cmd == "pause") r = controller.PauseTask(target);
+        else if (cmd == "resume") r = controller.ResumeTask(target);
+        else if (cmd == "remove") r = controller.RemoveTask(target, false);
+        if (json_out) {
+            radium::json::Object o;
+            o["ok"] = r.ok();
+            o["id"] = target;
+            o["action"] = cmd;
+            if (!r.ok()) o["error"] = r.error ? r.error->message : "Action failed";
+            std::cout << radium::json::Value(std::move(o)).dump() << "\n";
+        } else if (r.ok()) {
+            std::cout << target << " -> " << cmd << " OK\n";
+        } else {
+            std::cerr << cmd << " failed: " << (r.error ? r.error->message : "unknown") << "\n";
+        }
+        controller.Shutdown();
+        return r.ok() ? 0 : 1;
     }
 
     if (cmd == "download" || cmd == "stream") {
