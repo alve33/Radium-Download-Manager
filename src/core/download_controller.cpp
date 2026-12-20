@@ -212,6 +212,10 @@ void DownloadController::Shutdown() {
     m_cleanup_cv.notify_all();
     m_remote_module = nullptr;
     m_debrid_module = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        CancelAllPendingDebridLocked();
+    }
     m_features.Clear();
     if (m_watch_folder) {
         m_watch_folder->Stop();
@@ -518,16 +522,19 @@ Result<TaskModel> DownloadController::AddTask(TaskModel task, bool start_immedia
         const bool is_magnet = (raw_url.rfind("magnet:?", 0) == 0);
         const bool auto_start = start_immediately;
         const std::string prov = debrid_provider_name;
-        core::DebridFeatureModule* mod = m_debrid_module;
-        std::thread([this, mod, res_tid, raw_url, is_magnet, auto_start, prov]() {
-            std::atomic<bool> cancel_flag{false};
-            Result<std::string> resolved = (mod && mod->IsEnabled())
-                ? (is_magnet ? mod->ResolveMagnet(raw_url, cancel_flag)
-                             : mod->ResolveUrl(raw_url, cancel_flag))
-                : Result<std::string>::Err("ERR_DEBRID_DISABLED", "Debrid module disabled");
+        auto state_ptr = m_debrid_module ? m_debrid_module->SharedState() : nullptr;
+        auto cancel_ptr = std::make_shared<std::atomic<bool>>(false);
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_debrid_cancels[res_tid] = cancel_ptr;
+        }
+        std::thread([this, state_ptr, cancel_ptr, res_tid, raw_url, is_magnet, auto_start, prov]() {
+            Result<std::string> resolved = core::DebridFeatureModule::ResolveWithState(
+                state_ptr, raw_url, is_magnet, *cancel_ptr);
             {
                 std::lock_guard<std::mutex> lk(m_mutex);
-                if (m_stopping || m_deleted_tasks.count(res_tid)) return;
+                m_debrid_cancels.erase(res_tid);
+                if (m_stopping || m_deleted_tasks.count(res_tid) || cancel_ptr->load()) return;
                 auto it = m_tasks.find(res_tid);
                 if (it == m_tasks.end()) return;
                 TaskModel& t = it->second;
@@ -799,6 +806,10 @@ Result<void> DownloadController::StartTask(const std::string& task_id) {
 }
 
 Result<void> DownloadController::PauseTask(const std::string& task_id) {
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        CancelPendingDebridLocked(task_id);
+    }
     bool notify_scheduler = false;
     std::optional<TaskModel> to_persist;
     {
@@ -867,6 +878,10 @@ Result<void> DownloadController::ResumeTask(const std::string& task_id) {
 }
 
 Result<void> DownloadController::CancelTask(const std::string& task_id, bool wait_for_exit) {
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        CancelPendingDebridLocked(task_id);
+    }
     std::shared_ptr<ActiveTaskControl> ctrl;
     std::string part_to_remove;
     std::optional<TaskModel> to_persist;
@@ -995,6 +1010,10 @@ Result<void> DownloadController::RetryTask(const std::string& task_id) {
 }
 
 Result<void> DownloadController::RemoveTask(const std::string& task_id, bool delete_file) {
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        CancelPendingDebridLocked(task_id);
+    }
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_tasks.find(task_id);
@@ -2281,6 +2300,10 @@ void DownloadController::SyncFeatureModulesFromSettings() {
 
     m_remote_module = nullptr;
     m_debrid_module = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        CancelAllPendingDebridLocked();
+    }
     m_features.Clear();
     m_features.Register(std::make_unique<core::SpecializedPacksFeatureModule>(fcfg.enable_specialized_packs));
     auto debrid_mod = std::make_unique<core::DebridFeatureModule>(fcfg.enable_debrid || m_settings.debrid_enabled);
@@ -2378,11 +2401,8 @@ Result<std::string> DownloadController::TestDebridConnection() {
     if (!m_debrid_module || !m_settings.debrid_enabled) {
         return Result<std::string>::Err("ERR_DEBRID_DISABLED", "Enable Debrid in Settings first.");
     }
-    if (!m_debrid_module->HasApiToken()) {
-        return Result<std::string>::Err("ERR_DEBRID_NO_TOKEN", "No Debrid API key configured.");
-    }
-    return Result<std::string>::Ok(
-        m_debrid_module->ProviderDisplayName() + " API key is configured (DPAPI-protected) and active.");
+    std::atomic<bool> cancel_flag{false};
+    return m_debrid_module->VerifyAccount(cancel_flag);
 }
 
 void DownloadController::SetDebridMockResolver(
@@ -2390,6 +2410,28 @@ void DownloadController::SetDebridMockResolver(
     if (m_debrid_module) {
         m_debrid_module->SetMockResolver(std::move(fn));
     }
+}
+
+void DownloadController::SetDebridMockAccountVerifier(
+    std::function<Result<std::string>(std::atomic<bool>&)> fn) {
+    if (m_debrid_module) {
+        m_debrid_module->SetMockAccountVerifier(std::move(fn));
+    }
+}
+
+void DownloadController::CancelPendingDebridLocked(const std::string& task_id) {
+    auto it = m_debrid_cancels.find(task_id);
+    if (it != m_debrid_cancels.end() && it->second) {
+        it->second->store(true, std::memory_order_release);
+        m_debrid_cancels.erase(it);
+    }
+}
+
+void DownloadController::CancelAllPendingDebridLocked() {
+    for (auto& [id, flag] : m_debrid_cancels) {
+        if (flag) flag->store(true, std::memory_order_release);
+    }
+    m_debrid_cancels.clear();
 }
 
 std::vector<brisk::grabber::GrabbedLink> DownloadController::ClassifyUrlsForGrabber(

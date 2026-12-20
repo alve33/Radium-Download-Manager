@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "core/features/feature_modules.hpp"
 #include "core/download_controller.hpp"
+#include "brisk_engine/http_client.hpp"
 #include "common/logger.hpp"
 #include "packs/specialized_packs.hpp"
 #include "remote/remote_control.hpp"
+#include <algorithm>
+#include <cctype>
 
 namespace radium::core {
 
@@ -148,20 +151,55 @@ bool SpecializedPacksFeatureModule::ParseTaskUrl(std::string_view url, TaskModel
     return true;
 }
 
+namespace {
+std::string ExtractLowerHost(std::string_view url) {
+    std::string_view s = url;
+    const auto scheme = s.find("://");
+    if (scheme == std::string_view::npos) return {};
+    s = s.substr(scheme + 3);
+    const auto path_pos = s.find_first_of("/?#");
+    if (path_pos != std::string_view::npos) s = s.substr(0, path_pos);
+    const auto at_pos = s.rfind('@');
+    if (at_pos != std::string_view::npos) s = s.substr(at_pos + 1);
+    if (!s.empty() && s.front() == '[') {
+        const auto br = s.find(']');
+        if (br != std::string_view::npos) s = s.substr(0, br + 1);
+    } else if (const auto colon = s.find(':'); colon != std::string_view::npos) {
+        s = s.substr(0, colon);
+    }
+    std::string out(s);
+    std::transform(out.begin(), out.end(), out.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+bool HostMatchesRegistrableDomain(std::string_view host, std::string_view domain) noexcept {
+    if (host.empty() || domain.empty()) return false;
+    if (host == domain) return true;
+    return host.size() > domain.size() + 1 &&
+           host[host.size() - domain.size() - 1] == '.' &&
+           host.compare(host.size() - domain.size(), domain.size(), domain) == 0;
+}
+} // namespace
+
 bool DebridFeatureModule::CanHandleUrl(std::string_view url) const noexcept {
     if (!m_enabled || url.empty()) return false;
-    if (url.rfind("magnet:?", 0) == 0) return !m_api_token.empty() || static_cast<bool>(m_mock_resolver);
-    std::string s(url);
-    static constexpr const char* kHosterDomains[] = {
-        "real-debrid.com/", "alldebrid.com/", "premiumize.me/", "torbox.app/", "mega-debrid.eu/",
-        "rapidgator.net/", "rg.to/", "1fichier.com/", "nitroflare.com/", "turbobit.net/",
-        "uploaded.net/", "ul.to/", "katfile.com/", "ddownload.com/", "filefactory.com/",
-        "alfafile.net/", "mexashare.com/", "megaup.net/", "mediafire.com/", "gofile.io/",
-        "krakenfiles.com/", "sendspace.com/", "uptobox.com/", "keep2share.cc/", "k2s.cc/",
-        "tezfiles.com/", "hitfile.net/"
+    std::lock_guard<std::mutex> lk(m_state->mu);
+    if (url.rfind("magnet:?", 0) == 0) {
+        return !m_state->api_token.empty() || static_cast<bool>(m_state->mock_resolver);
+    }
+    const std::string host = ExtractLowerHost(url);
+    if (host.empty()) return false;
+    static constexpr std::string_view kHosterDomains[] = {
+        "real-debrid.com", "alldebrid.com", "premiumize.me", "torbox.app", "mega-debrid.eu",
+        "rapidgator.net", "rg.to", "1fichier.com", "nitroflare.com", "turbobit.net",
+        "uploaded.net", "ul.to", "katfile.com", "ddownload.com", "filefactory.com",
+        "alfafile.net", "mexashare.com", "megaup.net", "mediafire.com", "gofile.io",
+        "krakenfiles.com", "sendspace.com", "uptobox.com", "keep2share.cc", "k2s.cc",
+        "tezfiles.com", "hitfile.net"
     };
-    for (const char* dom : kHosterDomains) {
-        if (s.find(dom) != std::string::npos) return true;
+    for (const auto dom : kHosterDomains) {
+        if (HostMatchesRegistrableDomain(host, dom)) return true;
     }
     return false;
 }
@@ -173,12 +211,24 @@ bool DebridFeatureModule::ParseTaskUrl(std::string_view url, TaskModel& out_task
 }
 
 void DebridFeatureModule::ConfigureProvider(int provider_kind, std::string api_token) {
-    m_provider_kind = provider_kind;
-    m_api_token = std::move(api_token);
+    std::lock_guard<std::mutex> lk(m_state->mu);
+    m_state->enabled = m_enabled;
+    m_state->provider_kind = provider_kind;
+    m_state->api_token = std::move(api_token);
+}
+
+bool DebridFeatureModule::HasApiToken() const noexcept {
+    std::lock_guard<std::mutex> lk(m_state->mu);
+    return !m_state->api_token.empty();
 }
 
 std::string DebridFeatureModule::ProviderDisplayName() const {
-    switch (m_provider_kind) {
+    int kind = 0;
+    {
+        std::lock_guard<std::mutex> lk(m_state->mu);
+        kind = m_state->provider_kind;
+    }
+    switch (kind) {
         case 0: return "Real-Debrid";
         case 1: return "AllDebrid";
         case 2: return "Premiumize";
@@ -189,20 +239,48 @@ std::string DebridFeatureModule::ProviderDisplayName() const {
 }
 
 void DebridFeatureModule::SetMockResolver(MockResolver fn) {
-    m_mock_resolver = std::move(fn);
+    std::lock_guard<std::mutex> lk(m_state->mu);
+    m_state->mock_resolver = std::move(fn);
 }
 
-Result<std::string> DebridFeatureModule::ResolveUrl(
+void DebridFeatureModule::SetMockAccountVerifier(MockAccountVerifier fn) {
+    std::lock_guard<std::mutex> lk(m_state->mu);
+    m_state->mock_verifier = std::move(fn);
+}
+
+Result<std::string> DebridFeatureModule::ResolveWithState(
+    const std::shared_ptr<ResolverState>& state,
     const std::string& url,
-    std::atomic<bool>& cancel_flag) const {
-    if (m_mock_resolver) {
-        return m_mock_resolver(url, cancel_flag);
+    bool is_magnet,
+    std::atomic<bool>& cancel_flag) {
+    if (!state) {
+        return Result<std::string>::Err("ERR_DEBRID_DISABLED", "Debrid resolver state unavailable");
     }
-    if (m_api_token.empty()) {
+    MockResolver mock;
+    std::string token;
+    int kind_int = 0;
+    bool enabled = false;
+    {
+        std::lock_guard<std::mutex> lk(state->mu);
+        enabled = state->enabled;
+        kind_int = state->provider_kind;
+        token = state->api_token;
+        mock = state->mock_resolver;
+    }
+    if (!enabled) {
+        return Result<std::string>::Err("ERR_DEBRID_DISABLED", "Debrid module disabled");
+    }
+    if (mock) {
+        return mock(url, cancel_flag);
+    }
+    if (token.empty()) {
         return Result<std::string>::Err("ERR_DEBRID_NO_TOKEN", "Debrid API token not configured");
     }
-    const auto kind = static_cast<packs::DebridServiceKind>(m_provider_kind);
-    auto unlocked = packs::DebridManager::UnlockLink(kind, m_api_token, url, cancel_flag);
+    const auto kind = static_cast<packs::DebridServiceKind>(kind_int);
+    if (is_magnet) {
+        return packs::DebridManager::AddMagnet(kind, token, url, cancel_flag);
+    }
+    auto unlocked = packs::DebridManager::UnlockLink(kind, token, url, cancel_flag);
     if (!unlocked.ok()) {
         return Result<std::string>::Err(
             unlocked.error ? unlocked.error->code : "ERR_DEBRID_UNLOCK",
@@ -211,17 +289,82 @@ Result<std::string> DebridFeatureModule::ResolveUrl(
     return Result<std::string>::Ok(unlocked.value->direct_url);
 }
 
+Result<std::string> DebridFeatureModule::ResolveUrl(
+    const std::string& url,
+    std::atomic<bool>& cancel_flag) const {
+    return ResolveWithState(m_state, url, false, cancel_flag);
+}
+
 Result<std::string> DebridFeatureModule::ResolveMagnet(
     const std::string& magnet_url,
     std::atomic<bool>& cancel_flag) const {
-    if (m_mock_resolver) {
-        return m_mock_resolver(magnet_url, cancel_flag);
+    return ResolveWithState(m_state, magnet_url, true, cancel_flag);
+}
+
+Result<std::string> DebridFeatureModule::VerifyAccount(std::atomic<bool>& cancel_flag) const {
+    MockAccountVerifier mock;
+    std::string token;
+    int kind = 0;
+    {
+        std::lock_guard<std::mutex> lk(m_state->mu);
+        mock = m_state->mock_verifier;
+        token = m_state->api_token;
+        kind = m_state->provider_kind;
     }
-    if (m_api_token.empty()) {
-        return Result<std::string>::Err("ERR_DEBRID_NO_TOKEN", "Debrid API token not configured");
+    if (mock) return mock(cancel_flag);
+    if (token.empty()) {
+        return Result<std::string>::Err("ERR_DEBRID_NO_TOKEN", "No Debrid API key configured.");
     }
-    const auto kind = static_cast<packs::DebridServiceKind>(m_provider_kind);
-    return packs::DebridManager::AddMagnet(kind, m_api_token, magnet_url, cancel_flag);
+    std::string endpoint;
+    std::map<std::string, std::string> headers;
+    switch (kind) {
+        case 0:
+            endpoint = "https://api.real-debrid.com/rest/1.0/user";
+            headers["Authorization"] = "Bearer " + token;
+            break;
+        case 1:
+            endpoint = "https://api.alldebrid.com/v4/user?agent=Radium&apikey=" + token;
+            break;
+        case 2:
+            endpoint = "https://www.premiumize.me/api/account/info?apikey=" + token;
+            break;
+        case 3:
+            endpoint = "https://api.torbox.app/v1/api/user/me";
+            headers["Authorization"] = "Bearer " + token;
+            break;
+        case 4:
+            endpoint = "https://www.mega-debrid.eu/api.php?action=getUserData&token=" + token;
+            break;
+        default:
+            return Result<std::string>::Err("ERR_DEBRID_PROVIDER", "Unsupported Debrid provider");
+    }
+    std::string body;
+    int status_code = 0;
+    auto res = brisk::HttpClient::PerformGet(
+        endpoint, headers, 0, std::nullopt, 10000, false, cancel_flag,
+        [&status_code](const brisk::HttpResponseMeta& meta) {
+            status_code = meta.status_code;
+            return true;
+        },
+        [&body](const uint8_t* data, size_t len) {
+            if (body.size() < 8192) body.append(reinterpret_cast<const char*>(data), std::min<size_t>(len, 8192 - body.size()));
+            return true;
+        });
+    if (!res.ok()) {
+        return Result<std::string>::Err(
+            res.error ? res.error->code : "ERR_DEBRID_NET",
+            res.error ? res.error->message : "Account verification request failed");
+    }
+    if (status_code == 401 || status_code == 403) {
+        return Result<std::string>::Err("ERR_DEBRID_AUTH", "Invalid or expired Debrid API key (HTTP " + std::to_string(status_code) + ")");
+    }
+    if (status_code == 429) {
+        return Result<std::string>::Err("ERR_DEBRID_QUOTA", "Debrid rate limit / quota exceeded (HTTP 429)");
+    }
+    if (status_code < 200 || status_code >= 300) {
+        return Result<std::string>::Err("ERR_DEBRID_HTTP", "Provider returned HTTP " + std::to_string(status_code));
+    }
+    return Result<std::string>::Ok(ProviderDisplayName() + " account verified (HTTP " + std::to_string(status_code) + ").");
 }
 
 } // namespace radium::core

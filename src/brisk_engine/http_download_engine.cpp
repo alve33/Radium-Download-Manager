@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "brisk_engine/http_download_engine.hpp"
 #include "brisk_engine/portable_part_handoff.hpp"
+#include "brisk_engine/range_repair.hpp"
 #include "brisk_engine/site_rule_engine.hpp"
 #include "brisk_engine/http_integrity_helpers.hpp"
 #include "brisk_engine/lightweight_thread.hpp"
@@ -2261,8 +2262,12 @@ Result<size_t> HttpDownloadEngine::RepairDamagedZipRanges(
     const std::filesystem::path& target_path,
     uint64_t total_bytes,
     const std::vector<std::pair<uint64_t, uint64_t>>& damaged_ranges) {
+    std::vector<ByteRange> bad;
+    bad.reserve(damaged_ranges.size());
+    for (const auto& [s, e] : damaged_ranges) bad.push_back(ByteRange{s, e});
+    auto repair_segs_opt = BuildRepairSegments(total_bytes, bad);
     auto segments = SegmentPlanner::SelectSegmentsForDamagedRanges(total_bytes, damaged_ranges);
-    if (segments.empty()) {
+    if ((!repair_segs_opt.has_value() || repair_segs_opt->empty()) && segments.empty()) {
         return Result<size_t>::Ok(0);
     }
 

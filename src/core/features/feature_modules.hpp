@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -155,11 +156,29 @@ public:
     bool ParseTaskUrl(std::string_view url, TaskModel& out_task) const override;
     void ConfigureProvider(int provider_kind, std::string api_token);
     std::string ProviderDisplayName() const;
-    bool HasApiToken() const noexcept { return !m_api_token.empty(); }
+    bool HasApiToken() const noexcept;
     using MockResolver = std::function<Result<std::string>(const std::string& url, std::atomic<bool>& cancel_flag)>;
+    using MockAccountVerifier = std::function<Result<std::string>(std::atomic<bool>& cancel_flag)>;
     void SetMockResolver(MockResolver fn);
+    void SetMockAccountVerifier(MockAccountVerifier fn);
     Result<std::string> ResolveUrl(const std::string& url, std::atomic<bool>& cancel_flag) const;
     Result<std::string> ResolveMagnet(const std::string& magnet_url, std::atomic<bool>& cancel_flag) const;
+    Result<std::string> VerifyAccount(std::atomic<bool>& cancel_flag) const;
+
+    // Shared ownership state so async resolver workers never hold a raw module pointer.
+    struct ResolverState {
+        mutable std::mutex mu;
+        bool enabled{true};
+        int provider_kind{0};
+        std::string api_token;
+        MockResolver mock_resolver;
+        MockAccountVerifier mock_verifier;
+    };
+    std::shared_ptr<ResolverState> SharedState() const noexcept { return m_state; }
+    static Result<std::string> ResolveWithState(const std::shared_ptr<ResolverState>& state,
+                                                const std::string& url,
+                                                bool is_magnet,
+                                                std::atomic<bool>& cancel_flag);
     Result<void> Initialize() override {
         m_initialized.store(true);
         return Result<void>::Ok();
@@ -172,9 +191,7 @@ public:
 private:
     bool m_enabled{true};
     std::atomic<bool> m_initialized{false};
-    int m_provider_kind{0};
-    std::string m_api_token;
-    MockResolver m_mock_resolver;
+    std::shared_ptr<ResolverState> m_state{std::make_shared<ResolverState>()};
 };
 
 } // namespace radium::core

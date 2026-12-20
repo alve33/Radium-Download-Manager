@@ -11341,6 +11341,86 @@ int main(int argc, char** argv) {
         std::filesystem::remove_all(tmp_dir, ec);
         return resolved_ok && bad_ok && norm_ok;
     });
+    run(109, "TestPhase1CloudHardeningLifetimeCancelAndExactHost", []() -> bool {
+        // 1. Exact parsed-host matching rejects lookalike domains and path/query spoofing
+        {
+            radium::core::DebridFeatureModule mod(true);
+            if (!mod.CanHandleUrl("https://rapidgator.net/file/abc123")) return false;
+            if (!mod.CanHandleUrl("https://dl.1fichier.com/?id=123")) return false;
+            if (mod.CanHandleUrl("https://evil-rapidgator.net/file/abc123")) return false;
+            if (mod.CanHandleUrl("https://rapidgator.net.evil.com/file/abc123")) return false;
+            if (mod.CanHandleUrl("https://example.com/file?ref=rapidgator.net/abc")) return false;
+            if (mod.CanHandleUrl("https://example.com/rapidgator.net/file")) return false;
+        }
+        // 2. Shared-ownership thread lifetime + real cancellation + real VerifyAccount
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_phase1_cloud";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        radium::ControllerConfig cfg;
+        cfg.state_db_path = tmp_dir / "state.db";
+        cfg.default_download_dir = tmp_dir / "downloads";
+        cfg.temp_root_dir = tmp_dir / "temp";
+        radium::DownloadController ctrl(cfg);
+        if (!ctrl.Initialize().ok()) return false;
+
+        auto s = ctrl.GetSettings();
+        s.debrid_enabled = true;
+        (void)ctrl.UpdateSettings(s);
+
+        auto observed_cancel = std::make_shared<std::atomic<bool>>(false);
+        ctrl.SetDebridMockResolver([observed_cancel](const std::string&, std::atomic<bool>& cf) -> radium::Result<std::string> {
+            for (int i = 0; i < 40; ++i) {
+                if (cf.load(std::memory_order_acquire)) {
+                    observed_cancel->store(true, std::memory_order_release);
+                    return radium::Result<std::string>::Err("ERR_CANCELED", "Canceled");
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            return radium::Result<std::string>::Ok("https://direct.example.com/never");
+        });
+        radium::TaskModel t;
+        t.url = "https://rapidgator.net/file/CANCEL1/x.bin";
+        auto added = ctrl.AddTask(std::move(t), false);
+        if (!added.ok()) {
+            ctrl.Shutdown();
+            std::filesystem::remove_all(tmp_dir, ec);
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        // Pause task -> must flip cancel_flag observed by mock
+        (void)ctrl.PauseTask(added.value->task_id);
+        for (int i = 0; i < 30 && !observed_cancel->load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        const bool cancel_ok = observed_cancel->load();
+
+        // Trigger SyncFeatureModulesFromSettings while another resolve is in flight (no UAF/crash)
+        radium::TaskModel t2;
+        t2.url = "https://1fichier.com/?LIVE_RESTART_1";
+        (void)ctrl.AddTask(std::move(t2), false);
+        s.cnl2_port = 19668;
+        (void)ctrl.UpdateSettings(s);
+
+        // VerifyAccount mock: success / bad key / quota
+        ctrl.SetDebridMockAccountVerifier([](std::atomic<bool>&) {
+            return radium::Result<std::string>::Ok("Real-Debrid premium active");
+        });
+        const bool ver_ok = ctrl.TestDebridConnection().ok();
+        ctrl.SetDebridMockAccountVerifier([](std::atomic<bool>&) {
+            return radium::Result<std::string>::Err("ERR_DEBRID_AUTH", "Invalid key");
+        });
+        const bool ver_bad = !ctrl.TestDebridConnection().ok() && ctrl.TestDebridConnection().error->code == "ERR_DEBRID_AUTH";
+        ctrl.SetDebridMockAccountVerifier([](std::atomic<bool>&) {
+            return radium::Result<std::string>::Err("ERR_DEBRID_QUOTA", "Quota exceeded");
+        });
+        const bool ver_quota = !ctrl.TestDebridConnection().ok() && ctrl.TestDebridConnection().error->code == "ERR_DEBRID_QUOTA";
+
+        ctrl.Shutdown();
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        std::filesystem::remove_all(tmp_dir, ec);
+        return cancel_ok && ver_ok && ver_bad && ver_quota;
+    });
 
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;

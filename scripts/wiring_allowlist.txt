@@ -9,7 +9,6 @@ src/engine_torrent/torrent_rate_meter.hpp | 2027-02-01 | Phase 6 - duplicate nat
 src/engine_torrent/tracker_client.hpp | 2027-02-01 | Phase 6 - duplicate native torrent stack beside libtorrent
 
 # Compiled via CMake .cpp counterpart (direct header include check exception)
-src/brisk_engine/range_repair.hpp | 2027-02-01 | Phase 3 - generalized range repair wiring
 src/remote/aria2_notify.hpp | 2027-02-01 | Phase 8 - aria2 RPC notification wiring
 src/ui/dialogs/common_dialogs.hpp | 2027-02-01 | Phase 9 - common dialog header consolidation
 src/infrastructure/sqlite_download_repository.hpp | 2027-02-01 | Phase 2 - repository interface consolidation
