@@ -687,7 +687,7 @@ bool AsyncPartWriter::FlushBuffer(int segment_id, CoalesceBuf& buf) {
     if (ok && m_cfg.on_written) {
         m_cfg.on_written(segment_id, offset, len);
     }
-    if (ok && m_bytes_since_sync >= 4ULL * 1024ULL * 1024ULL &&
+    if (ok && m_bytes_since_sync >= 64ULL * 1024ULL * 1024ULL &&
         !m_has_error.load(std::memory_order_acquire)) {
         const auto now = std::chrono::steady_clock::now();
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_last_sync_tp);
