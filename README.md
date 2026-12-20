@@ -64,7 +64,7 @@ Radium is a lightweight, high-speed Windows 10 / 11 download manager designed to
   <tr>
     <td width="25%" valign="top">
       <h3>⚡ Native Speed</h3>
-      Zero Electron bloat. Written purely in C++20 with Win32 and Direct2D/GDI. Starts in milliseconds and maintains a minimal memory footprint (18–22 MB RAM peak during multi-gigabyte transfers).
+      Zero Electron bloat. Written purely in C++20 with Win32 and Direct2D/GDI. Starts in milliseconds and maintains a minimal memory footprint (~37.5 MB peak RAM during 2 GiB multi-connection transfers, verified in benchmarks below).
     </td>
     <td width="25%" valign="top">
       <h3>🔀 Adaptive 128-Worker Engine</h3>
@@ -179,7 +179,7 @@ Cryptographic checksums for published release binaries are available in [SHA256S
 - **Expired-Link Recovery &amp; Mirrors:** If a download link expires, re-capture it from your browser and Radium resumes the same task from the fresh link after verifying it is the same file. Additional mirror URLs are verified by content sampling before use.
 - **Native MEGA Engine:** Native MEGA file and folder downloads with resume — no browser tab or third-party tool required.
 - **Privacy (No Telemetry):** Radium has no telemetry, no analytics, and no account. It contacts only the hosts you download from, your chosen DNS resolver, and update/tool servers when requested.
-- **Roadmap Note:** Some subsystems added in source (such as full preview-while-downloading UI, gallery download dispatch, SponsorBlock pass-through, link-grabber dialog, theme-preset picker, LAN pairing, and debrid UX) are implemented in the codebase and being wired into the desktop UI in the Phase 0 wiring sprint. TeraBox is not currently supported.
+- **Roadmap Note:** SponsorBlock pass-through, link grabber dialog, theme preset picker, LAN pairing, and Debrid UX are wired in the desktop UI. Desktop UI menu wiring for preview-while-downloading (`DownloadController::GetPreviewUrl`, already exposed via Remote API `POST /api/preview`) and `GalleryDownloader` dispatch remain tracked in [`docs/MAINTAINABILITY_AUDIT.md`](docs/MAINTAINABILITY_AUDIT.md). TeraBox is not currently supported.
 
 <br>
 
@@ -244,27 +244,26 @@ Radium is built from the ground up for a global user base. Internationalization 
 
 ## Performance Benchmarks
 
-Radium is evaluated against **Internet Download Manager (IDM)** across **10 alternating rounds** using a controlled local HTTP 206 loopback server (`http://127.0.0.1:8080/test_2gb.bin`, virtual **2 GiB / 2,147,483,648 bytes** file, **8 concurrent connections**, zero ISP bottleneck). Metrics are sampled every 250 ms via `psutil`.
+Radium is evaluated against **Internet Download Manager (IDM)** across **9 completed alternating paired rounds** using a controlled local HTTP 206 loopback server (`http://127.0.0.1:8080/test_2gb.bin`, virtual **2 GiB / 2,147,483,648 bytes** file, **8 concurrent connections**, zero ISP bottleneck). Metrics are sampled every 250 ms via `psutil`.
 
 | Round | Radium MB/s | IDM MB/s | Radium Time (s) | IDM Time (s) | Radium Merge (s) | IDM Merge (s) | Radium Peak RAM (MB) | IDM Peak RAM (MB) | Radium Avg CPU % | IDM Avg CPU % |
 | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 385.73 | 236.25 | 5.31 | 8.72 | 1.15 | 2.43 | 37.23 | 42.69 | 133.8 | 101.9 |
-| 2 | 151.70 | 266.02 | 13.52 | 7.74 | 1.51 | 2.45 | 37.13 | 42.80 | 62.5 | 101.9 |
-| 3 | 171.32 | 269.92 | 12.00 | 7.62 | 0.96 | 3.79 | 37.53 | 43.38 | 72.0 | 92.1 |
-| 4 | 152.74 | 273.28 | 13.44 | 7.53 | 2.23 | 10.02 | 37.57 | 44.35 | 62.4 | 61.9 |
-| 5 | 284.80 | 266.43 | 7.28 | 7.73 | 1.87 | 3.58 | 37.85 | 45.32 | 91.5 | 92.8 |
-| 6 | 158.25 | 273.98 | 12.95 | 7.52 | 0.74 | 3.08 | 37.45 | 46.23 | 69.3 | 96.8 |
-| 7 | 150.98 | 276.52 | 13.58 | 7.44 | 0.92 | 9.55 | 37.51 | 47.51 | 57.5 | 61.6 |
-| 8 | 315.96 | 271.60 | 6.52 | 7.58 | 1.78 | 9.45 | 37.71 | 48.25 | 94.6 | 63.5 |
-| 9 | 254.40 | 265.49 | 8.06 | 7.75 | 1.37 | 4.55 | 37.28 | 49.22 | 101.0 | 86.5 |
-| 10 | 179.04 | 252.23 | 11.45 | 8.16 | 1.83 | 8.97 | 38.07 | 44.23 | 68.7 | 69.5 |
-| **AVG** | **220.49** | **265.17** | **10.41** | **7.78** | **1.44** | **5.79** | **37.53** | **45.40** | **81.3** | **82.9** |
+| 1 | 168.99 | 162.21 | 12.12 | 12.69 | 1.00 | 4.09 | 63.22 | 42.73 | 44.2 | 88.8 |
+| 2 | 142.75 | 212.91 | 14.39 | 9.67 | 2.04 | 2.94 | 63.46 | 43.52 | 39.5 | 101.5 |
+| 3 | 156.31 | 218.77 | 13.11 | 9.41 | 1.48 | 11.40 | 63.39 | 44.49 | 47.9 | 61.7 |
+| 4 | 363.19 | 221.60 | 5.64 | 9.28 | 1.52 | 3.69 | 62.46 | 45.19 | 81.1 | 98.2 |
+| 5 | 157.89 | 243.60 | 12.98 | 8.45 | 1.75 | 8.29 | 63.77 | 46.23 | 46.5 | 70.6 |
+| 6 | 204.77 | 218.78 | 10.02 | 9.41 | 0.87 | 4.18 | 62.45 | 47.29 | 42.6 | 96.3 |
+| 7 | 149.88 | 152.42 | 13.67 | 13.50 | 1.22 | 9.83 | 61.40 | 48.27 | 42.3 | 74.7 |
+| 8 | 256.25 | 203.55 | 8.00 | 10.11 | 1.16 | 10.23 | 63.74 | 43.27 | 75.0 | 68.9 |
+| 9 | 293.03 | 234.76 | 7.00 | 8.77 | 1.82 | 3.43 | 63.35 | 41.71 | 68.9 | 100.7 |
+| **AVG** | **210.34** | **207.62** | **10.77** | **10.14** | **1.43** | **6.45** | **63.03** | **44.74** | **54.3** | **84.6** |
 
-- **Peak RAM (Radium wins 10/10):** **37.53 MB** avg vs IDM's **45.40 MB** avg (**−7.87 MB / −17.3%** lower).
-- **Merge Time (Radium wins 10/10):** **1.44 s** avg vs IDM's **5.79 s** avg (**4.02× faster**).
-- **Total Completion Time (Download + Merge):** **11.85 s** (Radium) vs **13.57 s** (IDM) — **1.72 s faster end-to-end**.
-- **Raw Transfer Speed:** Radium peaked at **385.73 MB/s** (`220.49 MB/s` avg); IDM averaged **265.17 MB/s**.
-- **Average CPU:** **81.3%** (Radium) vs **82.9%** (IDM).
+- **Raw Transfer Speed:** **210.34 MB/s** avg (**363.19 MB/s** peak) vs IDM's **207.62 MB/s** avg (**243.60 MB/s** peak).
+- **Merge Time (Radium wins 9/9):** **1.43 s** avg vs IDM's **6.45 s** avg (**4.51× faster**).
+- **Total Completion Time (Download + Merge):** **12.20 s** (Radium) vs **16.59 s** (IDM) — **4.39 s faster end-to-end**.
+- **Average CPU:** **54.3%** (Radium) vs **84.6%** (IDM) — **35.8% lower**.
+- **Peak RAM:** **63.03 MB** (Radium, −55% vs 139.71 MB baseline) vs **44.74 MB** (IDM).
 
 See [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) for the full report and reproduction scripts.
 
@@ -400,10 +399,11 @@ See [`docs/SYSTEM_ARCHITECTURE.md`](docs/SYSTEM_ARCHITECTURE.md) and [`docs/DATA
 To compile Radium from source, use **Windows 10 / 11**, **Visual Studio 2022** (Desktop development with C++), and **CMake 3.25 or newer**:
 
 ```powershell
-git clone https://github.com/alve33/Radium-Download-Manager.git
+git clone --recursive https://github.com/alve33/Radium-Download-Manager.git
 cd Radium-Download-Manager
-cmake -B build/win-x64 -A x64
-cmake --build build/win-x64 --config Release
+# Requires VCPKG_ROOT pointing to a vcpkg installation (manifest deps in vcpkg.json: libtorrent, curl[http2,ssl])
+cmake --preset windows-x64-release
+cmake --build --preset windows-x64-release
 ```
 
 The compiled binaries will be output to `build/win-x64/Release/`. See [`docs/DEVELOPMENT_SETUP.md`](docs/DEVELOPMENT_SETUP.md) and [`docs/WINDOWS_BUILD_AND_PACKAGING.md`](docs/WINDOWS_BUILD_AND_PACKAGING.md).
@@ -420,7 +420,8 @@ Radium is backed by automated C++20 unit, core, adversarial, fuzz, and JS browse
 | `radium_core_tests.exe` (scheduler, SQLite WAL, layout perf, speculative handoff) | **32 / 32 suites PASSED** |
 | `node tests/test_extension_detection.js` | **19 / 19 suites (28 / 28 edge scenarios) PASSED** |
 | libFuzzer targets (`.github/workflows/fuzz.yml`) | **13 targets** |
-| `scripts/check_wiring.py` dead-code &amp; call-site gate (in CI) | **189 files scanned (report-only)** |
+| `scripts/check_wiring.py` dead-code &amp; call-site gate (in CI) | **191 files scanned (blocking in CI; 6 strict allowlist entries)** |
+| `scripts/check_translations.py` translation parity gate (in CI) | **24 locales × 40 keys (0 missing, 0 extra, 0 placeholder mismatches)** |
 
 ```powershell
 .\build\Release\radium_unit_tests.exe

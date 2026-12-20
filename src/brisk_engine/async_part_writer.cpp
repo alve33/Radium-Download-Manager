@@ -24,7 +24,7 @@ GlobalWriteBudget::GlobalWriteBudget(uint64_t capacity_bytes)
 
 uint64_t GlobalWriteBudget::ComputeSystemCappedCapacity() noexcept {
     constexpr uint64_t kMaxCap = 24ULL * 1024ULL * 1024ULL;
-    constexpr uint64_t kMinCap = 8ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMinCap = 12ULL * 1024ULL * 1024ULL;
 #ifdef _WIN32
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
@@ -106,7 +106,7 @@ uint64_t GlobalWriteBudget::AvailableBytes() const noexcept {
 AsyncPartWriter::AsyncPartWriter(AsyncPartWriterConfig cfg)
     : m_cfg(std::move(cfg)),
       m_budget(m_cfg.budget ? m_cfg.budget : GlobalWriteBudget::Shared()),
-      m_task_budget(std::make_unique<GlobalWriteBudget>(8ULL * 1024ULL * 1024ULL)) {
+      m_task_budget(std::make_unique<GlobalWriteBudget>(16ULL * 1024ULL * 1024ULL)) {
     if (m_cfg.coalesce_bytes == 0) {
         m_cfg.coalesce_bytes = 1048576;
     }
@@ -223,7 +223,7 @@ std::vector<uint8_t> AsyncPartWriter::AcquirePoolBuffer(size_t min_capacity) {
 }
 
 void AsyncPartWriter::RecyclePoolBuffer(std::vector<uint8_t>&& buf) {
-    if (buf.capacity() > 512ULL * 1024ULL) {
+    if (buf.capacity() > 1024ULL * 1024ULL) {
         return;
     }
     std::lock_guard<std::mutex> lock(m_pool_mu);

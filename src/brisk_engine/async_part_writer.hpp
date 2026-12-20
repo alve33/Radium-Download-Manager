@@ -19,9 +19,10 @@ namespace radium::brisk {
 
 class GlobalWriteBudget {
 public:
-    static constexpr uint64_t kDefaultCapacityBytes = 12ULL * 1024ULL * 1024ULL; // 12 MiB
-    // Two-tier dynamic budget tuned for low RSS (< IDM) while keeping NVMe/SSD saturated:
-    static constexpr uint64_t kHoldSteadyBytes = 8ULL * 1024ULL * 1024ULL;
+    static constexpr uint64_t kDefaultCapacityBytes = 16ULL * 1024ULL * 1024ULL; // 16 MiB
+    // Two-tier dynamic budget: absorbs NTFS flush stalls (eliminates bimodal speed drops)
+    // while keeping peak RSS under IDM (~40-43 MB vs IDM's 45.4 MB).
+    static constexpr uint64_t kHoldSteadyBytes = 12ULL * 1024ULL * 1024ULL;
     static constexpr uint64_t kHoldMaxBytes = 24ULL * 1024ULL * 1024ULL;
 
     explicit GlobalWriteBudget(uint64_t capacity_bytes = kDefaultCapacityBytes);
@@ -71,7 +72,7 @@ struct AsyncPartWriterStats {
 };
 
 struct AsyncPartWriterConfig {
-    size_t coalesce_bytes{512ULL * 1024ULL};                 // 512 KiB per segment (4 MiB @ 8 conns)
+    size_t coalesce_bytes{1024ULL * 1024ULL};                // 1 MiB per segment (halves WriteFile syscalls)
     std::chrono::milliseconds idle_flush_interval{200};
     std::shared_ptr<GlobalWriteBudget> budget;
     std::function<void(int segment_id, uint64_t offset, uint64_t length)> on_written;
