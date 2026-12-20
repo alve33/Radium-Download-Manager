@@ -145,6 +145,8 @@ constexpr int IDM_CTX_VERIFY_REPAIR       = 3043;
 constexpr int IDM_CTX_LINK_GRABBER        = 3044;
 constexpr int IDM_CTX_HELPER_TOOLS        = 3045;
 constexpr int IDM_CTX_SUBTITLES_ONLY      = 3046;
+constexpr int IDM_CTX_MEGA_FOLDER_PICKER  = 3047;
+constexpr int IDM_CTX_MANAGE_DEVICES      = 3048;
 constexpr int IDHOT_SHOW_RADIUM           = 9001;
 
 struct Win32WindowContext {

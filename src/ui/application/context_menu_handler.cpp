@@ -50,6 +50,7 @@
 
 #include "archive/zip_preview.hpp"
 #include "engine_stream/video_core_helpers.hpp"
+#include "mega/mega_engine.h"
 #include "ui/application/context_menu_handler.hpp"
 #include "ui/application/win32_window_context.hpp"
 #include "ui/controls/custom_controls.hpp"
@@ -862,6 +863,289 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                     SetForegroundWindow(hwnd);
                     if (st.accepted) ctx->view->SetFeedbackMessage("Added selected Link Grabber URLs to queue");
                 }
+            } else if (cmd == IDM_CTX_MEGA_FOLDER_PICKER) {
+                struct MegaDlgState {
+                    DownloadController* controller{nullptr};
+                    HWND hUrl{nullptr};
+                    HWND hList{nullptr};
+                    HWND hTotal{nullptr};
+                    std::string folder_url;
+                    std::vector<mega::MegaNode> files;
+                    bool accepted{false};
+                    bool done{false};
+                };
+                auto update_total = [](MegaDlgState* st) {
+                    if (!st || !st->hList || !st->hTotal) return;
+                    uint64_t total_bytes = 0;
+                    int count = 0;
+                    for (size_t i = 0; i < st->files.size(); ++i) {
+                        if (ListView_GetCheckState(st->hList, static_cast<int>(i))) {
+                            total_bytes += st->files[i].size;
+                            ++count;
+                        }
+                    }
+                    std::wstring lbl = L"Selected: " + std::to_wstring(count) + L" file(s), " +
+                                       Utf8ToW(DesktopView::FormatBytes(total_bytes));
+                    SetWindowTextW(st->hTotal, lbl.c_str());
+                };
+                (void)update_total;
+                auto wnd_proc = [](HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+                    auto* st = reinterpret_cast<MegaDlgState*>(GetWindowLongPtrW(hDlg, GWLP_USERDATA));
+                    if (msg == WM_CREATE) {
+                        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+                        st = reinterpret_cast<MegaDlgState*>(cs->lpCreateParams);
+                        SetWindowLongPtrW(hDlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+                        st->hUrl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                            12, 12, 450, 26, hDlg, reinterpret_cast<HMENU>(201), nullptr, nullptr);
+                        CreateWindowExW(0, L"BUTTON", L"Fetch Folder",
+                            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                            470, 12, 102, 26, hDlg, reinterpret_cast<HMENU>(202), nullptr, nullptr);
+                        CreateWindowExW(0, L"BUTTON", L"Select All",
+                            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                            12, 46, 90, 26, hDlg, reinterpret_cast<HMENU>(203), nullptr, nullptr);
+                        CreateWindowExW(0, L"BUTTON", L"Select None",
+                            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                            110, 46, 96, 26, hDlg, reinterpret_cast<HMENU>(204), nullptr, nullptr);
+                        st->hTotal = CreateWindowExW(0, L"STATIC", L"Selected: 0 file(s), 0 B",
+                            WS_CHILD | WS_VISIBLE,
+                            220, 50, 350, 22, hDlg, reinterpret_cast<HMENU>(205), nullptr, nullptr);
+                        st->hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                            WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL,
+                            12, 80, 560, 270, hDlg, reinterpret_cast<HMENU>(206), nullptr, nullptr);
+                        ListView_SetExtendedListViewStyle(st->hList, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT);
+                        LVCOLUMNW col{};
+                        col.mask = LVCF_TEXT | LVCF_WIDTH;
+                        col.cx = 430;
+                        col.pszText = const_cast<LPWSTR>(L"File / Subfolder");
+                        ListView_InsertColumn(st->hList, 0, &col);
+                        col.cx = 110;
+                        col.pszText = const_cast<LPWSTR>(L"Size");
+                        ListView_InsertColumn(st->hList, 1, &col);
+                        CreateWindowExW(0, L"BUTTON", L"Add Selected",
+                            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                            376, 362, 106, 30, hDlg, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+                        CreateWindowExW(0, L"BUTTON", L"Cancel",
+                            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                            490, 362, 82, 30, hDlg, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+                        return 0;
+                    }
+                    if (!st) return DefWindowProcW(hDlg, msg, wParam, lParam);
+                    auto recalc = [&]() {
+                        uint64_t total_bytes = 0;
+                        int count = 0;
+                        for (size_t i = 0; i < st->files.size(); ++i) {
+                            if (ListView_GetCheckState(st->hList, static_cast<int>(i))) {
+                                total_bytes += st->files[i].size;
+                                ++count;
+                            }
+                        }
+                        std::wstring lbl = L"Selected: " + std::to_wstring(count) + L" file(s), " +
+                                           Utf8ToW(DesktopView::FormatBytes(total_bytes));
+                        SetWindowTextW(st->hTotal, lbl.c_str());
+                    };
+                    if (msg == WM_NOTIFY) {
+                        auto* nm = reinterpret_cast<NMHDR*>(lParam);
+                        if (nm && nm->idFrom == 206 && nm->code == LVN_ITEMCHANGED) recalc();
+                    } else if (msg == WM_COMMAND) {
+                        const int id = LOWORD(wParam);
+                        if (id == 202) {
+                            wchar_t ubuf[2048]{};
+                            GetWindowTextW(st->hUrl, ubuf, 2048);
+                            st->folder_url = WToUtf8(ubuf);
+                            mega::MegaDownloadEngine engine;
+                            auto probe = engine.Probe(st->folder_url);
+                            if (!probe.ok() || !probe.value) {
+                                MessageBoxW(hDlg,
+                                    Utf8ToW(probe.error ? probe.error->message : "Failed to fetch MEGA folder").c_str(),
+                                    L"MEGA Folder Probe Failed", MB_OK | MB_ICONWARNING);
+                                return 0;
+                            }
+                            st->files = probe.value->files;
+                            ListView_DeleteAllItems(st->hList);
+                            for (size_t i = 0; i < st->files.size(); ++i) {
+                                const auto& n = st->files[i];
+                                std::wstring name_w = Utf8ToW(n.relative_path.empty() ? n.name : n.relative_path);
+                                LVITEMW lvi{};
+                                lvi.mask = LVIF_TEXT;
+                                lvi.iItem = static_cast<int>(i);
+                                lvi.pszText = name_w.data();
+                                ListView_InsertItem(st->hList, &lvi);
+                                std::wstring sz_w = Utf8ToW(DesktopView::FormatBytes(n.size));
+                                ListView_SetItemText(st->hList, static_cast<int>(i), 1, sz_w.data());
+                                ListView_SetCheckState(st->hList, static_cast<int>(i), TRUE);
+                            }
+                            recalc();
+                            return 0;
+                        }
+                        if (id == 203 || id == 204) {
+                            const BOOL chk = (id == 203) ? TRUE : FALSE;
+                            for (int i = 0; i < ListView_GetItemCount(st->hList); ++i) {
+                                ListView_SetCheckState(st->hList, i, chk);
+                            }
+                            recalc();
+                            return 0;
+                        }
+                        if (id == IDOK) {
+                            const std::string base_dir = st->controller->GetSettings().default_download_dir;
+                            int added = 0;
+                            for (size_t i = 0; i < st->files.size(); ++i) {
+                                if (!ListView_GetCheckState(st->hList, static_cast<int>(i))) continue;
+                                const auto& n = st->files[i];
+                                TaskModel t;
+                                t.url = st->folder_url;
+                                t.task_type = TaskType::kMega;
+                                t.file_name = PathSanitizer::SanitizeFileName(n.name);
+                                t.total_bytes = n.size;
+                                std::filesystem::path rel = std::filesystem::path(n.relative_path).parent_path();
+                                t.save_dir = rel.empty() ? base_dir : (std::filesystem::path(base_dir) / rel).string();
+                                if (st->controller->AddTask(std::move(t), true).ok()) ++added;
+                            }
+                            st->accepted = (added > 0);
+                            st->done = true;
+                            DestroyWindow(hDlg);
+                            return 0;
+                        }
+                        if (id == IDCANCEL) {
+                            st->done = true;
+                            DestroyWindow(hDlg);
+                            return 0;
+                        }
+                    } else if (msg == WM_CLOSE) {
+                        st->done = true;
+                        DestroyWindow(hDlg);
+                        return 0;
+                    }
+                    return DefWindowProcW(hDlg, msg, wParam, lParam);
+                };
+                static bool mega_cls_registered = false;
+                const wchar_t* cls_name = L"RadiumMegaFolderPickerDlg";
+                if (!mega_cls_registered) {
+                    WNDCLASSW wc{};
+                    wc.lpfnWndProc = wnd_proc;
+                    wc.hInstance = GetModuleHandleW(nullptr);
+                    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+                    wc.lpszClassName = cls_name;
+                    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+                    RegisterClassW(&wc);
+                    mega_cls_registered = true;
+                }
+                MegaDlgState st;
+                st.controller = ctx->controller;
+                HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, cls_name, L"MEGA Folder Picker",
+                    WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                    220, 160, 600, 440, hwnd, nullptr, GetModuleHandleW(nullptr), &st);
+                if (hDlg) {
+                    EnableWindow(hwnd, FALSE);
+                    MSG m{};
+                    while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
+                        TranslateMessage(&m);
+                        DispatchMessageW(&m);
+                    }
+                    EnableWindow(hwnd, TRUE);
+                    SetForegroundWindow(hwnd);
+                    if (st.accepted) ctx->view->SetFeedbackMessage("Added selected MEGA folder files to queue");
+                }
+            } else if (cmd == IDM_CTX_MANAGE_DEVICES) {
+                struct DevDlgState {
+                    DownloadController* controller{nullptr};
+                    HWND hList{nullptr};
+                    std::vector<DownloadController::PersistedPairedDevice> devices;
+                    bool done{false};
+                };
+                auto wnd_proc = [](HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+                    auto* st = reinterpret_cast<DevDlgState*>(GetWindowLongPtrW(hDlg, GWLP_USERDATA));
+                    auto reload = [&]() {
+                        if (!st || !st->hList) return;
+                        st->devices = st->controller->LoadPersistedPairedDevices();
+                        ListView_DeleteAllItems(st->hList);
+                        for (size_t i = 0; i < st->devices.size(); ++i) {
+                            const auto& d = st->devices[i];
+                            std::wstring nw = Utf8ToW(d.name.empty() ? "Unnamed Device" : d.name);
+                            LVITEMW lvi{};
+                            lvi.mask = LVIF_TEXT;
+                            lvi.iItem = static_cast<int>(i);
+                            lvi.pszText = nw.data();
+                            ListView_InsertItem(st->hList, &lvi);
+                            std::string masked = d.token.size() > 6 ? (d.token.substr(0, 6) + "...") : "******";
+                            std::wstring mw = Utf8ToW(masked);
+                            ListView_SetItemText(st->hList, static_cast<int>(i), 1, mw.data());
+                            std::wstring tw = std::to_wstring(d.paired_at_epoch_s);
+                            ListView_SetItemText(st->hList, static_cast<int>(i), 2, tw.data());
+                        }
+                    };
+                    if (msg == WM_CREATE) {
+                        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+                        st = reinterpret_cast<DevDlgState*>(cs->lpCreateParams);
+                        SetWindowLongPtrW(hDlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+                        st->hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                            WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL,
+                            12, 12, 500, 220, hDlg, reinterpret_cast<HMENU>(301), nullptr, nullptr);
+                        ListView_SetExtendedListViewStyle(st->hList, LVS_EX_FULLROWSELECT);
+                        LVCOLUMNW col{};
+                        col.mask = LVCF_TEXT | LVCF_WIDTH;
+                        col.cx = 220; col.pszText = const_cast<LPWSTR>(L"Device Name"); ListView_InsertColumn(st->hList, 0, &col);
+                        col.cx = 130; col.pszText = const_cast<LPWSTR>(L"Token ID");    ListView_InsertColumn(st->hList, 1, &col);
+                        col.cx = 130; col.pszText = const_cast<LPWSTR>(L"Paired At");   ListView_InsertColumn(st->hList, 2, &col);
+                        CreateWindowExW(0, L"BUTTON", L"Revoke Selected",
+                            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                            12, 242, 130, 30, hDlg, reinterpret_cast<HMENU>(302), nullptr, nullptr);
+                        CreateWindowExW(0, L"BUTTON", L"Refresh",
+                            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                            150, 242, 90, 30, hDlg, reinterpret_cast<HMENU>(303), nullptr, nullptr);
+                        CreateWindowExW(0, L"BUTTON", L"Close",
+                            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                            422, 242, 90, 30, hDlg, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+                        reload();
+                        return 0;
+                    }
+                    if (!st) return DefWindowProcW(hDlg, msg, wParam, lParam);
+                    if (msg == WM_COMMAND) {
+                        const int id = LOWORD(wParam);
+                        if (id == 302) {
+                            int sel = ListView_GetNextItem(st->hList, -1, LVNI_SELECTED);
+                            if (sel >= 0 && static_cast<size_t>(sel) < st->devices.size()) {
+                                const std::string dev_id = CryptoUtils::ComputeBufferSha256Hex(
+                                    st->devices[static_cast<size_t>(sel)].token);
+                                st->controller->DeletePairedDeviceById(dev_id);
+                                reload();
+                            }
+                            return 0;
+                        }
+                        if (id == 303) { reload(); return 0; }
+                        if (id == IDCANCEL) { st->done = true; DestroyWindow(hDlg); return 0; }
+                    } else if (msg == WM_CLOSE) {
+                        st->done = true; DestroyWindow(hDlg); return 0;
+                    }
+                    return DefWindowProcW(hDlg, msg, wParam, lParam);
+                };
+                static bool dev_cls_registered = false;
+                const wchar_t* cls_name = L"RadiumManageDevicesDlg";
+                if (!dev_cls_registered) {
+                    WNDCLASSW wc{};
+                    wc.lpfnWndProc = wnd_proc;
+                    wc.hInstance = GetModuleHandleW(nullptr);
+                    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+                    wc.lpszClassName = cls_name;
+                    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+                    RegisterClassW(&wc);
+                    dev_cls_registered = true;
+                }
+                DevDlgState st;
+                st.controller = ctx->controller;
+                HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, cls_name, L"Manage Paired Remote Devices",
+                    WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                    240, 180, 540, 320, hwnd, nullptr, GetModuleHandleW(nullptr), &st);
+                if (hDlg) {
+                    EnableWindow(hwnd, FALSE);
+                    MSG m{};
+                    while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
+                        TranslateMessage(&m);
+                        DispatchMessageW(&m);
+                    }
+                    EnableWindow(hwnd, TRUE);
+                    SetForegroundWindow(hwnd);
+                }
             } else if (cmd == IDM_CTX_SETTINGS) ctx->view->OpenSettingsCenter(SettingsCategory::kGeneral);
             else if (cmd == IDM_CTX_BROWSER_STAT) ctx->view->OpenSettingsCenter(SettingsCategory::kBrowserIntegration);
             else if (cmd == IDM_CTX_STARTUP_LOG) ShowStartupLogDialogWin32(hwnd, *ctx->controller, ctx->view->GetPalette());
@@ -873,6 +1157,7 @@ void ShowGlobalToolsMenuWin32(HWND hwnd, Win32WindowContext* ctx, POINT screen_p
     if (!ctx || !ctx->view) return;
     HMENU hMenu = CreatePopupMenu();
     AppendMenuW(hMenu, MF_STRING, IDM_CTX_LINK_GRABBER, L"Link Grabber (Classify && Queue)...");
+    AppendMenuW(hMenu, MF_STRING, IDM_CTX_MEGA_FOLDER_PICKER, L"MEGA Folder Picker...");
     AppendMenuW(hMenu, MF_STRING, IDM_CTX_SITE_GRABBER, L"Site Grabber && Link Crawler...");
     AppendMenuW(hMenu, MF_STRING, IDM_CTX_BATCH_URL, L"Add Batch URL Template ([01-10], {a,b})...");
     AppendMenuW(hMenu, MF_STRING, IDM_CTX_QUEUE_MANAGER, L"Multi-Queue && Schedule Manager...");
@@ -893,6 +1178,7 @@ void ShowGlobalToolsMenuWin32(HWND hwnd, Win32WindowContext* ctx, POINT screen_p
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hTorrentTools), L"Torrent Tools");
 
     HMENU hDiag = CreatePopupMenu();
+    AppendMenuW(hDiag, MF_STRING, IDM_CTX_MANAGE_DEVICES, L"Manage Paired Remote Devices...");
     AppendMenuW(hDiag, MF_STRING, IDM_CTX_HELPER_TOOLS, L"Managed Helper Tools Status (yt-dlp / ffmpeg)...");
     AppendMenuW(hDiag, MF_STRING, IDM_CTX_BROWSER_STAT, L"Browser Integration Diagnostics...");
     if (security::IsCurrentUserLocalAdmin()) {

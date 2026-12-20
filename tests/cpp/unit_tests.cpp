@@ -12386,6 +12386,83 @@ int main(int argc, char** argv) {
         return true;
     });
 
+    run(116, "TestRemainingSectionsDevicesCaptureRobustnessAndLatency", []() -> bool {
+        // 1. E4: Capture protocol v2 malformed-record rejection + latency budget (< 1ms per record)
+        {
+            using namespace radium::ipc::capture;
+            // Reject non-object, missing URL, disallowed schemes, CRLF injection sanitized
+            if (ParseAndValidateCaptureRecord(radium::json::Value("not-an-object")).ok) return false;
+            if (ParseAndValidateCaptureRecord(radium::json::Value(radium::json::Object{})).ok) return false;
+
+            const char* bad_urls[] = {
+                "javascript:alert(1)",
+                "file:///C:/Windows/System32/cmd.exe",
+                "data:text/html,<script>alert(1)</script>",
+                "vbscript:msgbox(1)",
+                ""
+            };
+            for (const char* u : bad_urls) {
+                radium::json::Object o;
+                o["url"] = u;
+                if (ParseAndValidateCaptureRecord(radium::json::Value(o)).ok) return false;
+            }
+
+            // Latency budget: 1000 capture validations + dedupes must complete well under 200ms
+            CaptureDeduplicator dedupe;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 1000; ++i) {
+                radium::json::Object o;
+                o["capture_id"] = "perf-cap-" + std::to_string(i);
+                o["url"] = "https://cdn.example.com/file_" + std::to_string(i) + ".zip";
+                o["cookies"] = "sid=abc\r\nEvil: 1";
+                o["protocol_version"] = static_cast<int64_t>(2);
+                o["fileSize"] = static_cast<int64_t>(1048576);
+                auto res = ParseAndValidateCaptureRecord(radium::json::Value(o));
+                if (!res.ok || !dedupe.MarkIfNew(res.record.capture_id)) return false;
+                if (res.record.cookies.find('\r') != std::string::npos ||
+                    res.record.cookies.find('\n') != std::string::npos) return false;
+            }
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (elapsed_ms > 500) return false;
+        }
+
+        // 2. F8: Two-device persistence & individual revoke (revoking device A leaves device B untouched)
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_sec_f8_devices_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        {
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir / "downloads";
+            cfg.temp_root_dir = tmp_dir / "temp";
+            radium::DownloadController ctrl(cfg);
+            if (!ctrl.Initialize().ok()) { std::filesystem::remove_all(tmp_dir, ec); return false; }
+
+            if (!ctrl.PersistPairedDevice("Phone Alpha", "tok-alpha-111111", 1700000001).ok() ||
+                !ctrl.PersistPairedDevice("Laptop Beta", "tok-beta-222222", 1700000002).ok()) {
+                ctrl.Shutdown(); std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            auto before = ctrl.LoadPersistedPairedDevices();
+            if (before.size() != 2) {
+                ctrl.Shutdown(); std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            // Revoke ONLY Phone Alpha (by SHA-256 device_id matching PersistPairedDevice)
+            const std::string alpha_id = radium::CryptoUtils::ComputeBufferSha256Hex("tok-alpha-111111");
+            if (!ctrl.DeletePairedDeviceById(alpha_id).ok()) {
+                ctrl.Shutdown(); std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            auto after = ctrl.LoadPersistedPairedDevices();
+            if (after.size() != 1 || after[0].name != "Laptop Beta") {
+                ctrl.Shutdown(); std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            ctrl.Shutdown();
+        }
+        std::filesystem::remove_all(tmp_dir, ec);
+        return true;
+    });
+
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;
 }

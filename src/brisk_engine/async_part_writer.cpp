@@ -500,6 +500,162 @@ void AsyncPartWriter::WriterLoop() {
         }
     };
 
+#ifdef _WIN32
+    // True QD=8 non-blocking overlapped WriteFile pipeline on Windows NTFS.
+    constexpr size_t kMaxInFlight = 8;
+    struct InFlightWrite {
+        OVERLAPPED ov{};
+        HANDLE event{nullptr};
+        std::vector<uint8_t> data;
+        int segment_id{-1};
+        uint64_t offset{0};
+        size_t len{0};
+        std::chrono::steady_clock::time_point t_start{};
+    };
+    std::vector<HANDLE> free_events;
+    free_events.reserve(kMaxInFlight);
+    for (size_t i = 0; i < kMaxInFlight; ++i) {
+        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (ev) {
+            free_events.push_back(ev);
+        }
+    }
+    std::vector<InFlightWrite> inflight;
+    inflight.reserve(kMaxInFlight);
+
+    auto finish_slot = [&](InFlightWrite& slot, bool ok) {
+        const auto t_end = std::chrono::steady_clock::now();
+        const uint64_t us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(t_end - slot.t_start).count());
+        RecyclePoolBuffer(std::move(slot.data));
+        if (slot.event) {
+            free_events.push_back(slot.event);
+            slot.event = nullptr;
+        }
+        m_budget->Release(slot.len);
+        if (m_task_budget) {
+            m_task_budget->Release(slot.len);
+        }
+        if (ok) {
+            m_stat_write_calls.fetch_add(1, std::memory_order_relaxed);
+            m_stat_bytes_written.fetch_add(slot.len, std::memory_order_relaxed);
+            m_bytes_since_sync += slot.len;
+            m_stat_write_total_us.fetch_add(us, std::memory_order_relaxed);
+            uint64_t prev_max = m_stat_write_max_us.load(std::memory_order_relaxed);
+            while (us > prev_max &&
+                   !m_stat_write_max_us.compare_exchange_weak(prev_max, us, std::memory_order_relaxed)) {
+            }
+            if (m_cfg.on_write_telemetry) {
+                m_cfg.on_write_telemetry(us, slot.len);
+            }
+            if (m_cfg.on_written) {
+                m_cfg.on_written(slot.segment_id, slot.offset, slot.len);
+            }
+        }
+    };
+
+    auto drain_one_oldest = [&]() -> bool {
+        if (inflight.empty()) {
+            return true;
+        }
+        InFlightWrite slot = std::move(inflight.front());
+        inflight.erase(inflight.begin());
+        HANDLE h = m_handle ? static_cast<HANDLE>(m_handle) : INVALID_HANDLE_VALUE;
+        DWORD written = 0;
+        bool ok = false;
+        if (h != INVALID_HANDLE_VALUE && GetOverlappedResult(h, &slot.ov, &written, TRUE)) {
+            ok = (written == static_cast<DWORD>(slot.len));
+            if (!ok) {
+                RecordIoError("ERR_IO_WRITE_FAILED", "Overlapped WriteFile short write");
+            }
+        } else {
+            RecordIoError("ERR_IO_WRITE_FAILED",
+                          "GetOverlappedResult failed (" + std::to_string(GetLastError()) + ")");
+        }
+        finish_slot(slot, ok);
+        return ok;
+    };
+
+    auto drain_all_inflight = [&]() -> bool {
+        bool all_ok = true;
+        while (!inflight.empty()) {
+            if (!drain_one_oldest()) {
+                all_ok = false;
+            }
+        }
+        return all_ok;
+    };
+
+    auto submit_buffer = [&](int segment_id, CoalesceBuf& buf) -> bool {
+        if (buf.data.empty()) {
+            return true;
+        }
+        // Fallback to synchronous path if >64 MiB or discarding/errored or no free events.
+        if (buf.data.size() > 64ULL * 1024ULL * 1024ULL ||
+            m_discarding.load(std::memory_order_acquire) ||
+            m_has_error.load(std::memory_order_acquire) ||
+            (free_events.empty() && inflight.empty())) {
+            drain_all_inflight();
+            return FlushBuffer(segment_id, buf);
+        }
+        while (inflight.size() >= kMaxInFlight || free_events.empty()) {
+            drain_one_oldest();
+        }
+        HANDLE h = m_handle ? static_cast<HANDLE>(m_handle) : INVALID_HANDLE_VALUE;
+        if (h == INVALID_HANDLE_VALUE) {
+            RecordIoError("ERR_IO_WRITE_FAILED", "Invalid file handle on write");
+            RecyclePoolBuffer(std::move(buf.data));
+            return false;
+        }
+        InFlightWrite slot;
+        slot.event = free_events.back();
+        free_events.pop_back();
+        ResetEvent(slot.event);
+        slot.segment_id = segment_id;
+        slot.offset = buf.start_offset;
+        slot.len = buf.data.size();
+        slot.data = std::move(buf.data);
+        slot.ov.Offset = static_cast<DWORD>(slot.offset & 0xFFFFFFFFULL);
+        slot.ov.OffsetHigh = static_cast<DWORD>((slot.offset >> 32) & 0xFFFFFFFFULL);
+        slot.ov.hEvent = slot.event;
+        slot.t_start = std::chrono::steady_clock::now();
+
+        DWORD written = 0;
+        BOOL ok = WriteFile(h, slot.data.data(), static_cast<DWORD>(slot.len), &written, &slot.ov);
+        if (ok) {
+            const bool full = (written == static_cast<DWORD>(slot.len));
+            if (!full) {
+                RecordIoError("ERR_IO_WRITE_FAILED", "WriteFile short write");
+            }
+            finish_slot(slot, full);
+            return full;
+        }
+        DWORD err = GetLastError();
+        if (err == ERROR_IO_PENDING) {
+            inflight.push_back(std::move(slot));
+            return true;
+        }
+        RecordIoError("ERR_IO_WRITE_FAILED", "WriteFile failed (" + std::to_string(err) + ")");
+        finish_slot(slot, false);
+        return false;
+    };
+
+    auto submit_all = [&](std::map<int, CoalesceBuf>& p) -> bool {
+        bool all_ok = true;
+        for (auto& [seg_id, b] : p) {
+            if (!submit_buffer(seg_id, b)) {
+                all_ok = false;
+            }
+        }
+        p.clear();
+        return all_ok;
+    };
+#else
+    auto drain_all_inflight = []() { return true; };
+    auto submit_buffer = [&](int segment_id, CoalesceBuf& buf) { return FlushBuffer(segment_id, buf); };
+    auto submit_all = [&](std::map<int, CoalesceBuf>& p) { return FlushAllBuffers(p); };
+#endif
+
     for (;;) {
         WriteOp op;
         bool has_op = false;
@@ -562,12 +718,12 @@ void AsyncPartWriter::WriterLoop() {
         if (!has_op) {
             if (timed_out || m_budget->UnderMemoryPressure()) {
                 if (m_budget->UnderMemoryPressure()) {
-                    FlushAllBuffers(pending);
+                    submit_all(pending);
                 } else {
                     const auto now = std::chrono::steady_clock::now();
                     for (auto it = pending.begin(); it != pending.end();) {
                         if (now - it->second.first_append >= m_cfg.idle_flush_interval) {
-                            FlushBuffer(it->first, it->second);
+                            submit_buffer(it->first, it->second);
                             it = pending.erase(it);
                         } else {
                             ++it;
@@ -592,13 +748,13 @@ void AsyncPartWriter::WriterLoop() {
                     m_stat_coalesced_ops.fetch_add(1, std::memory_order_relaxed);
                     (void)op_size;
                 } else {
-                    FlushBuffer(it->first, buf);
+                    submit_buffer(it->first, buf);
                     buf.start_offset = op.offset;
                     buf.data = std::move(op.data);
                     buf.first_append = std::chrono::steady_clock::now();
                 }
                 if (buf.data.size() >= m_cfg.coalesce_bytes || m_budget->UnderMemoryPressure()) {
-                    FlushBuffer(it->first, buf);
+                    submit_buffer(it->first, buf);
                     pending.erase(it);
                 }
             } else {
@@ -606,7 +762,7 @@ void AsyncPartWriter::WriterLoop() {
                     (op.data.size() >= m_cfg.coalesce_bytes) || m_budget->UnderMemoryPressure();
                 if (immediate) {
                     CoalesceBuf buf{op.offset, std::move(op.data), std::chrono::steady_clock::now()};
-                    FlushBuffer(op.segment_id, buf);
+                    submit_buffer(op.segment_id, buf);
                 } else {
                     CoalesceBuf buf{op.offset, std::move(op.data), std::chrono::steady_clock::now()};
                     pending.emplace(op.segment_id, std::move(buf));
@@ -615,14 +771,16 @@ void AsyncPartWriter::WriterLoop() {
         } else if (op.kind == WriteOp::Kind::kFlushSegment) {
             auto it = pending.find(op.segment_id);
             if (it != pending.end()) {
-                FlushBuffer(it->first, it->second);
+                submit_buffer(it->first, it->second);
                 pending.erase(it);
             }
+            drain_all_inflight();
             std::lock_guard<std::mutex> lock(m_queue_mu);
             m_completed_barrier_id = std::max(m_completed_barrier_id, op.barrier_id);
             m_barrier_cv.notify_all();
         } else if (op.kind == WriteOp::Kind::kFlushAll) {
-            FlushAllBuffers(pending);
+            submit_all(pending);
+            drain_all_inflight();
             if (op.sync_to_disk && !m_has_error.load(std::memory_order_acquire)) {
                 const auto now = std::chrono::steady_clock::now();
                 const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_last_sync_tp);
@@ -643,7 +801,8 @@ void AsyncPartWriter::WriterLoop() {
             m_completed_barrier_id = std::max(m_completed_barrier_id, op.barrier_id);
             m_barrier_cv.notify_all();
         } else if (op.kind == WriteOp::Kind::kShutdown) {
-            FlushAllBuffers(pending);
+            submit_all(pending);
+            drain_all_inflight();
             if (op.sync_to_disk && !m_has_error.load(std::memory_order_acquire)) {
                 SyncFileToDisk();
                 m_stat_flush_syncs.fetch_add(1, std::memory_order_relaxed);
@@ -652,6 +811,7 @@ void AsyncPartWriter::WriterLoop() {
         }
     }
 
+    drain_all_inflight();
     if (m_discarding.load(std::memory_order_acquire)) {
         release_pending();
     } else if (!pending.empty()) {
@@ -660,6 +820,12 @@ void AsyncPartWriter::WriterLoop() {
             SyncFileToDisk();
         }
     }
+#ifdef _WIN32
+    for (HANDLE ev : free_events) {
+        CloseHandle(ev);
+    }
+    free_events.clear();
+#endif
     {
         std::lock_guard<std::mutex> lock(m_queue_mu);
         m_stop_requested = true;
