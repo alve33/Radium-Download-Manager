@@ -316,6 +316,15 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                         MessageBoxW(hwnd, L"Preview proxy could not start for this download.", L"Preview Unavailable", MB_OK | MB_ICONINFORMATION);
                     }
                 }
+            } else if (cmd == IDM_CTX_RETRY_DEBRID) {
+                if (!sel.empty()) {
+                    auto rr = ctx->controller->RetryDebridResolution(sel);
+                    if (!rr.ok()) {
+                        MessageBoxW(hwnd,
+                            Utf8ToW(rr.error ? rr.error->message : "Could not retry Debrid resolution.").c_str(),
+                            L"Debrid Resolution", MB_OK | MB_ICONWARNING);
+                    }
+                }
             } else if (cmd == IDM_CTX_EXPORT_TASKS) {
                 auto exp_str = ctx->controller->ExportTasksData(storage::ExportFormat::kJson);
                 if (exp_str.ok()) {

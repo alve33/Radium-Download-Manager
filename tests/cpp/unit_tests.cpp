@@ -18,8 +18,11 @@
 #include "brisk_engine/http_client.hpp"
 #include "brisk_engine/link_grabber.hpp"
 #include "brisk_engine/portable_part_handoff.hpp"
+#include "brisk_engine/relink_identity.hpp"
+#include "brisk_engine/single_use_url.hpp"
 #include "brisk_engine/site_rule_engine.hpp"
 #include "brisk_engine/tail_policy.hpp"
+#include "ipc/capture_protocol.hpp"
 #include "engine_stream/gallery_dl_adapter.hpp"
 #include "engine_torrent/torrent_controls.hpp"
 #include "archive/external_archive_extractor.hpp"
@@ -11404,15 +11407,20 @@ int main(int argc, char** argv) {
 
         // VerifyAccount mock: success / bad key / quota
         ctrl.SetDebridMockAccountVerifier([](std::atomic<bool>&) {
-            return radium::Result<std::string>::Ok("Real-Debrid premium active");
+            radium::core::DebridAccountStatus st;
+            st.provider = "Real-Debrid";
+            st.username = "alice";
+            st.premium = true;
+            st.premium_until_text = "2027-06-01";
+            return radium::Result<radium::core::DebridAccountStatus>::Ok(st);
         });
         const bool ver_ok = ctrl.TestDebridConnection().ok();
         ctrl.SetDebridMockAccountVerifier([](std::atomic<bool>&) {
-            return radium::Result<std::string>::Err("ERR_DEBRID_AUTH", "Invalid key");
+            return radium::Result<radium::core::DebridAccountStatus>::Err("ERR_DEBRID_AUTH", "Invalid key");
         });
         const bool ver_bad = !ctrl.TestDebridConnection().ok() && ctrl.TestDebridConnection().error->code == "ERR_DEBRID_AUTH";
         ctrl.SetDebridMockAccountVerifier([](std::atomic<bool>&) {
-            return radium::Result<std::string>::Err("ERR_DEBRID_QUOTA", "Quota exceeded");
+            return radium::Result<radium::core::DebridAccountStatus>::Err("ERR_DEBRID_QUOTA", "Quota exceeded");
         });
         const bool ver_quota = !ctrl.TestDebridConnection().ok() && ctrl.TestDebridConnection().error->code == "ERR_DEBRID_QUOTA";
 
@@ -11420,6 +11428,280 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(60));
         std::filesystem::remove_all(tmp_dir, ec);
         return cancel_ok && ver_ok && ver_bad && ver_quota;
+    });
+    run(110, "TestSection1DebridAccountParsingTrackedLifetimeAndRedaction", []() -> bool {
+        using namespace radium::core;
+        const int64_t now_s = 1766000000;
+        // 1. Real-Debrid /user premium + malformed JSON
+        {
+            const auto rd = ParseDebridAccountStatus(0,
+                R"({"username":"bob_rd","type":"premium","premium":864000,"expiration":"2027-03-15T12:00:00.000Z","points":450})",
+                now_s);
+            if (!rd.premium || rd.username != "bob_rd" || rd.premium_until_text != "2027-03-15" ||
+                rd.quota_remaining_text.find("450") == std::string::npos) return false;
+            const auto bad = ParseDebridAccountStatus(0, "{broken json", now_s);
+            if (bad.premium || bad.quota_remaining_text != "unparsed response") return false;
+        }
+        // 2. AllDebrid /v4/user premium + expired
+        {
+            const auto ad = ParseDebridAccountStatus(1,
+                R"({"status":"success","data":{"user":{"username":"carol_ad","isPremium":true,"premiumUntil":1800000000,"fidelityPoints":120}}})",
+                now_s);
+            if (!ad.premium || ad.username != "carol_ad" || ad.quota_remaining_text.find("120") == std::string::npos) return false;
+            const auto ad_exp = ParseDebridAccountStatus(1,
+                R"({"status":"success","data":{"user":{"username":"carol_ad","isPremium":true,"premiumUntil":1700000000}}})",
+                now_s);
+            if (ad_exp.premium || ad_exp.premium_until_text.find("expired") == std::string::npos) return false;
+        }
+        // 3. Premiumize /api/account/info
+        {
+            const auto pm = ParseDebridAccountStatus(2,
+                R"({"status":"success","customer_id":"998877","premium_until":1800000000,"space_used":2147483648})",
+                now_s);
+            if (!pm.premium || pm.username != "998877" || pm.quota_remaining_text.find("2.0 GB") == std::string::npos) return false;
+        }
+        // 4. TorBox /v1/api/user/me
+        {
+            const auto tb = ParseDebridAccountStatus(3,
+                R"({"success":true,"data":{"email":"dev@example.com","plan":2,"is_subscribed":true,"premium_expires_at":"2027-08-01T00:00:00Z"}})",
+                now_s);
+            if (!tb.premium || tb.username != "dev@example.com" || tb.premium_until_text != "2027-08-01") return false;
+        }
+        // 5. Mega-Debrid getUserData
+        {
+            const auto md = ParseDebridAccountStatus(4,
+                R"({"response_code":"ok","username":"md_user","vip_end":1800000000})",
+                now_s);
+            if (!md.premium || md.username != "md_user") return false;
+        }
+        // 6. Logger redaction covers Authorization header AND Debrid query-string apikey/api_key/token
+        {
+            const std::string line =
+                "GET https://api.alldebrid.com/v4/user?agent=Radium&apikey=SUPER_SECRET_KEY_1&api_key=SECRET_2&token=SECRET_3 "
+                "Authorization: Bearer SECRET_BEARER_4";
+            const std::string red = radium::Logger::RedactSensitiveData(line);
+            if (red.find("SUPER_SECRET_KEY_1") != std::string::npos ||
+                red.find("SECRET_2") != std::string::npos ||
+                red.find("SECRET_3") != std::string::npos ||
+                red.find("SECRET_BEARER_4") != std::string::npos) {
+                return false;
+            }
+        }
+        // 7. DebridAccountStatus persists across restart + RetryDebridResolution works
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_sec1_retry";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        {
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir / "downloads";
+            cfg.temp_root_dir = tmp_dir / "temp";
+            radium::DownloadController ctrl(cfg);
+            if (!ctrl.Initialize().ok()) return false;
+            auto s = ctrl.GetSettings();
+            s.debrid_enabled = true;
+            (void)ctrl.UpdateSettings(s);
+            ctrl.SetDebridMockAccountVerifier([](std::atomic<bool>&) {
+                DebridAccountStatus st;
+                st.provider = "Real-Debrid";
+                st.username = "persisted_user";
+                st.premium = true;
+                st.premium_until_text = "2027-12-31";
+                return radium::Result<DebridAccountStatus>::Ok(st);
+            });
+            if (!ctrl.TestDebridConnection().ok()) {
+                ctrl.Shutdown();
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            // First resolve fails, RetryDebridResolution succeeds
+            std::atomic<int> attempt{0};
+            ctrl.SetDebridMockResolver([&attempt](const std::string&, std::atomic<bool>&) -> radium::Result<std::string> {
+                if (attempt.fetch_add(1) == 0) {
+                    return radium::Result<std::string>::Err("ERR_DEBRID_QUOTA", "Temporary limit");
+                }
+                return radium::Result<std::string>::Ok("https://direct.example.com/retried.bin");
+            });
+            radium::TaskModel tm;
+            tm.url = "https://rapidgator.net/file/RETRY1/f.bin";
+            auto r = ctrl.AddTask(std::move(tm), false);
+            if (!r.ok()) {
+                ctrl.Shutdown();
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            bool saw_fail = false;
+            for (int i = 0; i < 40; ++i) {
+                auto cur = ctrl.GetTask(r.value->task_id);
+                if (cur && cur->state == radium::TaskState::kFailed && cur->error_code == "ERR_DEBRID_QUOTA") {
+                    saw_fail = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+            if (!saw_fail || !ctrl.RetryDebridResolution(r.value->task_id).ok()) {
+                ctrl.Shutdown();
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            bool saw_retry_ok = false;
+            for (int i = 0; i < 40; ++i) {
+                auto cur = ctrl.GetTask(r.value->task_id);
+                if (cur && cur->url == "https://direct.example.com/retried.bin") {
+                    saw_retry_ok = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+            // Shutdown while a slow job is in flight must return cleanly without crash/hang
+            ctrl.SetDebridMockResolver([](const std::string&, std::atomic<bool>& cf) -> radium::Result<std::string> {
+                for (int i = 0; i < 100 && !cf.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                return radium::Result<std::string>::Err("ERR_CANCELED", "canceled");
+            });
+            radium::TaskModel slow;
+            slow.url = "https://1fichier.com/?SLOW_SHUTDOWN";
+            (void)ctrl.AddTask(std::move(slow), false);
+            const auto shut_t0 = std::chrono::steady_clock::now();
+            ctrl.Shutdown();
+            const auto shut_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - shut_t0).count();
+            if (!saw_retry_ok || shut_ms > 2000) {
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+        }
+        // Reopen and confirm DebridAccountStatus survived restart
+        {
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir / "downloads";
+            cfg.temp_root_dir = tmp_dir / "temp";
+            radium::DownloadController ctrl(cfg);
+            if (!ctrl.Initialize().ok()) return false;
+            auto st = ctrl.GetLastDebridAccountStatus();
+            const bool ok = st.has_value() && st->username == "persisted_user" && st->premium;
+            ctrl.Shutdown();
+            std::filesystem::remove_all(tmp_dir, ec);
+            return ok;
+        }
+    });
+    run(111, "TestSections2To8RelinkCaptureSingleUseAndFullSettingsGuard", []() -> bool {
+        // 1. Relink identity checks (size, ETag, Last-Modified, sample hash, insufficient meta, clipboard match)
+        {
+            using namespace radium::brisk::relink;
+            ResourceIdentity orig{1000, "\"v1\"", "Mon, 01 Jan 2026 00:00:00 GMT", {"aaa111"}};
+            if (!CheckRelinkIdentity(orig, orig).safe_to_resume) return false;
+            if (CheckRelinkIdentity(orig, ResourceIdentity{999, "\"v1\"", "", {}}).verdict != IdentityVerdict::kSizeMismatch) return false;
+            if (CheckRelinkIdentity(orig, ResourceIdentity{1000, "\"v2\"", "", {}}).verdict != IdentityVerdict::kEtagMismatch) return false;
+            if (CheckRelinkIdentity(orig, ResourceIdentity{1000, "", "Tue, 02 Jan 2026 00:00:00 GMT", {}}).verdict != IdentityVerdict::kLastModifiedMismatch) return false;
+            if (CheckRelinkIdentity(orig, ResourceIdentity{1000, "\"v1\"", "", {"bbb222"}}).verdict != IdentityVerdict::kSampleHashMismatch) return false;
+            if (CheckRelinkIdentity(ResourceIdentity{}, ResourceIdentity{}).safe_to_resume) return false;
+            if (!ClipboardUrlMatchesWaitingTask("https://cdn.example.com/new?t=1", "https://cdn.example.com/old", "a.zip")) return false;
+            if (!ClipboardUrlMatchesWaitingTask("https://other.org/files/movie.mkv?k=2", "https://cdn.example.com/old", "movie.mkv")) return false;
+            if (ClipboardUrlMatchesWaitingTask("https://unrelated.org/other.bin", "https://cdn.example.com/old", "movie.mkv")) return false;
+        }
+        // 2. Atomic versioned capture protocol validation, CRLF sanitization, legacy v1 fallback & dedupe
+        {
+            using namespace radium::ipc::capture;
+            radium::json::Object v2;
+            v2["capture_id"] = "cap-001";
+            v2["url"] = "https://example.com/file.zip";
+            v2["cookies"] = "a=1\r\nX-Injected: evil";
+            v2["protocol_version"] = static_cast<int64_t>(2);
+            v2["fileSize"] = static_cast<int64_t>(4096);
+            auto r = ParseAndValidateCaptureRecord(radium::json::Value(v2));
+            if (!r.ok || r.record.is_legacy_extension || r.record.size_bytes != 4096) return false;
+            if (r.record.cookies.find('\r') != std::string::npos || r.record.cookies.find('\n') != std::string::npos) return false;
+            // Legacy v1 missing optional fields defaults gracefully
+            radium::json::Object v1;
+            v1["url"] = "https://example.com/legacy.bin";
+            auto rv1 = ParseAndValidateCaptureRecord(radium::json::Value(v1));
+            if (!rv1.ok || !rv1.record.is_legacy_extension) return false;
+            // Disallowed scheme rejected
+            radium::json::Object bad;
+            bad["url"] = "javascript:alert(1)";
+            if (ParseAndValidateCaptureRecord(radium::json::Value(bad)).ok) return false;
+            // Deduplicator
+            CaptureDeduplicator dedupe;
+            if (!dedupe.MarkIfNew("cap-001") || dedupe.MarkIfNew("cap-001")) return false;
+        }
+        // 3. Single-use signed URL heuristic
+        {
+            using radium::brisk::IsLikelySingleUseSignedUrl;
+            if (!IsLikelySingleUseSignedUrl("https://s3.example.com/a.bin?X-Amz-Signature=deadbeef&expires=1")) return false;
+            if (!IsLikelySingleUseSignedUrl("https://dl.example.com/f.iso?token=abc")) return false;
+            if (IsLikelySingleUseSignedUrl("https://dl.example.com/f.iso?version=2")) return false;
+        }
+        // 4. Full settings round-trip + handler coverage guard for all Sections 2-8 settings
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_sec2_8_guard";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        {
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir / "downloads";
+            cfg.temp_root_dir = tmp_dir / "temp";
+            radium::DownloadController ctrl(cfg);
+            if (!ctrl.Initialize().ok()) return false;
+            auto s = ctrl.GetSettings();
+            s.clipboard_watch_relink = true;
+            s.auto_refresh_origin_url = false;
+            s.torrent_watch_enabled = true;
+            s.torrent_watch_dir = tmp_dir.string();
+            s.torrent_max_seed_ratio_x100 = 200;
+            s.torrent_max_seed_minutes = 120;
+            s.torrent_sequential_default = true;
+            s.sponsorblock_mode = "skip";
+            s.single_use_url_auto_detect = false;
+            s.tail_race_enabled = false;
+            s.theme_preset = "nord_dark";
+            if (!ctrl.UpdateSettings(s).ok()) {
+                ctrl.Shutdown();
+                return false;
+            }
+            radium::ui::DesktopView view(ctrl);
+            const char* new_keys[] = {
+                "clipboard_watch_relink", "auto_refresh_origin_url",
+                "torrent_watch_enabled", "torrent_max_seed_ratio_x100",
+                "torrent_max_seed_minutes", "torrent_sequential_default",
+                "sponsorblock_mode", "single_use_url_auto_detect",
+                "tail_race_enabled", "theme_preset"
+            };
+            for (const char* k : new_keys) {
+                const auto before = view.GetDraftSettings();
+                if (!view.CycleOrToggleDraftSetting(k).ok() || view.GetDraftSettings() == before) {
+                    ctrl.Shutdown();
+                    std::filesystem::remove_all(tmp_dir, ec);
+                    return false;
+                }
+            }
+            ctrl.Shutdown();
+        }
+        {
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir / "downloads";
+            cfg.temp_root_dir = tmp_dir / "temp";
+            radium::DownloadController ctrl(cfg);
+            if (!ctrl.Initialize().ok()) return false;
+            const auto l = ctrl.GetSettings();
+            const bool rt_ok =
+                l.clipboard_watch_relink == true &&
+                l.auto_refresh_origin_url == false &&
+                l.torrent_watch_enabled == true &&
+                l.torrent_max_seed_ratio_x100 == 200 &&
+                l.torrent_max_seed_minutes == 120 &&
+                l.torrent_sequential_default == true &&
+                l.sponsorblock_mode == "skip" &&
+                l.single_use_url_auto_detect == false &&
+                l.tail_race_enabled == false &&
+                l.theme_preset == "nord_dark";
+            ctrl.Shutdown();
+            std::filesystem::remove_all(tmp_dir, ec);
+            return rt_ok;
+        }
     });
 
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";

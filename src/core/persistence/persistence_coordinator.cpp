@@ -142,6 +142,20 @@ void DownloadController::LoadPersistedSettingsLocked() {
         m_settings.debrid_enabled = val["debridEnabled"].as_bool(false);
         m_settings.debrid_provider = static_cast<int>(std::clamp<int64_t>(val["debridProvider"].as_int64(0), 0, 4));
         m_settings.debrid_api_key_encrypted = val["debridApiKeyEncrypted"].as_string("");
+        m_settings.clipboard_watch_relink = val["clipboardWatchRelink"].as_bool(false);
+        m_settings.auto_refresh_origin_url = val["autoRefreshOriginUrl"].as_bool(true);
+        m_settings.torrent_watch_enabled = val["torrentWatchEnabled"].as_bool(false);
+        m_settings.torrent_watch_dir = val["torrentWatchDir"].as_string("");
+        m_settings.torrent_max_seed_ratio_x100 = static_cast<uint32_t>(std::clamp<int64_t>(val["torrentMaxSeedRatioX100"].as_int64(0), 0, 10000));
+        m_settings.torrent_max_seed_minutes = static_cast<uint32_t>(std::clamp<int64_t>(val["torrentMaxSeedMinutes"].as_int64(0), 0, 525600));
+        m_settings.torrent_sequential_default = val["torrentSequentialDefault"].as_bool(false);
+        {
+            const std::string sb = val["sponsorblockMode"].as_string("off");
+            m_settings.sponsorblock_mode = (sb == "off" || sb == "mark" || sb == "skip") ? sb : "off";
+        }
+        m_settings.single_use_url_auto_detect = val["singleUseUrlAutoDetect"].as_bool(true);
+        m_settings.tail_race_enabled = val["tailRaceEnabled"].as_bool(true);
+        m_settings.theme_preset = val["themePreset"].as_string("coral_dark");
 
         if (migrate_legacy_conflict_default || migrate_legacy_download_default || migrate_legacy_system_language) SaveSettingsLocked();
 

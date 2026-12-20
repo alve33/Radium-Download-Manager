@@ -133,6 +133,9 @@ Result<void> DownloadController::Initialize() {
         if (auto hp_res = m_store.LoadHostPolicies(); hp_res.ok() && !hp_res.value->empty()) {
             brisk::policy::EndpointConcurrencyLimiter::ImportGlobalPolicies(*hp_res.value, NowEpochMs());
         }
+        if (auto ds_res = m_store.GetSetting("debrid_account_status", ""); ds_res.ok() && !ds_res.value->empty()) {
+            m_last_debrid_status = core::DebridAccountStatus::FromJson(*ds_res.value);
+        }
         // Map persisted AppSettings into FeatureModuleConfig so enabled services actually start.
         // Note: handled below via SyncFeatureModulesFromSettings() after releasing m_mutex.
 
@@ -212,10 +215,7 @@ void DownloadController::Shutdown() {
     m_cleanup_cv.notify_all();
     m_remote_module = nullptr;
     m_debrid_module = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        CancelAllPendingDebridLocked();
-    }
+    CancelAndJoinAllDebridJobs();
     m_features.Clear();
     if (m_watch_folder) {
         m_watch_folder->Stop();
@@ -517,48 +517,12 @@ Result<TaskModel> DownloadController::AddTask(TaskModel task, bool start_immedia
     }
 
     if (needs_debrid_resolve) {
-        const std::string res_tid = task.task_id;
-        const std::string raw_url = task.url;
-        const bool is_magnet = (raw_url.rfind("magnet:?", 0) == 0);
-        const bool auto_start = start_immediately;
-        const std::string prov = debrid_provider_name;
-        auto state_ptr = m_debrid_module ? m_debrid_module->SharedState() : nullptr;
-        auto cancel_ptr = std::make_shared<std::atomic<bool>>(false);
-        {
-            std::lock_guard<std::mutex> lk(m_mutex);
-            m_debrid_cancels[res_tid] = cancel_ptr;
-        }
-        std::thread([this, state_ptr, cancel_ptr, res_tid, raw_url, is_magnet, auto_start, prov]() {
-            Result<std::string> resolved = core::DebridFeatureModule::ResolveWithState(
-                state_ptr, raw_url, is_magnet, *cancel_ptr);
-            {
-                std::lock_guard<std::mutex> lk(m_mutex);
-                m_debrid_cancels.erase(res_tid);
-                if (m_stopping || m_deleted_tasks.count(res_tid) || cancel_ptr->load()) return;
-                auto it = m_tasks.find(res_tid);
-                if (it == m_tasks.end()) return;
-                TaskModel& t = it->second;
-                if (t.state != TaskState::kProbing) return; // User paused/canceled while resolving
-                if (resolved.ok() && resolved.value && !resolved.value->empty()) {
-                    t.page_url = raw_url;
-                    t.url = *resolved.value;
-                    t.task_type = TaskType::kHttpFile;
-                    t.state = auto_start ? TaskState::kQueued : TaskState::kPaused;
-                    t.status_detail = "Resolved via " + prov;
-                    t.error_code.clear();
-                    t.error_message.clear();
-                } else {
-                    t.state = TaskState::kFailed;
-                    t.error_code = resolved.error ? resolved.error->code : "ERR_DEBRID_RESOLVE";
-                    t.error_message = resolved.error ? resolved.error->message : "Debrid resolution failed";
-                    t.status_detail = t.error_message;
-                }
-                t.updated_at_ms = NowEpochMs();
-                (void)m_store.UpsertTask(t);
-                m_metadata_gen.fetch_add(1, std::memory_order_acq_rel);
-            }
-            m_cv.notify_all();
-        }).detach();
+        StartDebridResolveJob(
+            task.task_id,
+            task.url,
+            task.url.rfind("magnet:?", 0) == 0,
+            start_immediately,
+            debrid_provider_name);
     }
 
     // Wake the scheduler before optional diagnostic persistence. Startup
@@ -2300,10 +2264,7 @@ void DownloadController::SyncFeatureModulesFromSettings() {
 
     m_remote_module = nullptr;
     m_debrid_module = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        CancelAllPendingDebridLocked();
-    }
+    CancelAndJoinAllDebridJobs();
     m_features.Clear();
     m_features.Register(std::make_unique<core::SpecializedPacksFeatureModule>(fcfg.enable_specialized_packs));
     auto debrid_mod = std::make_unique<core::DebridFeatureModule>(fcfg.enable_debrid || m_settings.debrid_enabled);
@@ -2328,6 +2289,13 @@ void DownloadController::SyncFeatureModulesFromSettings() {
         *this, fcfg.cnl2_port, fcfg.enable_cnl2));
     if (auto feat_res = m_features.InitializeAll(); !feat_res.ok()) {
         RADIUM_LOG_WARN("Controller", "Feature module init warning: " + feat_res.error->message);
+    }
+    // Live torrent watch folder sync
+    if (m_settings.torrent_watch_enabled && !m_settings.torrent_watch_dir.empty()) {
+        ConfigureTorrentWatchFolder(PathSanitizer::Utf8ToPath(m_settings.torrent_watch_dir));
+    } else if (m_watch_folder) {
+        m_watch_folder->Stop();
+        m_watch_folder.reset();
     }
 }
 
@@ -2402,7 +2370,81 @@ Result<std::string> DownloadController::TestDebridConnection() {
         return Result<std::string>::Err("ERR_DEBRID_DISABLED", "Enable Debrid in Settings first.");
     }
     std::atomic<bool> cancel_flag{false};
-    return m_debrid_module->VerifyAccount(cancel_flag);
+    auto res = m_debrid_module->VerifyAccount(cancel_flag);
+    if (!res.ok()) {
+        return Result<std::string>::Err(
+            res.error ? res.error->code : "ERR_DEBRID_VERIFY",
+            res.error ? res.error->message : "Debrid verification failed");
+    }
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_last_debrid_status = *res.value;
+    }
+    (void)m_store.SetSetting("debrid_account_status", res.value->ToJson());
+    return Result<std::string>::Ok(res.value->FormatSummary());
+}
+
+std::optional<core::DebridAccountStatus> DownloadController::GetLastDebridAccountStatus() const {
+    std::lock_guard<std::mutex> lk(m_mutex);
+    return m_last_debrid_status;
+}
+
+Result<void> DownloadController::RetryDebridResolution(const std::string& task_id) {
+    std::string raw_url;
+    std::string prov;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (!m_debrid_module || !m_settings.debrid_enabled) {
+            return Result<void>::Err("ERR_DEBRID_DISABLED", "Debrid is disabled.");
+        }
+        auto it = m_tasks.find(task_id);
+        if (it == m_tasks.end()) {
+            return Result<void>::Err("ERR_NOT_FOUND", "Task not found.");
+        }
+        raw_url = it->second.page_url.empty() ? it->second.url : it->second.page_url;
+        if (!m_debrid_module->CanHandleUrl(raw_url)) {
+            return Result<void>::Err("ERR_DEBRID_UNSUPPORTED", "Task URL is not a supported Debrid hoster or magnet.");
+        }
+        prov = m_debrid_module->ProviderDisplayName();
+        it->second.state = TaskState::kProbing;
+        it->second.error_code.clear();
+        it->second.error_message.clear();
+        it->second.status_detail = "Resolving via " + prov + "...";
+        it->second.updated_at_ms = NowEpochMs();
+        (void)m_store.UpsertTask(it->second);
+        m_metadata_gen.fetch_add(1, std::memory_order_acq_rel);
+    }
+    StartDebridResolveJob(task_id, raw_url, raw_url.rfind("magnet:?", 0) == 0, /*auto_start=*/true, prov);
+    return Result<void>::Ok();
+}
+
+std::optional<std::string> DownloadController::FindWaitingTaskForClipboardUrl(
+    std::string_view clipboard_url) const {
+    std::lock_guard<std::mutex> lk(m_mutex);
+    if (!m_settings.clipboard_watch_relink) return std::nullopt;
+    for (const auto& [id, t] : m_tasks) {
+        if (!t.waits_for_address) continue;
+        if (brisk::relink::ClipboardUrlMatchesWaitingTask(clipboard_url, t.url, t.file_name)) {
+            return id;
+        }
+    }
+    return std::nullopt;
+}
+
+brisk::relink::IdentityCheckResult DownloadController::VerifyRelinkIdentity(
+    const std::string& task_id,
+    const brisk::relink::ResourceIdentity& candidate) const {
+    std::lock_guard<std::mutex> lk(m_mutex);
+    auto it = m_tasks.find(task_id);
+    if (it == m_tasks.end()) {
+        return brisk::relink::IdentityCheckResult{
+            brisk::relink::IdentityVerdict::kInsufficientMetadata, false, "Task not found."};
+    }
+    brisk::relink::ResourceIdentity orig;
+    orig.total_bytes = it->second.total_bytes;
+    orig.etag = it->second.etag;
+    orig.last_modified = it->second.last_modified;
+    return brisk::relink::CheckRelinkIdentity(orig, candidate);
 }
 
 void DownloadController::SetDebridMockResolver(
@@ -2413,25 +2455,101 @@ void DownloadController::SetDebridMockResolver(
 }
 
 void DownloadController::SetDebridMockAccountVerifier(
-    std::function<Result<std::string>(std::atomic<bool>&)> fn) {
+    std::function<Result<core::DebridAccountStatus>(std::atomic<bool>&)> fn) {
     if (m_debrid_module) {
         m_debrid_module->SetMockAccountVerifier(std::move(fn));
     }
 }
 
-void DownloadController::CancelPendingDebridLocked(const std::string& task_id) {
-    auto it = m_debrid_cancels.find(task_id);
-    if (it != m_debrid_cancels.end() && it->second) {
-        it->second->store(true, std::memory_order_release);
-        m_debrid_cancels.erase(it);
+void DownloadController::ReapCompletedDebridJobs() {
+    std::vector<DebridResolveJob> finished;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        for (auto it = m_debrid_jobs.begin(); it != m_debrid_jobs.end(); ) {
+            if (it->done && it->done->load(std::memory_order_acquire)) {
+                finished.push_back(std::move(*it));
+                it = m_debrid_jobs.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto& j : finished) {
+        if (j.thread.joinable()) j.thread.join();
     }
 }
 
-void DownloadController::CancelAllPendingDebridLocked() {
-    for (auto& [id, flag] : m_debrid_cancels) {
-        if (flag) flag->store(true, std::memory_order_release);
+void DownloadController::StartDebridResolveJob(
+    std::string task_id,
+    std::string raw_url,
+    bool is_magnet,
+    bool auto_start,
+    std::string prov) {
+    ReapCompletedDebridJobs();
+    auto state_ptr = m_debrid_module ? m_debrid_module->SharedState() : nullptr;
+    auto cancel_ptr = std::make_shared<std::atomic<bool>>(false);
+    auto done_ptr = std::make_shared<std::atomic<bool>>(false);
+    std::lock_guard<std::mutex> lk(m_mutex);
+    DebridResolveJob job;
+    job.task_id = task_id;
+    job.cancel_flag = cancel_ptr;
+    job.done = done_ptr;
+    job.thread = std::thread([this, state_ptr, cancel_ptr, done_ptr, task_id, raw_url, is_magnet, auto_start, prov]() {
+        Result<std::string> resolved = core::DebridFeatureModule::ResolveWithState(
+            state_ptr, raw_url, is_magnet, *cancel_ptr);
+        {
+            std::lock_guard<std::mutex> lk2(m_mutex);
+            if (!m_stopping && !m_deleted_tasks.count(task_id) && !cancel_ptr->load()) {
+                auto it = m_tasks.find(task_id);
+                if (it != m_tasks.end() && it->second.state == TaskState::kProbing) {
+                    TaskModel& t = it->second;
+                    if (resolved.ok() && resolved.value && !resolved.value->empty()) {
+                        t.page_url = raw_url;
+                        t.url = *resolved.value;
+                        t.task_type = TaskType::kHttpFile;
+                        t.state = auto_start ? TaskState::kQueued : TaskState::kPaused;
+                        t.status_detail = "Resolved via " + prov;
+                        t.error_code.clear();
+                        t.error_message.clear();
+                    } else {
+                        t.state = TaskState::kFailed;
+                        t.error_code = resolved.error ? resolved.error->code : "ERR_DEBRID_RESOLVE";
+                        t.error_message = resolved.error ? resolved.error->message : "Debrid resolution failed";
+                        t.status_detail = t.error_message;
+                    }
+                    t.updated_at_ms = NowEpochMs();
+                    (void)m_store.UpsertTask(t);
+                    m_metadata_gen.fetch_add(1, std::memory_order_acq_rel);
+                }
+            }
+        }
+        done_ptr->store(true, std::memory_order_release);
+        m_cv.notify_all();
+    });
+    m_debrid_jobs.push_back(std::move(job));
+}
+
+void DownloadController::CancelPendingDebridLocked(const std::string& task_id) {
+    for (auto& j : m_debrid_jobs) {
+        if (j.task_id == task_id && j.cancel_flag) {
+            j.cancel_flag->store(true, std::memory_order_release);
+        }
     }
-    m_debrid_cancels.clear();
+}
+
+void DownloadController::CancelAndJoinAllDebridJobs() {
+    std::vector<DebridResolveJob> jobs;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        for (auto& j : m_debrid_jobs) {
+            if (j.cancel_flag) j.cancel_flag->store(true, std::memory_order_release);
+        }
+        jobs = std::move(m_debrid_jobs);
+        m_debrid_jobs.clear();
+    }
+    for (auto& j : jobs) {
+        if (j.thread.joinable()) j.thread.join();
+    }
 }
 
 std::vector<brisk::grabber::GrabbedLink> DownloadController::ClassifyUrlsForGrabber(

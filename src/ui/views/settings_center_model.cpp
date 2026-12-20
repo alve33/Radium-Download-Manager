@@ -16,6 +16,7 @@
 #include "common/semver.hpp"
 #include "common/version.hpp"
 #include "core/extension_installer.hpp"
+#include "core/features/feature_modules.hpp"
 #include "core/update_manager.hpp"
 #include "platform/windows_integrations.hpp"
 #include "storage/import_export.hpp"
@@ -328,6 +329,37 @@ Result<void> DesktopView::SetDraftSettingByKey(std::string_view key, std::string
         if (parse_u64(value_str, v) && v <= 4) {
             m_draft_settings.debrid_provider = static_cast<int>(v);
         }
+    } else if (key == "clipboard_watch_relink") {
+        m_draft_settings.clipboard_watch_relink = parse_bool(value_str);
+    } else if (key == "auto_refresh_origin_url") {
+        m_draft_settings.auto_refresh_origin_url = parse_bool(value_str);
+    } else if (key == "torrent_watch_enabled") {
+        m_draft_settings.torrent_watch_enabled = parse_bool(value_str);
+    } else if (key == "torrent_watch_dir") {
+        m_draft_settings.torrent_watch_dir = std::string(value_str);
+    } else if (key == "torrent_max_seed_ratio_x100") {
+        uint64_t v = 0;
+        if (parse_u64(value_str, v)) {
+            m_draft_settings.torrent_max_seed_ratio_x100 = static_cast<uint32_t>(std::min<uint64_t>(v, 10000));
+        }
+    } else if (key == "torrent_max_seed_minutes") {
+        uint64_t v = 0;
+        if (parse_u64(value_str, v)) {
+            m_draft_settings.torrent_max_seed_minutes = static_cast<uint32_t>(std::min<uint64_t>(v, 525600));
+        }
+    } else if (key == "torrent_sequential_default") {
+        m_draft_settings.torrent_sequential_default = parse_bool(value_str);
+    } else if (key == "sponsorblock_mode") {
+        if (value_str != "off" && value_str != "mark" && value_str != "skip") {
+            return Result<void>::Err("ERR_SETTINGS_SPONSORBLOCK", "SponsorBlock mode must be off, mark, or skip.");
+        }
+        m_draft_settings.sponsorblock_mode = std::string(value_str);
+    } else if (key == "single_use_url_auto_detect") {
+        m_draft_settings.single_use_url_auto_detect = parse_bool(value_str);
+    } else if (key == "tail_race_enabled") {
+        m_draft_settings.tail_race_enabled = parse_bool(value_str);
+    } else if (key == "theme_preset") {
+        m_draft_settings.theme_preset = std::string(value_str);
     } else {
         return Result<void>::Err("ERR_SETTINGS_UNKNOWN_KEY", "Unknown setting key: " + std::string(key));
     }
@@ -458,6 +490,52 @@ Result<void> DesktopView::CycleOrToggleDraftSetting(std::string_view key) {
         m_draft_settings.debrid_enabled = !m_draft_settings.debrid_enabled;
     } else if (key == "debrid_provider") {
         m_draft_settings.debrid_provider = (m_draft_settings.debrid_provider + 1) % 5;
+    } else if (key == "clipboard_watch_relink") {
+        m_draft_settings.clipboard_watch_relink = !m_draft_settings.clipboard_watch_relink;
+    } else if (key == "auto_refresh_origin_url") {
+        m_draft_settings.auto_refresh_origin_url = !m_draft_settings.auto_refresh_origin_url;
+    } else if (key == "torrent_watch_enabled") {
+        m_draft_settings.torrent_watch_enabled = !m_draft_settings.torrent_watch_enabled;
+    } else if (key == "torrent_max_seed_ratio_x100") {
+        const uint32_t presets[] = {0, 50, 100, 150, 200, 300};
+        uint32_t next = 0;
+        for (size_t i = 0; i < 6; ++i) {
+            if (m_draft_settings.torrent_max_seed_ratio_x100 == presets[i]) {
+                next = presets[(i + 1) % 6];
+                break;
+            }
+        }
+        m_draft_settings.torrent_max_seed_ratio_x100 = next;
+    } else if (key == "torrent_max_seed_minutes") {
+        const uint32_t presets[] = {0, 30, 60, 120, 360, 1440};
+        uint32_t next = 0;
+        for (size_t i = 0; i < 6; ++i) {
+            if (m_draft_settings.torrent_max_seed_minutes == presets[i]) {
+                next = presets[(i + 1) % 6];
+                break;
+            }
+        }
+        m_draft_settings.torrent_max_seed_minutes = next;
+    } else if (key == "torrent_sequential_default") {
+        m_draft_settings.torrent_sequential_default = !m_draft_settings.torrent_sequential_default;
+    } else if (key == "sponsorblock_mode") {
+        if (m_draft_settings.sponsorblock_mode == "off") m_draft_settings.sponsorblock_mode = "mark";
+        else if (m_draft_settings.sponsorblock_mode == "mark") m_draft_settings.sponsorblock_mode = "skip";
+        else m_draft_settings.sponsorblock_mode = "off";
+    } else if (key == "single_use_url_auto_detect") {
+        m_draft_settings.single_use_url_auto_detect = !m_draft_settings.single_use_url_auto_detect;
+    } else if (key == "tail_race_enabled") {
+        m_draft_settings.tail_race_enabled = !m_draft_settings.tail_race_enabled;
+    } else if (key == "theme_preset") {
+        const auto& presets = themes::kThemePresets;
+        size_t idx = 0;
+        for (size_t i = 0; i < presets.size(); ++i) {
+            if (m_draft_settings.theme_preset == presets[i].id) {
+                idx = (i + 1) % presets.size();
+                break;
+            }
+        }
+        m_draft_settings.theme_preset = presets[idx].id;
     }
     m_settings_validation_key.clear();
     m_settings_validation_error.clear();
@@ -775,12 +853,86 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
         "Set the token:<secret> authentication key required for Aria2 JSON-RPC calls (DPAPI-protected at rest).",
         SettingControlType::kActionButton,
         s.aria2_rpc_secret.empty() ? "Set Secret" : "Update Secret", "", false, false);
+    std::string debrid_desc = "Verify your API key with the selected Debrid provider.";
+    if (auto last_ds = m_controller.GetLastDebridAccountStatus(); last_ds.has_value()) {
+        debrid_desc = "Last verified: " + last_ds->FormatSummary();
+    }
     add_item(
         "debrid_test_connection", SettingsCategory::kBrowserIntegration, "Debrid Provider",
         "Test Debrid Connection",
-        "Verify your API key with the selected Debrid provider.",
+        debrid_desc,
         SettingControlType::kActionButton,
         "Test Connection", "", false, false);
+    add_item(
+        "clipboard_watch_relink", SettingsCategory::kBrowserIntegration, "Expired-Link Recovery",
+        "Offer Clipboard Relink for Waiting Tasks",
+        "When a download waits for a refreshed link, offer to verify and reuse matching URLs copied to the clipboard.",
+        SettingControlType::kToggleSwitch,
+        s.clipboard_watch_relink ? "Enabled" : "Disabled", "Disabled",
+        s.clipboard_watch_relink, s.clipboard_watch_relink != saved.clipboard_watch_relink);
+    add_item(
+        "auto_refresh_origin_url", SettingsCategory::kBrowserIntegration, "Expired-Link Recovery",
+        "Auto-Refresh Expired Links from Origin",
+        "Attempt rate-limited origin-page refresh using captured browser context before waiting for a manual link.",
+        SettingControlType::kToggleSwitch,
+        s.auto_refresh_origin_url ? "Enabled" : "Disabled", "Enabled",
+        s.auto_refresh_origin_url, s.auto_refresh_origin_url != saved.auto_refresh_origin_url);
+    add_item(
+        "torrent_watch_enabled", SettingsCategory::kBrowserIntegration, "BitTorrent Policy",
+        "Enable Torrent Watch Folder",
+        "Auto-import .torrent files dropped into the configured watch folder.",
+        SettingControlType::kToggleSwitch,
+        s.torrent_watch_enabled ? "Enabled" : "Disabled", "Disabled",
+        s.torrent_watch_enabled, s.torrent_watch_enabled != saved.torrent_watch_enabled);
+    add_item(
+        "torrent_max_seed_ratio_x100", SettingsCategory::kBrowserIntegration, "BitTorrent Policy",
+        "Max Share Ratio (%)",
+        "Stop seeding after reaching this share ratio (0 = unlimited, 200 = 2.00x).",
+        SettingControlType::kNumericStepper,
+        s.torrent_max_seed_ratio_x100 == 0 ? "Unlimited" : (std::to_string(s.torrent_max_seed_ratio_x100) + "%"), "Unlimited",
+        false, s.torrent_max_seed_ratio_x100 != saved.torrent_max_seed_ratio_x100);
+    add_item(
+        "torrent_max_seed_minutes", SettingsCategory::kBrowserIntegration, "BitTorrent Policy",
+        "Max Seed Time (minutes)",
+        "Stop seeding after this duration (0 = unlimited).",
+        SettingControlType::kNumericStepper,
+        s.torrent_max_seed_minutes == 0 ? "Unlimited" : (std::to_string(s.torrent_max_seed_minutes) + " min"), "Unlimited",
+        false, s.torrent_max_seed_minutes != saved.torrent_max_seed_minutes);
+    add_item(
+        "torrent_sequential_default", SettingsCategory::kBrowserIntegration, "BitTorrent Policy",
+        "Default Sequential Torrent Mode",
+        "Download torrent pieces in order by default for streaming preview while downloading.",
+        SettingControlType::kToggleSwitch,
+        s.torrent_sequential_default ? "Enabled" : "Disabled", "Disabled",
+        s.torrent_sequential_default, s.torrent_sequential_default != saved.torrent_sequential_default);
+    add_item(
+        "sponsorblock_mode", SettingsCategory::kBrowserIntegration, "Video & Streams",
+        "SponsorBlock Segments",
+        "Handle sponsor segments on supported videos (off, mark as chapters, or skip during mux).",
+        SettingControlType::kDropdown,
+        s.sponsorblock_mode, "off",
+        false, s.sponsorblock_mode != saved.sponsorblock_mode);
+    add_item(
+        "single_use_url_auto_detect", SettingsCategory::kBrowserIntegration, "Connection Policy",
+        "Protect Single-Use Signed URLs",
+        "Skip probe/HEAD requests for URLs with known single-use signature parameters so links are not burned.",
+        SettingControlType::kToggleSwitch,
+        s.single_use_url_auto_detect ? "Enabled" : "Disabled", "Enabled",
+        s.single_use_url_auto_detect, s.single_use_url_auto_detect != saved.single_use_url_auto_detect);
+    add_item(
+        "tail_race_enabled", SettingsCategory::kBrowserIntegration, "Connection Policy",
+        "Budgeted Hedged Tail Racing",
+        "Allow a free worker to race the final stalled segment within a strict 2% / 4 MiB duplicate-byte budget.",
+        SettingControlType::kToggleSwitch,
+        s.tail_race_enabled ? "Enabled" : "Disabled", "Enabled",
+        s.tail_race_enabled, s.tail_race_enabled != saved.tail_race_enabled);
+    add_item(
+        "theme_preset", SettingsCategory::kGeneral, "Interface & Accessibility",
+        "Color Theme Preset",
+        "Cycle through the 10 curated WCAG-AA color presets (applies to window chrome and palette).",
+        SettingControlType::kDropdown,
+        s.theme_preset, "coral_dark",
+        false, s.theme_preset != saved.theme_preset);
     add_item(
         "clear_host_policies", SettingsCategory::kBrowserIntegration, "Connection Policy",
         "Clear Learned Host Limits",

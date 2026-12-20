@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ipc/ipc_server.hpp"
+#include "ipc/capture_protocol.hpp"
 #include "engine_stream/youtube_stream_prewarmer.hpp"
 #include "common/path_sanitizer.hpp"
 #include "common/version.hpp"
@@ -620,6 +621,8 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         res["sponsorBlock"] = true;
         res["sidxClipSlicing"] = true;
         res["localPartPreview"] = true;
+        res["captureProtocolV2"] = true;
+        res["captureDedupe"] = true;
         json::Array exts = {"zip", "rar", "7z", "iso", "exe", "msi", "mp4", "mkv", "webm", "mp3", "flac", "pdf", "tar", "gz", "bin"};
         res["interceptExtensions"] = std::move(exts);
         res["minCaptureSizeBytes"] = static_cast<int64_t>(s.min_capture_size_bytes);
@@ -642,6 +645,24 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
             res["accepted"] = false;
             res["reason"] = "BLOB_OR_DATA_URL_MUST_STAY_IN_BROWSER";
             return MakeRpcResult(id, std::move(res)).dump();
+        }
+        const auto cap_val = capture::ParseAndValidateCaptureRecord(params);
+        if (!cap_val.ok) {
+            json::Value res = json::Object{};
+            res["accepted"] = false;
+            res["reason"] = cap_val.error_code;
+            return MakeRpcResult(id, std::move(res)).dump();
+        }
+        static std::mutex s_dedupe_mu;
+        static capture::CaptureDeduplicator s_deduper;
+        if (!cap_val.record.capture_id.empty()) {
+            std::lock_guard<std::mutex> dlk(s_dedupe_mu);
+            if (!s_deduper.MarkIfNew(cap_val.record.capture_id)) {
+                json::Value res = json::Object{};
+                res["accepted"] = false;
+                res["reason"] = "DUPLICATE_CAPTURE_ID";
+                return MakeRpcResult(id, std::move(res)).dump();
+            }
         }
 
         TaskModel t;

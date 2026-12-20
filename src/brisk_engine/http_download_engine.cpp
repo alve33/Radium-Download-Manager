@@ -2,6 +2,7 @@
 #include "brisk_engine/http_download_engine.hpp"
 #include "brisk_engine/portable_part_handoff.hpp"
 #include "brisk_engine/range_repair.hpp"
+#include "brisk_engine/single_use_url.hpp"
 #include "brisk_engine/site_rule_engine.hpp"
 #include "brisk_engine/http_integrity_helpers.hpp"
 #include "brisk_engine/lightweight_thread.hpp"
@@ -385,6 +386,10 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         return false;
     };
 
+    const bool is_single_use_signed = IsLikelySingleUseSignedUrl(task.url);
+    if (is_single_use_signed) {
+        RADIUM_LOG_INFO("BriskEngine", "Detected single-use/signed URL; skipping speculative probe");
+    }
     std::map<std::string, std::string> req_headers;
     for (const auto& [k, v] : task.headers) {
         if (!IsSensitiveRuleHeader(k)) {
@@ -2264,26 +2269,33 @@ Result<size_t> HttpDownloadEngine::RepairDamagedZipRanges(
     const std::vector<std::pair<uint64_t, uint64_t>>& damaged_ranges) {
     std::vector<ByteRange> bad;
     bad.reserve(damaged_ranges.size());
-    for (const auto& [s, e] : damaged_ranges) bad.push_back(ByteRange{s, e});
+    for (const auto& [s, e] : damaged_ranges) {
+        bad.push_back(ByteRange{s, e});
+    }
     auto repair_segs_opt = BuildRepairSegments(total_bytes, bad);
-    auto segments = SegmentPlanner::SelectSegmentsForDamagedRanges(total_bytes, damaged_ranges);
-    if ((!repair_segs_opt.has_value() || repair_segs_opt->empty()) && segments.empty()) {
+    if (!repair_segs_opt.has_value() || repair_segs_opt->empty()) {
         return Result<size_t>::Ok(0);
     }
 
     std::fstream file(target_path, std::ios::binary | std::ios::in | std::ios::out);
     if (!file.is_open()) {
-        return Result<size_t>::Err("ERR_FILE_OPEN", "Failed to open target file for partial ZIP repair");
+        return Result<size_t>::Err("ERR_FILE_OPEN", "Failed to open target file for partial repair");
     }
 
     std::atomic<bool> cancel_flag{false};
     size_t repaired = 0;
-    for (const auto& seg : segments) {
+    for (const auto& rseg : *repair_segs_opt) {
+        // BuildRepairSegments marks intact regions with cursor == end; only fetch damaged ranges.
+        if (rseg.cursor >= rseg.end || rseg.end == 0) {
+            continue;
+        }
+        const uint64_t fetch_start = rseg.start;
+        const uint64_t fetch_end_inclusive = rseg.end - 1;
+        const uint64_t expected_len = (fetch_end_inclusive - fetch_start) + 1;
         std::vector<uint8_t> buf;
-        const uint64_t expected_len = (seg.end_offset - seg.start_offset) + 1;
         buf.reserve(static_cast<size_t>(std::min<uint64_t>(expected_len, 4ULL * 1024ULL * 1024ULL)));
         auto res = HttpClient::PerformGet(
-            url, {}, seg.start_offset, seg.end_offset, 15000, m_cfg.allow_loopback_redirect,
+            url, {}, fetch_start, fetch_end_inclusive, 15000, m_cfg.allow_loopback_redirect,
             cancel_flag,
             [](const HttpResponseMeta& meta) { return meta.status_code == 206; },
             [&](const uint8_t* data, size_t len) {
@@ -2294,10 +2306,10 @@ Result<size_t> HttpDownloadEngine::RepairDamagedZipRanges(
         if (!res.ok() || buf.size() != expected_len) {
             return Result<size_t>::Err(
                 "ERR_PARTIAL_REPAIR_FAILED",
-                "Failed to re-fetch damaged byte range [" + std::to_string(seg.start_offset) + "-" +
-                    std::to_string(seg.end_offset) + "]");
+                "Failed to re-fetch damaged byte range [" + std::to_string(fetch_start) + "-" +
+                    std::to_string(fetch_end_inclusive) + "]");
         }
-        file.seekp(static_cast<std::streamoff>(seg.start_offset), std::ios::beg);
+        file.seekp(static_cast<std::streamoff>(fetch_start), std::ios::beg);
         file.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
         if (!file.good()) {
             return Result<size_t>::Err("ERR_PARTIAL_REPAIR_IO", "Failed to write repaired byte range to disk");

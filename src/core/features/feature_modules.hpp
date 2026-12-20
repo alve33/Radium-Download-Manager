@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -139,6 +140,22 @@ private:
     std::atomic<bool> m_initialized{false};
 };
 
+struct DebridAccountStatus {
+    std::string provider;
+    std::string username;
+    bool premium{false};
+    int64_t premium_until_epoch_s{0};
+    std::string premium_until_text;
+    std::string quota_remaining_text;
+    int64_t verified_at_epoch_s{0};
+
+    std::string FormatSummary() const;
+    std::string ToJson() const;
+    static std::optional<DebridAccountStatus> FromJson(const std::string& json_str);
+};
+
+DebridAccountStatus ParseDebridAccountStatus(int provider_kind, const std::string& json_body, int64_t now_epoch_s);
+
 class DebridFeatureModule final : public application::IFeatureModule {
 public:
     explicit DebridFeatureModule(bool enabled) : m_enabled(enabled) {}
@@ -158,12 +175,12 @@ public:
     std::string ProviderDisplayName() const;
     bool HasApiToken() const noexcept;
     using MockResolver = std::function<Result<std::string>(const std::string& url, std::atomic<bool>& cancel_flag)>;
-    using MockAccountVerifier = std::function<Result<std::string>(std::atomic<bool>& cancel_flag)>;
+    using MockAccountVerifier = std::function<Result<DebridAccountStatus>(std::atomic<bool>& cancel_flag)>;
     void SetMockResolver(MockResolver fn);
     void SetMockAccountVerifier(MockAccountVerifier fn);
     Result<std::string> ResolveUrl(const std::string& url, std::atomic<bool>& cancel_flag) const;
     Result<std::string> ResolveMagnet(const std::string& magnet_url, std::atomic<bool>& cancel_flag) const;
-    Result<std::string> VerifyAccount(std::atomic<bool>& cancel_flag) const;
+    Result<DebridAccountStatus> VerifyAccount(std::atomic<bool>& cancel_flag) const;
 
     // Shared ownership state so async resolver workers never hold a raw module pointer.
     struct ResolverState {

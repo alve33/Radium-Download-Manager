@@ -26,6 +26,7 @@
 #include "core/features/feature_modules.hpp"
 #include "brisk_engine/http_download_engine.hpp"
 #include "brisk_engine/link_grabber.hpp"
+#include "brisk_engine/relink_identity.hpp"
 #include "common/types.hpp"
 #include "core/duplicate_detector.hpp"
 #include "crawler/site_grabber.hpp"
@@ -48,6 +49,7 @@ class TorrentWatchFolder;
 namespace radium::core {
 class RemoteControlFeatureModule;
 class DebridFeatureModule;
+struct DebridAccountStatus;
 }
 
 namespace radium {
@@ -435,8 +437,14 @@ public:
     Result<void> DeletePairedDeviceById(const std::string& device_id);
     bool ValidateRemoteToken(const std::string& token) const;
     Result<std::string> TestDebridConnection();
+    std::optional<core::DebridAccountStatus> GetLastDebridAccountStatus() const;
+    Result<void> RetryDebridResolution(const std::string& task_id);
+    std::optional<std::string> FindWaitingTaskForClipboardUrl(std::string_view clipboard_url) const;
+    brisk::relink::IdentityCheckResult VerifyRelinkIdentity(
+        const std::string& task_id,
+        const brisk::relink::ResourceIdentity& candidate) const;
     void SetDebridMockResolver(std::function<Result<std::string>(const std::string&, std::atomic<bool>&)> fn);
-    void SetDebridMockAccountVerifier(std::function<Result<std::string>(std::atomic<bool>&)> fn);
+    void SetDebridMockAccountVerifier(std::function<Result<core::DebridAccountStatus>(std::atomic<bool>&)> fn);
     static std::vector<brisk::grabber::GrabbedLink> ClassifyUrlsForGrabber(const std::string& text, size_t max_links = 5000);
 
 private:
@@ -526,9 +534,18 @@ private:
     application::FeatureRegistry m_features;
     core::RemoteControlFeatureModule* m_remote_module{nullptr};
     core::DebridFeatureModule* m_debrid_module{nullptr};
-    std::map<std::string, std::shared_ptr<std::atomic<bool>>> m_debrid_cancels;
+    struct DebridResolveJob {
+        std::string task_id;
+        std::shared_ptr<std::atomic<bool>> cancel_flag;
+        std::shared_ptr<std::atomic<bool>> done;
+        std::thread thread;
+    };
+    std::vector<DebridResolveJob> m_debrid_jobs;
+    std::optional<core::DebridAccountStatus> m_last_debrid_status;
+    void StartDebridResolveJob(std::string task_id, std::string raw_url, bool is_magnet, bool auto_start, std::string prov);
+    void ReapCompletedDebridJobs();
     void CancelPendingDebridLocked(const std::string& task_id);
-    void CancelAllPendingDebridLocked();
+    void CancelAndJoinAllDebridJobs();
     void SyncFeatureModulesFromSettings();
     std::unique_ptr<torrent::TorrentWatchFolder> m_watch_folder;
     std::unique_ptr<engine_stream::StreamPrefetchHttpServer> m_preview_server;

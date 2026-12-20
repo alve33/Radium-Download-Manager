@@ -322,6 +322,17 @@ struct AppSettings {
     bool debrid_enabled{false};
     int debrid_provider{0};
     std::string debrid_api_key_encrypted;
+    bool clipboard_watch_relink{false};
+    bool auto_refresh_origin_url{true};
+    bool torrent_watch_enabled{false};
+    std::string torrent_watch_dir;
+    uint32_t torrent_max_seed_ratio_x100{0}; // 0 = unlimited, 200 = 2.00 ratio
+    uint32_t torrent_max_seed_minutes{0};    // 0 = unlimited
+    bool torrent_sequential_default{false};
+    std::string sponsorblock_mode{"off"};    // "off", "mark", "skip"
+    bool single_use_url_auto_detect{true};
+    bool tail_race_enabled{true};
+    std::string theme_preset{"coral_dark"};
 
     bool operator==(const AppSettings& other) const {
         return theme == other.theme &&
@@ -376,7 +387,18 @@ struct AppSettings {
                cnl2_port == other.cnl2_port &&
                debrid_enabled == other.debrid_enabled &&
                debrid_provider == other.debrid_provider &&
-               debrid_api_key_encrypted == other.debrid_api_key_encrypted;
+               debrid_api_key_encrypted == other.debrid_api_key_encrypted &&
+               clipboard_watch_relink == other.clipboard_watch_relink &&
+               auto_refresh_origin_url == other.auto_refresh_origin_url &&
+               torrent_watch_enabled == other.torrent_watch_enabled &&
+               torrent_watch_dir == other.torrent_watch_dir &&
+               torrent_max_seed_ratio_x100 == other.torrent_max_seed_ratio_x100 &&
+               torrent_max_seed_minutes == other.torrent_max_seed_minutes &&
+               torrent_sequential_default == other.torrent_sequential_default &&
+               sponsorblock_mode == other.sponsorblock_mode &&
+               single_use_url_auto_detect == other.single_use_url_auto_detect &&
+               tail_race_enabled == other.tail_race_enabled &&
+               theme_preset == other.theme_preset;
     }
     bool operator!=(const AppSettings& other) const { return !(*this == other); }
 };

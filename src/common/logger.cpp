@@ -86,19 +86,19 @@ std::string Logger::RedactSensitiveData(std::string_view input) {
 
     // 1. Redact HTTP headers: Cookie, Set-Cookie, Authorization, Proxy-Authorization, X-Auth-Token, X-Api-Key, X-TeraBox-*
     static const std::regex kHeaderRegex(
-        R"(((?:Cookie|Set-Cookie|Authorization|Proxy-Authorization|X-Auth-Token|X-Api-Key|X-TeraBox-Cookie|X-TeraBox-Password)\s*:\s*)([^\r\n"]+))",
+        R"(((?:Cookie|Set-Cookie|Authorization|Proxy-Authorization|X-Auth-Token|X-Api-Key|X-Api-Token|X-TeraBox-Cookie|X-TeraBox-Password)\s*:\s*)([^\r\n"]+))",
         std::regex_constants::icase);
     out = std::regex_replace(out, kHeaderRegex, "$1[REDACTED]");
 
     // 2. Redact JSON fields: "Cookie": "...", "token": "...", "secret": "...", "Authorization": "..."
     static const std::regex kJsonCookieRegex(
-        R"re(("(?:cookie|set-cookie|authorization|proxy-authorization|token|access_token|refresh_token|authtoken|api_key|apikey|secret|password|ndus|bduss|bdclnd|randsk|jstoken|bdstoken)"\s*:\s*")([^"]*)("))re",
+        R"re(("(?:cookie|set-cookie|authorization|proxy-authorization|token|access_token|refresh_token|authtoken|api_key|apikey|client_secret|secret|password|ndus|bduss|bdclnd|randsk|jstoken|bdstoken)"\s*:\s*")([^"]*)("))re",
         std::regex_constants::icase);
     out = std::regex_replace(out, kJsonCookieRegex, "$1[REDACTED]$3");
 
-    // 3. Redact sensitive URL query string tokens
+    // 3. Redact sensitive URL query string tokens (incl. debrid apikey/api_key)
     static const std::regex kQueryTokenRegex(
-        R"(([?&](?:token|access_token|auth|key|sig|signature|hdnea|Policy|Signature|Key-Pair-Id|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|pwd|password|ndus|bduss|bdclnd|jsToken|bdstoken|randsk|sign)=)([^&\s"']+))",
+        R"(([?&](?:token|access_token|auth|key|apikey|api_key|access_key|client_secret|sig|signature|hdnea|Policy|Signature|Key-Pair-Id|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|pwd|password|ndus|bduss|bdclnd|jsToken|bdstoken|randsk|sign)=)([^&\s"']+))",
         std::regex_constants::icase);
     out = std::regex_replace(out, kQueryTokenRegex, "$1[REDACTED]");
 

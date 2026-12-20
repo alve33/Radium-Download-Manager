@@ -1018,6 +1018,10 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 if (tb.can_resume) AppendMenuW(hMenu, MF_STRING, IDM_CTX_RESUME, L"Resume Download");
                 if (tb.can_pause)  AppendMenuW(hMenu, MF_STRING, IDM_CTX_PAUSE, L"Pause Download");
                 if (tb.can_retry)  AppendMenuW(hMenu, MF_STRING, IDM_CTX_RETRY, L"Retry Download (F5)");
+            if (sel_task->state == TaskState::kFailed &&
+                (sel_task->error_code.rfind("ERR_DEBRID_", 0) == 0 || !sel_task->page_url.empty())) {
+                AppendMenuW(hMenu, MF_STRING, IDM_CTX_RETRY_DEBRID, L"Retry Debrid Resolution");
+            }
                 if (tb.can_cancel) AppendMenuW(hMenu, MF_STRING, IDM_CTX_CANCEL, L"Cancel Download");
             }
 

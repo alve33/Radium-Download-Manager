@@ -249,6 +249,17 @@ public:
         obj["debridEnabled"] = settings.debrid_enabled;
         obj["debridProvider"] = static_cast<int64_t>(settings.debrid_provider);
         obj["debridApiKeyEncrypted"] = settings.debrid_api_key_encrypted;
+        obj["clipboardWatchRelink"] = settings.clipboard_watch_relink;
+        obj["autoRefreshOriginUrl"] = settings.auto_refresh_origin_url;
+        obj["torrentWatchEnabled"] = settings.torrent_watch_enabled;
+        obj["torrentWatchDir"] = settings.torrent_watch_dir;
+        obj["torrentMaxSeedRatioX100"] = static_cast<int64_t>(settings.torrent_max_seed_ratio_x100);
+        obj["torrentMaxSeedMinutes"] = static_cast<int64_t>(settings.torrent_max_seed_minutes);
+        obj["torrentSequentialDefault"] = settings.torrent_sequential_default;
+        obj["sponsorblockMode"] = settings.sponsorblock_mode;
+        obj["singleUseUrlAutoDetect"] = settings.single_use_url_auto_detect;
+        obj["tailRaceEnabled"] = settings.tail_race_enabled;
+        obj["themePreset"] = settings.theme_preset;
         return obj.dump();
     }
 };
