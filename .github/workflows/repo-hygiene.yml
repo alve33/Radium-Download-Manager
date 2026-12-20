@@ -44,6 +44,12 @@ jobs:
           print("Binary and file-size hygiene check passed.")
           EOF
 
+      - name: Run blocking dead-code & wiring gate
+        run: python3 scripts/check_wiring.py
+
+      - name: Run blocking translation parity gate
+        run: python3 scripts/check_translations.py
+
       - name: Verify docs/INDEX.md links resolve
         run: |
           python3 - <<'EOF'

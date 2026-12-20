@@ -47,7 +47,6 @@
 #include <winreg.h>
 #include <uiautomation.h>
 
-#include "ui/dialogs/common_dialogs.hpp"
 #include "ui/application/win32_window_context.hpp"
 #include "ui/controls/custom_controls.hpp"
 #include "ui/rendering/icon_renderer.hpp"

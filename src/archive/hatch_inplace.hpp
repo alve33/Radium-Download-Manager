@@ -6,7 +6,6 @@
 #include <filesystem>
 #include <string>
 
-#include "archive/external_archive_extractor.hpp"
 #include "common/path_sanitizer.hpp"
 
 namespace radium::archive::hatch {

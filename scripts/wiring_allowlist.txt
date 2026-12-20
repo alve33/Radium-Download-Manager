@@ -1,23 +1,19 @@
-# Known pre-existing unwired / dead-but-included headers tracked for Phases 1-9.
-# Format: relative/path.hpp | YYYY-MM-DD | reason
-# Any header NOT listed here (or past its expiry date) FAILS CI in scripts/check_wiring.py.
+# Known pre-existing unwired / dead-but-included headers tracked for removal or wiring.
+# Strict 6-column format (ALL fields mandatory; enforced by scripts/check_wiring.py):
+#   relative/path.hpp | YYYY-MM-DD | owner | entry_point | proving_test | reason
+#
+# Reduced from 14 entries -> 5 entries during maintainability audit (2026-12-21):
+# - Deleted 2 zero-reference dead headers: sqlite_download_repository.hpp, common_dialogs.hpp
+# - Removed 7 false-positive regex exceptions (now verified directly by check_wiring.py)
 
-# Duplicate native torrent stack (tracked for removal/consolidation in Phase 6)
-src/engine_torrent/dht_client.hpp | 2027-02-01 | Phase 6 - duplicate native torrent stack beside libtorrent
-src/engine_torrent/piece_manager.hpp | 2027-02-01 | Phase 6 - duplicate native torrent stack beside libtorrent
-src/engine_torrent/torrent_rate_meter.hpp | 2027-02-01 | Phase 6 - duplicate native torrent stack beside libtorrent
-src/engine_torrent/tracker_client.hpp | 2027-02-01 | Phase 6 - duplicate native torrent stack beside libtorrent
+# Duplicate native torrent stack tested in unit_tests.cpp beside libtorrent (pending consolidation)
+src/engine_torrent/dht_client.hpp | 2027-02-01 | torrent-team | tests-only (unit_tests.cpp) | tests/cpp/unit_tests.cpp | Native DHT helper tested beside libtorrent
+src/engine_torrent/piece_manager.hpp | 2027-02-01 | torrent-team | tests-only (unit_tests.cpp) | tests/cpp/unit_tests.cpp | Native piece manager tested beside libtorrent
+src/engine_torrent/torrent_rate_meter.hpp | 2027-02-01 | torrent-team | tests-only (unit_tests.cpp) | tests/cpp/unit_tests.cpp | Native rate meter tested beside libtorrent
+src/engine_torrent/tracker_client.hpp | 2027-02-01 | torrent-team | tests-only (unit_tests.cpp) | tests/cpp/unit_tests.cpp | Native tracker client tested beside libtorrent
 
-# Compiled via CMake .cpp counterpart (direct header include check exception)
-src/remote/aria2_notify.hpp | 2027-02-01 | Phase 8 - aria2 RPC notification wiring
-src/ui/dialogs/common_dialogs.hpp | 2027-02-01 | Phase 9 - common dialog header consolidation
-src/infrastructure/sqlite_download_repository.hpp | 2027-02-01 | Phase 2 - repository interface consolidation
+# Compiled in radium_engines and unit-tested; not yet wired to live aria2 WebSocket event emitter
+src/remote/aria2_notify.hpp | 2027-02-01 | remote-team | tests-only (mdm_parity_tests.cpp) | tests/unit/mdm_parity_tests.cpp | Aria2 snapshot diff notifier pending WebSocket emitter wiring
 
-# Dead-but-included headers scheduled for Phases 1-9
-src/archive/external_archive_extractor.hpp | 2027-02-01 | Phase 9 - archive extractor UI wiring
-src/brisk_engine/mirror_selection_policy.hpp | 2027-02-01 | Phase 1 - mirror policy direct call-site cleanup
-src/brisk_engine/segment_planner.hpp | 2027-02-01 | Phase 1 - segment planner direct call-site cleanup
-src/brisk_engine/segment_scheduler.hpp | 2027-02-01 | Phase 1 - scheduler symbol check exception
-src/domain/errors.hpp | 2027-02-01 | Core error header used via transitive include
-src/engine_ftp/ftp_client.hpp | 2027-02-01 | Phase 1 - FTP client symbol check exception
-src/engine_stream/rtsp_mms_adapter.hpp | 2027-02-01 | Phase 5 - RTSP/MMS adapter symbol check exception
+# Compiled in radium_engines and unit-tested; not yet wired to desktop archive extraction UI
+src/archive/external_archive_extractor.hpp | 2027-02-01 | archive-team | tests-only (mdm_parity_tests.cpp, unit_tests.cpp) | tests/unit/mdm_parity_tests.cpp | Supervised 7-Zip extractor pending UI wiring
