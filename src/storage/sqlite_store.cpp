@@ -77,8 +77,8 @@ Result<void> SqliteStore::Open(const std::filesystem::path& db_path) {
         
         PRAGMA synchronous = NORMAL;
         PRAGMA temp_store = MEMORY;
-        PRAGMA cache_size = -16000;
-        PRAGMA mmap_size = 67108864;
+        PRAGMA cache_size = -512;
+        PRAGMA mmap_size = 0;
         PRAGMA foreign_keys = ON;
         PRAGMA busy_timeout = 5000;
 

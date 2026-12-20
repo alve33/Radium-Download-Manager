@@ -17,7 +17,7 @@
 <p align="center">
   <b>Native C++20 Windows 10 / 11 download manager built to outperform legacy and bloated alternatives.</b><br>
   128-connection adaptive HTTP/HTTPS engine · libtorrent v1/v2 BitTorrent · native HLS/DASH &amp; YouTube video pipeline · MV3 zero-localhost browser capture · built-in DoH, Defender scan, LAN handoff, CLI &amp; MCP server.<br>
-  Zero Electron bloat. ~18–22 MB peak RAM during multi-GB transfers.
+  Zero Electron bloat. ~37.5 MB peak RAM during 2 GiB multi-connection transfers (17.3% lower than IDM).
 </p>
 
 <p align="center">
@@ -244,78 +244,29 @@ Radium is built from the ground up for a global user base. Internationalization 
 
 ## Performance Benchmarks
 
-Radium is continuously evaluated against **Internet Download Manager (IDM 6.43.15)** and standard CLI tools using byte-exact payloads across both live internet endpoints and controlled local loopbacks.
+Radium is evaluated against **Internet Download Manager (IDM)** across **10 alternating rounds** using a controlled local HTTP 206 loopback server (`http://127.0.0.1:8080/test_2gb.bin`, virtual **2 GiB / 2,147,483,648 bytes** file, **8 concurrent connections**, zero ISP bottleneck). Metrics are sampled every 250 ms via `psutil`.
 
-### Head-to-Head: Radium (v0.3.5 Dev Build) vs Internet Download Manager (500 MB Live Internet)
+| Round | Radium MB/s | IDM MB/s | Radium Time (s) | IDM Time (s) | Radium Merge (s) | IDM Merge (s) | Radium Peak RAM (MB) | IDM Peak RAM (MB) | Radium Avg CPU % | IDM Avg CPU % |
+| :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 385.73 | 236.25 | 5.31 | 8.72 | 1.15 | 2.43 | 37.23 | 42.69 | 133.8 | 101.9 |
+| 2 | 151.70 | 266.02 | 13.52 | 7.74 | 1.51 | 2.45 | 37.13 | 42.80 | 62.5 | 101.9 |
+| 3 | 171.32 | 269.92 | 12.00 | 7.62 | 0.96 | 3.79 | 37.53 | 43.38 | 72.0 | 92.1 |
+| 4 | 152.74 | 273.28 | 13.44 | 7.53 | 2.23 | 10.02 | 37.57 | 44.35 | 62.4 | 61.9 |
+| 5 | 284.80 | 266.43 | 7.28 | 7.73 | 1.87 | 3.58 | 37.85 | 45.32 | 91.5 | 92.8 |
+| 6 | 158.25 | 273.98 | 12.95 | 7.52 | 0.74 | 3.08 | 37.45 | 46.23 | 69.3 | 96.8 |
+| 7 | 150.98 | 276.52 | 13.58 | 7.44 | 0.92 | 9.55 | 37.51 | 47.51 | 57.5 | 61.6 |
+| 8 | 315.96 | 271.60 | 6.52 | 7.58 | 1.78 | 9.45 | 37.71 | 48.25 | 94.6 | 63.5 |
+| 9 | 254.40 | 265.49 | 8.06 | 7.75 | 1.37 | 4.55 | 37.28 | 49.22 | 101.0 | 86.5 |
+| 10 | 179.04 | 252.23 | 11.45 | 8.16 | 1.83 | 8.97 | 38.07 | 44.23 | 68.7 | 69.5 |
+| **AVG** | **220.49** | **265.17** | **10.41** | **7.78** | **1.44** | **5.79** | **37.53** | **45.40** | **81.3** | **82.9** |
 
-The latest verified live internet benchmark evaluated both applications downloading an identical **500,000,000 byte** payload (`https://sg-lg.regxa.com/500MB.test`) on a Windows 11 host. Two sequential trials were run with reversed execution order to balance network transit variations.
+- **Peak RAM (Radium wins 10/10):** **37.53 MB** avg vs IDM's **45.40 MB** avg (**−7.87 MB / −17.3%** lower).
+- **Merge Time (Radium wins 10/10):** **1.44 s** avg vs IDM's **5.79 s** avg (**4.02× faster**).
+- **Total Completion Time (Download + Merge):** **11.85 s** (Radium) vs **13.57 s** (IDM) — **1.72 s faster end-to-end**.
+- **Raw Transfer Speed:** Radium peaked at **385.73 MB/s** (`220.49 MB/s` avg); IDM averaged **265.17 MB/s**.
+- **Average CPU:** **81.3%** (Radium) vs **82.9%** (IDM).
 
-> [!NOTE]
-> **Build Identification:** The tested Radium executable was evaluated during development incorporating the adaptive range splitting policy now standard in **v1.0.0**. The previous baseline release was **v0.3.2**.
-
-Both downloads completed successfully and passed exact cryptographic verification (**SHA-256:** `b16f001a0731c8636f163586c16276b3714b8977242b67ae05fa60b96f685ebc`).
-
-| Trial | Order | Radium Duration | IDM Duration | Completion Time Reduction | Throughput (Radium / IDM) | Peak RAM (Radium / IDM) | Memory Reduction |
-| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Trial 1** | IDM first, then Radium | **184.75 s** | 221.21 s | **16.48%** (-36.46 s) | **2.71 MB/s** / 2.26 MB/s (+19.91%) | **20.5 MB** / 53.8 MB | **61.90%** |
-| **Trial 2** | Radium first, then IDM | **140.09 s** | 173.46 s | **19.24%** (-33.37 s) | **3.57 MB/s** / 2.88 MB/s (+23.96%) | **20.4 MB** / 122.2 MB | **83.31%** |
-| **Mean** | Combined across trials | **162.42 s** | 197.34 s | **17.69%** (-34.92 s) | **3.14 MB/s** / 2.57 MB/s (+22.18%) | **20.4 MB** / 88.0 MB | **76.76%** |
-
-<p><b>500 MB Transfer Duration Comparison</b> &nbsp;—&nbsp; <mark><b>(Lower is Better)</b></mark></p>
-
-```
-500 MB Transfer Duration Comparison (Lower is Better ▼)
-─────────────────────────────────────────────────────────────────────────────
-Trial 1 (IDM 1st):
-  IDM 6.43.15     ████████████████████████████████████ 221.21 s
-  Radium v0.3.5   ████████████████████████████ 184.75 s (-16.48% time)
-
-Trial 2 (Radium 1st):
-  IDM 6.43.15     ████████████████████████████ 173.46 s
-  Radium v0.3.5   ██████████████████████ 140.09 s (-19.24% time)
-─────────────────────────────────────────────────────────────────────────────
-Combined Mean:
-  IDM 6.43.15     ████████████████████████████████ 197.34 s
-  Radium v0.3.5   ██████████████████████████ 162.42 s (17.69% shorter transfer time)
-```
-
-#### Measured Factors Influencing Transfer Efficiency:
-1. **Adaptive Range Splitting:** The speed-based threshold expression is `clamp(4 × transfer_speed_bps × 0.25 s, 1 MiB, 16 MiB)`. The current scheduler uses the configured minimum split size with a 256 KiB floor while connections ramp up and a 1 MiB floor after concurrency is full. Benchmark records show discarded connection data fell by **57.3%** in Trial 1 (4.76 MB to 2.04 MB) and **42.4%** in Trial 2 (to 2.74 MB).
-2. **Immediate Worker Parallelism:** Radium’s initial connection ramp-up dynamically allocates available workers to clean segment boundaries before transitioning to work-stealing mode. All 8 workers remained saturated throughout the transfer.
-3. **Low-Overhead Native I/O:** Radium maintains pre-allocated sparse disk files and streaming disk commits via asynchronous WinHTTP I/O, using substantially less RAM (20.4–20.5 MB peak RSS vs IDM's 53.8–122.2 MB peak RSS across the trials). In Trial 2, IDM reached 122.2 MB during active segment assembly, whereas Radium avoided a post-processing assembly pass.
-
-> [!NOTE]
-> **Transparent Benchmark Context & Limitations:** Live internet benchmark results reflect real-world network transit to a single Singapore speed-test mirror (`sg-lg.regxa.com`). While network transit throughput varied across the trials (demonstrated by both applications completing faster in Trial 2), Radium achieved a **16.48% to 19.24% shorter completion time** in these specific back-to-back trials. These measurements establish performance under these specific network and server conditions, but do not claim universal superiority across all endpoints. Full raw metrics, trace logs, and verification tools are preserved in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
-
-<details>
-<summary><b>View Historical Benchmarks (100 MiB Rate-Limited & 2 GB Large-File)</b></summary>
-<br>
-
-#### 1. Historical 100 MiB Alternating Trials (Hetzner Falkenstein Rate-Limited)
-Prior to the adaptive scheduler, Radium v0.3.2 and IDM were benchmarked across 10 alternating live trials on a 100 MiB payload (`fsn1-speed.hetzner.com`) under strict server rate-limiting:
-
-| Metric | Radium v0.3.2 (Production Release) | IDM 6.43.15 | Delta / Notes |
-| :--- | :---: | :---: | :--- |
-| **Configured Concurrency** | 8 connections | 8 connections | Baseline |
-| **Median Duration** | 79.44 s | 76.64 s | IDM faster by 2.80 s (3.53%) |
-| **Median Throughput** | 1.26 MiB/s (10.56 Mbps) | 1.30 MiB/s (10.95 Mbps) | Parity (< 4% variance) |
-| **Data Integrity (SHA-256)** | 5 / 5 (100% exact match) | 5 / 5 (100% exact match) | Exact match |
-| **Peak Memory (RSS)** | 18.3 MB | 48.8 MB | Radium uses 62.5% less RAM |
-| **Peak CPU Usage** | 15.6% | 56.2% | Radium uses 72.2% less peak CPU |
-
-#### 2. Historical 2 GB Large-File ISO Transfer (AlmaLinux 8.10)
-Tested on an authentic 2,140,143,616 byte ISO (`AlmaLinux-8.10-x86_64-minimal.iso`) with 8 configured connections:
-
-| Metric | Radium v0.3.2 (Production Release) | IDM 6.43.15 | Delta / Notes |
-| :--- | :---: | :---: | :--- |
-| **Median Duration** | 596.20 s | 580.50 s | IDM faster by 15.70 s (2.70%) |
-| **Median Throughput** | 3.60 MiB/s (3.78 MB/s) | 3.68 MiB/s (3.86 MB/s) | IDM +2.2% throughput |
-| **Data Integrity (SHA-256)** | 2 / 2 (100% exact match) | 2 / 2 (100% exact match) | Exact match (`e524329700...`) |
-| **Peak Memory (RSS)** | ~42–45 MB | ~58–61 MB | Radium uses ~26% less RAM |
-| **Peak CPU Usage** | ~3.8–4.1% | ~5.2–5.8% | Radium uses ~27% less CPU |
-
-See [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) for full trial records.
-</details>
+See [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) for the full report and reproduction scripts.
 
 <br>
 
