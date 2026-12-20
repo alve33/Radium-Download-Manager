@@ -3864,12 +3864,24 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
         std::map<std::string, YtTrackProgress> yt_tracks;
         std::string current_dest = "primary";
         std::string last_yt_err;
+        engine_stream::video_core::PlaylistOutcome playlist_outcome;
         bool recorded_first_byte_diag = false;
         radium::TransferSpeedMeter yt_speed_meter;
 
         auto parse_yt_line = [&](const std::string& line) {
             if (line.empty()) return;
             RADIUM_LOG_INFO("YtDlpWorker", line);
+            // Track playlist item progress for honest short-playlist reporting (V6)
+            if (line.find("Downloading item ") != std::string::npos) {
+                static const std::regex kPlaylistItemRe(R"(Downloading item\s+(\d+)\s+of\s+(\d+))");
+                std::smatch pm;
+                if (std::regex_search(line, pm, kPlaylistItemRe) && pm.size() >= 3) {
+                    const size_t idx = static_cast<size_t>(std::stoull(pm[1].str()));
+                    const size_t tot = static_cast<size_t>(std::stoull(pm[2].str()));
+                    playlist_outcome.total = std::max(playlist_outcome.total, tot);
+                    playlist_outcome.downloaded = std::max(playlist_outcome.downloaded, idx > 0 ? idx - 1 : 0);
+                }
+            }
             if (line.find("ERROR:") != std::string::npos ||
                 line.find("error:") != std::string::npos ||
                 (line.find("Sign in") != std::string::npos && line.find("bot") != std::string::npos) ||
@@ -3877,6 +3889,10 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                 line.find("Private video") != std::string::npos ||
                 line.find("unavailable") != std::string::npos) {
                 last_yt_err = line;
+                if (playlist_outcome.total > 0 &&
+                    (line.find("unavailable") != std::string::npos || line.find("Private video") != std::string::npos)) {
+                    ++playlist_outcome.unavailable;
+                }
             } else if (last_yt_err.empty() && line.find("WARNING:") != std::string::npos) {
                 last_yt_err = line;
             }
@@ -4471,6 +4487,12 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
             task.status_detail = actual_resolution.empty()
                 ? "Completed"
                 : "Completed (" + actual_resolution + ")";
+            if (playlist_outcome.total > 1) {
+                if (playlist_outcome.downloaded + playlist_outcome.unavailable < playlist_outcome.total) {
+                    playlist_outcome.downloaded = playlist_outcome.total - playlist_outcome.unavailable;
+                }
+                task.status_detail = engine_stream::video_core::FormatPlaylistSummary(playlist_outcome);
+            }
             task.completed_at_ms = NowEpochMs();
             task.error_code.clear();
             task.error_message.clear();

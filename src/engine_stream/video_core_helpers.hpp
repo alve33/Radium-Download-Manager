@@ -84,6 +84,73 @@ inline ToolVerifyResult VerifyPinnedToolBinary(
         "Helper binary SHA-256 verified."};
 }
 
+struct ManagedToolStatus {
+    std::string tool_name;
+    std::filesystem::path resolved_path;
+    bool present{false};
+    bool has_pinned_hash{false};
+    ToolVerifyStatus verify_status{ToolVerifyStatus::kMissing};
+    std::string sha256_prefix;
+    std::string detail;
+};
+
+// Restores `<dest>.old-1` backup created during atomic update if a new binary fails verification.
+inline bool RollbackToolBinary(const std::filesystem::path& dest, std::string& err_out) {
+#ifdef _WIN32
+    std::error_code ec;
+    std::filesystem::path backup = dest;
+    backup += ".old-1";
+    if (!std::filesystem::exists(backup, ec)) {
+        err_out = "No previous verified backup found: " + backup.string();
+        return false;
+    }
+    if (MoveFileExW(backup.wstring().c_str(), dest.wstring().c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return true;
+    }
+    err_out = "Rollback failed (Win32 error=" + std::to_string(GetLastError()) + ")";
+    return false;
+#else
+    (void)dest;
+    err_out = "Windows only";
+    return false;
+#endif
+}
+
+inline ManagedToolStatus InspectManagedTool(
+    std::string_view tool_name,
+    const std::filesystem::path& binary_path,
+    bool allow_unpinned_local = true) {
+    ManagedToolStatus st;
+    st.tool_name = std::string(tool_name);
+    st.resolved_path = binary_path;
+    std::error_code ec;
+    st.present = !binary_path.empty() && std::filesystem::exists(binary_path, ec) &&
+                 std::filesystem::is_regular_file(binary_path, ec);
+    if (!st.present) {
+        st.verify_status = ToolVerifyStatus::kMissing;
+        st.detail = "Not installed";
+        return st;
+    }
+    std::string expected_sha256;
+    std::filesystem::path sidecar = binary_path;
+    sidecar += ".sha256";
+    if (std::filesystem::exists(sidecar, ec)) {
+        std::ifstream ifs(sidecar, std::ios::binary);
+        if (ifs) {
+            std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            expected_sha256 = managed_tools::ParseSingleChecksum(txt);
+        }
+    }
+    st.has_pinned_hash = !expected_sha256.empty();
+    auto vr = VerifyPinnedToolBinary(binary_path, expected_sha256,
+                                     allow_unpinned_local && !st.has_pinned_hash);
+    st.verify_status = vr.status;
+    st.sha256_prefix = vr.actual_sha256.size() >= 12 ? vr.actual_sha256.substr(0, 12) : vr.actual_sha256;
+    st.detail = vr.message;
+    return st;
+}
+
 // ---------------------------------------------------------------------------
 // 2d. Subtitle Sidecar Naming & Track Filtering
 // ---------------------------------------------------------------------------

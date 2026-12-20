@@ -347,7 +347,9 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     ctx->quality_choices.push_back({"480p", "480p SD", "480p", 480, -1, false, "480p", "best", "", "", false, "mp4"});
                     ctx->quality_choices.push_back({"360p", "360p Standard", "360p", 360, -1, false, "360p", "best", "", "", false, "mp4"});
                     ctx->quality_choices.push_back({"144p", "144p Compact", "144p", 144, -1, false, "144p", "best", "", "", false, "mp4"});
+                    ctx->quality_choices.push_back({"worst", "Worst / Smallest Size", "Worst", 0, -1, false, "worst", "worst", "", "", false, "mp4"});
                     ctx->quality_choices.push_back({"audio", "Audio Only (M4A)", "Audio", 0, -1, false, "audio", "best", "", "", true, "m4a"});
+                    ctx->quality_choices.push_back({"subtitles", "Subtitles Only (SRT / VTT)", "Subtitles", 0, -1, false, "subtitles", "none", "", "", false, "srt"});
                 } else {
                     ctx->quality_choices.push_back({"original", "Original / Direct File (Server Default)", "", 0, ctx->initial_file_size, false, "best", "best", "", "", false, ""});
                 }

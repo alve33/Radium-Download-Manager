@@ -49,6 +49,7 @@
 #include <uiautomation.h>
 
 #include "archive/zip_preview.hpp"
+#include "engine_stream/video_core_helpers.hpp"
 #include "ui/application/context_menu_handler.hpp"
 #include "ui/application/win32_window_context.hpp"
 #include "ui/controls/custom_controls.hpp"
@@ -688,6 +689,179 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                         }
                     }
                 }
+            } else if (cmd == IDM_CTX_SUBTITLES_ONLY) {
+                if (has_sel) {
+                    TaskModel sub_task;
+                    sub_task.url = sel_task->page_url.empty() ? sel_task->url : sel_task->page_url;
+                    sub_task.page_url = sel_task->page_url;
+                    sub_task.save_dir = sel_task->save_dir;
+                    sub_task.file_name = sel_task->file_name + ".subtitles.srt";
+                    sub_task.task_type = sel_task->task_type;
+                    sub_task.headers = sel_task->headers;
+                    sub_task.auth_headers = sel_task->auth_headers;
+                    sub_task.stream_options.embed_subtitles = true;
+                    sub_task.stream_options.subtitle_filter = "all";
+                    sub_task.stream_options.video_filter = "subtitles";
+                    sub_task.stream_options.audio_filter = "none";
+                    auto sr = ctx->controller->AddTask(std::move(sub_task), true);
+                    if (sr.ok()) {
+                        ctx->view->SetFeedbackMessage("Queued subtitles-only download");
+                    } else {
+                        MessageBoxW(hwnd, Utf8ToW(sr.error ? sr.error->message : "Failed to queue subtitles").c_str(),
+                                    L"Subtitles Download Error", MB_OK | MB_ICONWARNING);
+                    }
+                }
+            } else if (cmd == IDM_CTX_HELPER_TOOLS) {
+                const auto exe_dir = PathSanitizer::GetExecutableDir();
+                auto fmt_status = [](const engine_stream::video_core::ManagedToolStatus& st) -> std::wstring {
+                    std::wstring s = Utf8ToW(st.tool_name) + L": ";
+                    if (!st.present) return s + L"Not installed\n";
+                    if (st.verify_status == engine_stream::video_core::ToolVerifyStatus::kHashMismatch) {
+                        return s + L"TAMPERED / HASH MISMATCH (blocked)\n  Path: " + st.resolved_path.wstring() + L"\n";
+                    }
+                    s += st.has_pinned_hash ? L"SHA-256 Verified" : L"Present (unpinned local)";
+                    if (!st.sha256_prefix.empty()) s += L" [" + Utf8ToW(st.sha256_prefix) + L"...]";
+                    return s + L"\n  Path: " + st.resolved_path.wstring() + L"\n";
+                };
+                std::wstring report;
+                for (const char* tool : {"yt-dlp", "ffmpeg", "gallery-dl"}) {
+                    const auto path = PathSanitizer::FindWorkerBinary(tool, exe_dir);
+                    report += fmt_status(engine_stream::video_core::InspectManagedTool(tool, path, true)) + L"\n";
+                }
+                MessageBoxW(hwnd, report.c_str(), L"Managed Helper Tools Status", MB_OK | MB_ICONINFORMATION);
+            } else if (cmd == IDM_CTX_LINK_GRABBER) {
+                struct GrabberDlgState {
+                    DownloadController* controller{nullptr};
+                    HWND hInput{nullptr};
+                    HWND hList{nullptr};
+                    std::vector<brisk::grabber::GrabbedLink> links;
+                    bool accepted{false};
+                    bool done{false};
+                };
+                auto wnd_proc = [](HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+                    auto* st = reinterpret_cast<GrabberDlgState*>(GetWindowLongPtrW(hDlg, GWLP_USERDATA));
+                    if (msg == WM_CREATE) {
+                        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+                        st = reinterpret_cast<GrabberDlgState*>(cs->lpCreateParams);
+                        SetWindowLongPtrW(hDlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+                        st->hInput = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL,
+                            12, 12, 560, 96, hDlg, reinterpret_cast<HMENU>(101), nullptr, nullptr);
+                        CreateWindowExW(0, L"BUTTON", L"Classify Links",
+                            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                            12, 116, 120, 28, hDlg, reinterpret_cast<HMENU>(102), nullptr, nullptr);
+                        CreateWindowExW(0, L"BUTTON", L"Select All",
+                            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                            140, 116, 90, 28, hDlg, reinterpret_cast<HMENU>(103), nullptr, nullptr);
+                        CreateWindowExW(0, L"BUTTON", L"Select None",
+                            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                            238, 116, 96, 28, hDlg, reinterpret_cast<HMENU>(104), nullptr, nullptr);
+                        st->hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                            WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL,
+                            12, 152, 560, 210, hDlg, reinterpret_cast<HMENU>(105), nullptr, nullptr);
+                        ListView_SetExtendedListViewStyle(st->hList, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT);
+                        LVCOLUMNW col{};
+                        col.mask = LVCF_TEXT | LVCF_WIDTH;
+                        col.cx = 420;
+                        col.pszText = const_cast<LPWSTR>(L"URL");
+                        ListView_InsertColumn(st->hList, 0, &col);
+                        col.cx = 120;
+                        col.pszText = const_cast<LPWSTR>(L"Type");
+                        ListView_InsertColumn(st->hList, 1, &col);
+                        CreateWindowExW(0, L"BUTTON", L"Add Selected",
+                            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                            376, 372, 106, 30, hDlg, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+                        CreateWindowExW(0, L"BUTTON", L"Cancel",
+                            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                            490, 372, 82, 30, hDlg, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+                        return 0;
+                    }
+                    if (!st) return DefWindowProcW(hDlg, msg, wParam, lParam);
+                    if (msg == WM_COMMAND) {
+                        const int id = LOWORD(wParam);
+                        if (id == 102) {
+                            const int len = GetWindowTextLengthW(st->hInput);
+                            std::wstring txt(static_cast<size_t>(std::max(0, len) + 1), L'\0');
+                            GetWindowTextW(st->hInput, txt.data(), len + 1);
+                            txt.resize(static_cast<size_t>(std::max(0, len)));
+                            st->links = DownloadController::ClassifyUrlsForGrabber(WToUtf8(txt));
+                            ListView_DeleteAllItems(st->hList);
+                            for (size_t i = 0; i < st->links.size(); ++i) {
+                                const auto& lk = st->links[i];
+                                std::wstring uw = Utf8ToW(lk.normalized_url.empty() ? lk.raw_url : lk.normalized_url);
+                                LVITEMW lvi{};
+                                lvi.mask = LVIF_TEXT;
+                                lvi.iItem = static_cast<int>(i);
+                                lvi.pszText = uw.data();
+                                ListView_InsertItem(st->hList, &lvi);
+                                std::wstring kw = Utf8ToW(brisk::grabber::CategoryName(lk.category));
+                                ListView_SetItemText(st->hList, static_cast<int>(i), 1, kw.data());
+                                ListView_SetCheckState(st->hList, static_cast<int>(i), TRUE);
+                            }
+                            return 0;
+                        }
+                        if (id == 103 || id == 104) {
+                            const BOOL chk = (id == 103) ? TRUE : FALSE;
+                            for (int i = 0; i < ListView_GetItemCount(st->hList); ++i) {
+                                ListView_SetCheckState(st->hList, i, chk);
+                            }
+                            return 0;
+                        }
+                        if (id == IDOK) {
+                            int added = 0;
+                            for (size_t i = 0; i < st->links.size(); ++i) {
+                                if (ListView_GetCheckState(st->hList, static_cast<int>(i))) {
+                                    const auto& lk = st->links[i];
+                                    TaskModel t;
+                                    t.url = lk.normalized_url.empty() ? lk.raw_url : lk.normalized_url;
+                                    if (st->controller->AddTask(std::move(t), true).ok()) ++added;
+                                }
+                            }
+                            st->accepted = (added > 0);
+                            st->done = true;
+                            DestroyWindow(hDlg);
+                            return 0;
+                        }
+                        if (id == IDCANCEL) {
+                            st->done = true;
+                            DestroyWindow(hDlg);
+                            return 0;
+                        }
+                    } else if (msg == WM_CLOSE) {
+                        st->done = true;
+                        DestroyWindow(hDlg);
+                        return 0;
+                    }
+                    return DefWindowProcW(hDlg, msg, wParam, lParam);
+                };
+                static bool grabber_cls_registered = false;
+                const wchar_t* cls_name = L"RadiumLinkGrabberDlg";
+                if (!grabber_cls_registered) {
+                    WNDCLASSW wc{};
+                    wc.lpfnWndProc = wnd_proc;
+                    wc.hInstance = GetModuleHandleW(nullptr);
+                    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+                    wc.lpszClassName = cls_name;
+                    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+                    RegisterClassW(&wc);
+                    grabber_cls_registered = true;
+                }
+                GrabberDlgState st;
+                st.controller = ctx->controller;
+                HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, cls_name, L"Radium Link Grabber",
+                    WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                    220, 160, 600, 450, hwnd, nullptr, GetModuleHandleW(nullptr), &st);
+                if (hDlg) {
+                    EnableWindow(hwnd, FALSE);
+                    MSG m{};
+                    while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
+                        TranslateMessage(&m);
+                        DispatchMessageW(&m);
+                    }
+                    EnableWindow(hwnd, TRUE);
+                    SetForegroundWindow(hwnd);
+                    if (st.accepted) ctx->view->SetFeedbackMessage("Added selected Link Grabber URLs to queue");
+                }
             } else if (cmd == IDM_CTX_SETTINGS) ctx->view->OpenSettingsCenter(SettingsCategory::kGeneral);
             else if (cmd == IDM_CTX_BROWSER_STAT) ctx->view->OpenSettingsCenter(SettingsCategory::kBrowserIntegration);
             else if (cmd == IDM_CTX_STARTUP_LOG) ShowStartupLogDialogWin32(hwnd, *ctx->controller, ctx->view->GetPalette());
@@ -698,6 +872,7 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
 void ShowGlobalToolsMenuWin32(HWND hwnd, Win32WindowContext* ctx, POINT screen_pt) {
     if (!ctx || !ctx->view) return;
     HMENU hMenu = CreatePopupMenu();
+    AppendMenuW(hMenu, MF_STRING, IDM_CTX_LINK_GRABBER, L"Link Grabber (Classify && Queue)...");
     AppendMenuW(hMenu, MF_STRING, IDM_CTX_SITE_GRABBER, L"Site Grabber && Link Crawler...");
     AppendMenuW(hMenu, MF_STRING, IDM_CTX_BATCH_URL, L"Add Batch URL Template ([01-10], {a,b})...");
     AppendMenuW(hMenu, MF_STRING, IDM_CTX_QUEUE_MANAGER, L"Multi-Queue && Schedule Manager...");
@@ -718,6 +893,7 @@ void ShowGlobalToolsMenuWin32(HWND hwnd, Win32WindowContext* ctx, POINT screen_p
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hTorrentTools), L"Torrent Tools");
 
     HMENU hDiag = CreatePopupMenu();
+    AppendMenuW(hDiag, MF_STRING, IDM_CTX_HELPER_TOOLS, L"Managed Helper Tools Status (yt-dlp / ffmpeg)...");
     AppendMenuW(hDiag, MF_STRING, IDM_CTX_BROWSER_STAT, L"Browser Integration Diagnostics...");
     if (security::IsCurrentUserLocalAdmin()) {
         AppendMenuW(hDiag, MF_STRING, IDM_CTX_STARTUP_LOG, L"Download Startup Log (Admin)...");
