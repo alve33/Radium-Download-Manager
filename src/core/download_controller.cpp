@@ -2452,6 +2452,13 @@ brisk::relink::IdentityCheckResult DownloadController::VerifyRelinkIdentity(
     orig.total_bytes = it->second.total_bytes;
     orig.etag = it->second.etag;
     orig.last_modified = it->second.last_modified;
+    if (!it->second.part_path.empty()) {
+        orig.sample_range_sha256 = brisk::relink::ComputeSampledRangeHashes(
+            std::filesystem::path(it->second.part_path), 4096);
+    } else if (!it->second.save_dir.empty() && !it->second.file_name.empty()) {
+        orig.sample_range_sha256 = brisk::relink::ComputeSampledRangeHashes(
+            std::filesystem::path(it->second.save_dir) / (it->second.file_name + "." + it->second.task_id + ".part"), 4096);
+    }
     return brisk::relink::CheckRelinkIdentity(orig, candidate);
 }
 
@@ -2630,6 +2637,51 @@ Result<size_t> DownloadController::VerifyAndRepairTask(
     brisk::EngineConfig ecfg = BuildHttpEngineConfig(t, m_cfg.stall_timeout_ms, m_cfg.min_split_bytes);
     brisk::HttpDownloadEngine engine(ecfg);
     return engine.RepairDamagedZipRanges(t.url, target, t.total_bytes, damaged_ranges);
+}
+
+Result<size_t> DownloadController::AutoVerifyAndRepairTask(
+    const std::string& task_id,
+    const std::vector<std::string>& expected_block_sha256s,
+    uint64_t block_size,
+    std::atomic<bool>& cancel_flag,
+    uint64_t& bytes_repaired_out) {
+    bytes_repaired_out = 0;
+    TaskModel t;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        auto it = m_tasks.find(task_id);
+        if (it == m_tasks.end()) {
+            return Result<size_t>::Err("ERR_NOT_FOUND", "Task not found");
+        }
+        t = it->second;
+        it->second.status_detail = "Verifying & repairing damaged ranges...";
+        m_metadata_gen.fetch_add(1, std::memory_order_acq_rel);
+    }
+    if (t.url.empty() || t.total_bytes == 0) {
+        return Result<size_t>::Err("ERR_REPAIR_INVALID", "Task lacks URL or total size");
+    }
+    const std::filesystem::path target = std::filesystem::path(t.save_dir) / t.file_name;
+    brisk::EngineConfig ecfg = BuildHttpEngineConfig(t, m_cfg.stall_timeout_ms, m_cfg.min_split_bytes);
+    brisk::HttpDownloadEngine engine(ecfg);
+    auto res = engine.VerifyAndAutoRepairByBlockHashes(
+        t.url, target, t.total_bytes, expected_block_sha256s, block_size, cancel_flag, bytes_repaired_out);
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (auto it = m_tasks.find(task_id); it != m_tasks.end()) {
+            if (res.ok() && res.value) {
+                it->second.status_detail = (*res.value == 0)
+                    ? "Verified OK (0 damaged blocks)"
+                    : ("Repaired " + std::to_string(*res.value) + " block(s), " +
+                       std::to_string(bytes_repaired_out) + " bytes");
+            } else {
+                it->second.status_detail = "Verify/repair failed: " + (res.error ? res.error->message : "unknown");
+            }
+            it->second.updated_at_ms = NowEpochMs();
+            (void)m_store.UpsertTask(it->second);
+            m_metadata_gen.fetch_add(1, std::memory_order_acq_rel);
+        }
+    }
+    return res;
 }
 
 void DownloadController::SetDebridMockResolver(

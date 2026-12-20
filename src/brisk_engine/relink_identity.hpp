@@ -3,9 +3,19 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+#endif
 
 namespace radium::brisk::relink {
 
@@ -88,6 +98,75 @@ inline IdentityCheckResult CheckRelinkIdentity(
     }
 
     return IdentityCheckResult{IdentityVerdict::kMatch, true, "Identity verified; safe to resume."};
+}
+
+// Computes SHA-256 hashes of up to 3 sampled byte ranges (start, middle, end) from an existing
+// partial or completed file on disk for strong relink identity verification (A2).
+inline std::vector<std::string> ComputeSampledRangeHashes(
+    const std::filesystem::path& file_path,
+    uint64_t sample_len = 4096) {
+    std::vector<std::string> hashes;
+#ifdef _WIN32
+    std::error_code ec;
+    if (file_path.empty() || !std::filesystem::exists(file_path, ec) || sample_len == 0) {
+        return hashes;
+    }
+    const uint64_t fsz = std::filesystem::file_size(file_path, ec);
+    if (ec || fsz == 0) return hashes;
+
+    std::vector<std::pair<uint64_t, uint64_t>> offsets;
+    const uint64_t len0 = std::min<uint64_t>(sample_len, fsz);
+    offsets.push_back({0, len0});
+    if (fsz >= sample_len * 3) {
+        offsets.push_back({(fsz / 2) - (sample_len / 2), sample_len});
+        offsets.push_back({fsz - sample_len, sample_len});
+    } else if (fsz > sample_len) {
+        offsets.push_back({fsz - std::min<uint64_t>(sample_len, fsz - sample_len),
+                           std::min<uint64_t>(sample_len, fsz - sample_len)});
+    }
+
+    std::ifstream ifs(file_path, std::ios::binary);
+    if (!ifs.is_open()) return hashes;
+
+    auto sha256_bytes = [](const char* data, size_t n) -> std::string {
+        BCRYPT_ALG_HANDLE hAlg = nullptr;
+        BCRYPT_HASH_HANDLE hHash = nullptr;
+        if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) return {};
+        if (BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0) != 0) {
+            BCryptCloseAlgorithmProvider(hAlg, 0);
+            return {};
+        }
+        unsigned char digest[32]{};
+        const bool ok =
+            BCryptHashData(hHash, reinterpret_cast<PUCHAR>(const_cast<char*>(data)),
+                           static_cast<ULONG>(n), 0) == 0 &&
+            BCryptFinishHash(hHash, digest, sizeof(digest), 0) == 0;
+        BCryptDestroyHash(hHash);
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+        if (!ok) return {};
+        std::ostringstream oss;
+        for (unsigned char b : digest) {
+            oss << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(b);
+        }
+        return oss.str();
+    };
+
+    std::vector<char> buf;
+    for (const auto& [off, len] : offsets) {
+        buf.resize(static_cast<size_t>(len));
+        ifs.clear();
+        ifs.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+        ifs.read(buf.data(), static_cast<std::streamsize>(len));
+        if (static_cast<uint64_t>(ifs.gcount()) != len) break;
+        std::string h = sha256_bytes(buf.data(), buf.size());
+        if (h.empty()) break;
+        hashes.push_back(std::move(h));
+    }
+#else
+    (void)file_path;
+    (void)sample_len;
+#endif
+    return hashes;
 }
 
 // Heuristic check for whether a clipboard URL plausibly matches a waiting expired task.

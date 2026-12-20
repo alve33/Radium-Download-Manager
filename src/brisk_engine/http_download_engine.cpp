@@ -2321,6 +2321,88 @@ Result<size_t> HttpDownloadEngine::RepairDamagedZipRanges(
     return Result<size_t>::Ok(repaired);
 }
 
+Result<size_t> HttpDownloadEngine::VerifyAndAutoRepairByBlockHashes(
+    const std::string& url,
+    const std::filesystem::path& target_path,
+    uint64_t total_bytes,
+    const std::vector<std::string>& expected_block_sha256s,
+    uint64_t block_size,
+    std::atomic<bool>& cancel_flag,
+    uint64_t& bytes_repaired_out) {
+    bytes_repaired_out = 0;
+    if (expected_block_sha256s.empty() || block_size == 0 || total_bytes == 0) {
+        return Result<size_t>::Err("ERR_REPAIR_INVALID", "Missing block hashes, block size, or total file size.");
+    }
+    std::ifstream ifs(target_path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return Result<size_t>::Err("ERR_FILE_OPEN", "Failed to open target file for integrity scan.");
+    }
+
+    std::vector<std::pair<uint64_t, uint64_t>> damaged_ranges;
+    std::vector<size_t> damaged_indices;
+    std::vector<uint8_t> buf;
+    for (size_t i = 0; i < expected_block_sha256s.size(); ++i) {
+        if (cancel_flag.load(std::memory_order_acquire)) {
+            return Result<size_t>::Err("ERR_CANCELED", "Verify and repair canceled.");
+        }
+        const uint64_t start = static_cast<uint64_t>(i) * block_size;
+        if (start >= total_bytes) break;
+        const uint64_t end = std::min<uint64_t>(start + block_size, total_bytes);
+        const size_t len = static_cast<size_t>(end - start);
+        buf.resize(len);
+        ifs.clear();
+        ifs.seekg(static_cast<std::streamoff>(start), std::ios::beg);
+        ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(len));
+        const bool read_ok = (static_cast<size_t>(ifs.gcount()) == len);
+        const std::string actual = read_ok
+            ? CryptoUtils::ComputeBufferSha256Hex(std::string_view(reinterpret_cast<const char*>(buf.data()), buf.size()))
+            : "";
+        if (!read_ok || actual != expected_block_sha256s[i]) {
+            damaged_ranges.push_back({start, end});
+            damaged_indices.push_back(i);
+            bytes_repaired_out += (end - start);
+        }
+    }
+    ifs.close();
+
+    if (damaged_ranges.empty()) {
+        return Result<size_t>::Ok(0);
+    }
+    if (cancel_flag.load(std::memory_order_acquire)) {
+        bytes_repaired_out = 0;
+        return Result<size_t>::Err("ERR_CANCELED", "Verify and repair canceled before range fetch.");
+    }
+
+    auto rep = RepairDamagedZipRanges(url, target_path, total_bytes, damaged_ranges);
+    if (!rep.ok()) {
+        bytes_repaired_out = 0;
+        return rep;
+    }
+
+    // Re-verify every repaired block hash on disk before declaring success.
+    std::ifstream vifs(target_path, std::ios::binary);
+    if (!vifs.is_open()) {
+        bytes_repaired_out = 0;
+        return Result<size_t>::Err("ERR_FILE_OPEN", "Failed to re-open target file for post-repair verification.");
+    }
+    for (size_t idx : damaged_indices) {
+        const uint64_t start = static_cast<uint64_t>(idx) * block_size;
+        const uint64_t end = std::min<uint64_t>(start + block_size, total_bytes);
+        const size_t len = static_cast<size_t>(end - start);
+        buf.resize(len);
+        vifs.clear();
+        vifs.seekg(static_cast<std::streamoff>(start), std::ios::beg);
+        vifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(len));
+        if (static_cast<size_t>(vifs.gcount()) != len ||
+            CryptoUtils::ComputeBufferSha256Hex(std::string_view(reinterpret_cast<const char*>(buf.data()), buf.size())) != expected_block_sha256s[idx]) {
+            bytes_repaired_out = 0;
+            return Result<size_t>::Err("ERR_REPAIR_VERIFY_FAILED",
+                "Post-repair hash verification failed at block " + std::to_string(idx));
+        }
+    }
+    return Result<size_t>::Ok(damaged_indices.size());
+}
+
 Result<application::DownloadMetadata> HttpDownloadEngineAdapter::Inspect(
     const application::DownloadRequest& request) {
     if (m_cfg.single_use_url_auto_detect && IsLikelySingleUseSignedUrl(request.url)) {

@@ -173,6 +173,17 @@ public:
         uint64_t total_bytes,
         const std::vector<std::pair<uint64_t, uint64_t>>& damaged_ranges);
 
+    // Automatic block-hash scan -> find damaged ranges without user input -> re-download only those
+    // -> splice -> re-verify every repaired block on disk (A1).
+    Result<size_t> VerifyAndAutoRepairByBlockHashes(
+        const std::string& url,
+        const std::filesystem::path& target_path,
+        uint64_t total_bytes,
+        const std::vector<std::string>& expected_block_sha256s,
+        uint64_t block_size,
+        std::atomic<bool>& cancel_flag,
+        uint64_t& bytes_repaired_out);
+
 private:
     EngineConfig m_cfg;
 };

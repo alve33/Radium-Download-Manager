@@ -12208,6 +12208,184 @@ int main(int argc, char** argv) {
         return true;
     });
 
+    run(115, "TestSectionAResumeAutoRepairSampledIdentityAndCrashConsistency", []() -> bool {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_section_a_resume_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+
+        // A1: Automatic block-hash verify & repair with 3 corrupted blocks (NO manual ranges typed)
+#ifdef _WIN32
+        {
+            constexpr uint64_t kBlockSize = 4096;
+            constexpr size_t kNumBlocks = 8;
+            constexpr uint64_t kTotalSize = kBlockSize * kNumBlocks;
+            std::vector<uint8_t> good(kTotalSize);
+            for (uint64_t i = 0; i < kTotalSize; ++i) {
+                good[static_cast<size_t>(i)] = static_cast<uint8_t>((i * 53u + 7u) & 0xFFu);
+            }
+            std::vector<std::string> expected_hashes;
+            for (size_t b = 0; b < kNumBlocks; ++b) {
+                expected_hashes.push_back(radium::CryptoUtils::ComputeBufferSha256Hex(
+                    std::string_view(reinterpret_cast<const char*>(good.data() + b * kBlockSize), kBlockSize)));
+            }
+
+            const std::filesystem::path target = tmp_dir / "auto_repair.bin";
+            std::filesystem::remove(target, ec);
+
+            SOCKET listen_sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (listen_sock == INVALID_SOCKET) { std::filesystem::remove_all(tmp_dir, ec); return false; }
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            if (::bind(listen_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+                ::listen(listen_sock, 8) != 0) {
+                ::closesocket(listen_sock);
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            int alen = sizeof(addr);
+            ::getsockname(listen_sock, reinterpret_cast<sockaddr*>(&addr), &alen);
+            const int port = ntohs(addr.sin_port);
+
+            std::atomic<bool> stop_srv{false};
+            std::vector<std::pair<uint64_t, uint64_t>> fetched;
+            std::mutex fmu;
+            std::thread srv([&]() {
+                while (!stop_srv.load(std::memory_order_acquire)) {
+                    fd_set fds;
+                    FD_ZERO(&fds);
+                    FD_SET(listen_sock, &fds);
+                    timeval tv{0, 100000};
+                    if (::select(0, &fds, nullptr, nullptr, &tv) <= 0) continue;
+                    SOCKET cli = ::accept(listen_sock, nullptr, nullptr);
+                    if (cli == INVALID_SOCKET) continue;
+                    char rbuf[2048]{};
+                    int n = ::recv(cli, rbuf, sizeof(rbuf) - 1, 0);
+                    if (n > 0) {
+                        std::string req(rbuf, static_cast<size_t>(n));
+                        auto rpos = req.find("Range: bytes=");
+                        if (rpos == std::string::npos) rpos = req.find("range: bytes=");
+                        if (rpos != std::string::npos) {
+                            auto dash = req.find('-', rpos + 13);
+                            auto crlf = req.find("\r\n", rpos + 13);
+                            if (dash != std::string::npos && crlf != std::string::npos && dash < crlf) {
+                                uint64_t s = std::stoull(req.substr(rpos + 13, dash - (rpos + 13)));
+                                uint64_t e = std::stoull(req.substr(dash + 1, crlf - (dash + 1)));
+                                {
+                                    std::lock_guard<std::mutex> lk(fmu);
+                                    fetched.push_back({s, e});
+                                }
+                                uint64_t len = (e >= s && e < kTotalSize) ? (e - s + 1) : 0;
+                                std::string hdr =
+                                    "HTTP/1.1 206 Partial Content\r\n"
+                                    "Content-Range: bytes " + std::to_string(s) + "-" + std::to_string(e) + "/" + std::to_string(kTotalSize) + "\r\n"
+                                    "Content-Length: " + std::to_string(len) + "\r\nConnection: close\r\n\r\n";
+                                ::send(cli, hdr.data(), static_cast<int>(hdr.size()), 0);
+                                if (len > 0) {
+                                    ::send(cli, reinterpret_cast<const char*>(good.data() + s), static_cast<int>(len), 0);
+                                }
+                            }
+                        }
+                    }
+                    ::closesocket(cli);
+                }
+            });
+
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir;
+            cfg.temp_root_dir = tmp_dir / "temp";
+            cfg.allow_loopback = true;
+            radium::DownloadController ctrl(cfg);
+            if (!ctrl.Initialize().ok()) {
+                std::cout << "  [115] ctrl.Initialize failed\n";
+                stop_srv.store(true); srv.join(); ::closesocket(listen_sock);
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            radium::TaskModel tm;
+            tm.url = "http://127.0.0.1:" + std::to_string(port) + "/auto_repair.bin";
+            tm.save_dir = tmp_dir.string();
+            tm.file_name = "auto_repair.bin";
+            tm.total_bytes = kTotalSize;
+            tm.part_path = target.string();
+            tm.conflict_policy = radium::ConflictPolicy::kOverwrite;
+            auto ar = ctrl.AddTask(tm, false);
+            if (!ar.ok() || !ar.value) {
+                ctrl.Shutdown(); stop_srv.store(true); srv.join(); ::closesocket(listen_sock);
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            const std::string tid = ar.value->task_id;
+            tm.task_id = tid;
+            ctrl.UpdateTask(tm);
+
+            {
+                std::vector<uint8_t> bad = good;
+                bad[static_cast<size_t>(1 * kBlockSize + 10)] ^= 0xFFu;
+                bad[static_cast<size_t>(4 * kBlockSize + 200)] ^= 0xAAu;
+                bad[static_cast<size_t>(6 * kBlockSize + 512)] ^= 0x55u;
+                std::ofstream ofs(target, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char*>(bad.data()), static_cast<std::streamsize>(bad.size()));
+            }
+
+            std::atomic<bool> cancel_flag{false};
+            uint64_t bytes_rep = 0;
+            auto rep = ctrl.AutoVerifyAndRepairTask(tid, expected_hashes, kBlockSize, cancel_flag, bytes_rep);
+            stop_srv.store(true);
+            srv.join();
+            ::closesocket(listen_sock);
+
+            // Must repair exactly 3 blocks, fetch ONLY 3 ranges, and be byte-identical
+            if (!rep.ok() || !rep.value || *rep.value != 3 || bytes_rep != 3 * kBlockSize || fetched.size() != 3) {
+                ctrl.Shutdown(); std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            std::vector<uint8_t> restored(kTotalSize);
+            std::ifstream ifs(target, std::ios::binary);
+            ifs.read(reinterpret_cast<char*>(restored.data()), static_cast<std::streamsize>(kTotalSize));
+            if (restored != good) {
+                ctrl.Shutdown(); std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+
+            // A2: Sampled range hash verification against partial file on disk blocks mismatch
+            auto good_samples = radium::brisk::relink::ComputeSampledRangeHashes(target, kBlockSize);
+            if (good_samples.size() != 3) {
+                ctrl.Shutdown(); std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            radium::brisk::relink::ResourceIdentity ok_cand{kTotalSize, "", "", good_samples};
+            if (!ctrl.VerifyRelinkIdentity(tid, ok_cand).safe_to_resume) {
+                ctrl.Shutdown(); std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            auto bad_samples = good_samples;
+            bad_samples[1][0] = (bad_samples[1][0] == '0') ? '1' : '0';
+            radium::brisk::relink::ResourceIdentity bad_cand{kTotalSize, "", "", bad_samples};
+            if (ctrl.VerifyRelinkIdentity(tid, bad_cand).verdict !=
+                radium::brisk::relink::IdentityVerdict::kSampleHashMismatch) {
+                ctrl.Shutdown(); std::filesystem::remove_all(tmp_dir, ec); return false;
+            }
+            ctrl.Shutdown();
+        }
+#endif
+
+        // A3: Corrupt/truncated .radpart.json manifest fails closed without crashing
+        {
+            const std::filesystem::path bad_manifest = tmp_dir / "corrupt.part.radpart.json";
+            {
+                std::ofstream ofs(bad_manifest, std::ios::binary | std::ios::trunc);
+                ofs << "{\"url\":\"https://example.com/a.bin\",\"segments\":[{\"start\":0";
+            }
+            auto loaded = radium::brisk::handoff::LoadManifestFile(bad_manifest);
+            if (loaded.has_value()) {
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+        }
+        std::filesystem::remove_all(tmp_dir, ec);
+        return true;
+    });
+
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;
 }

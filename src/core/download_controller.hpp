@@ -449,6 +449,12 @@ public:
     Result<size_t> VerifyAndRepairTask(
         const std::string& task_id,
         const std::vector<std::pair<uint64_t, uint64_t>>& damaged_ranges);
+    Result<size_t> AutoVerifyAndRepairTask(
+        const std::string& task_id,
+        const std::vector<std::string>& expected_block_sha256s,
+        uint64_t block_size,
+        std::atomic<bool>& cancel_flag,
+        uint64_t& bytes_repaired_out);
     void SetDebridMockResolver(std::function<Result<std::string>(const std::string&, std::atomic<bool>&)> fn);
     void SetDebridMockAccountVerifier(std::function<Result<core::DebridAccountStatus>(std::atomic<bool>&)> fn);
     static std::vector<brisk::grabber::GrabbedLink> ClassifyUrlsForGrabber(const std::string& text, size_t max_links = 5000);

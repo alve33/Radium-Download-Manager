@@ -178,7 +178,12 @@ inline std::string SerializeManifest(const PortablePartManifest& m) {
 }
 
 inline std::optional<PortablePartManifest> DeserializeManifest(const std::string& json_text) {
-    json::Value root = json::Parse(json_text);
+    json::Value root;
+    try {
+        root = json::Parse(json_text);
+    } catch (...) {
+        return std::nullopt;
+    }
     if (!root.is_object()) return std::nullopt;
     const int ver = static_cast<int>(root["schemaVersion"].as_int64(0));
     if (ver != kRadPartSchemaVersion) return std::nullopt;
