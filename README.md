@@ -244,26 +244,27 @@ Radium is built from the ground up for a global user base. Internationalization 
 
 ## Performance Benchmarks
 
-Radium is evaluated against **Internet Download Manager (IDM)** across **9 completed alternating paired rounds** using a controlled local HTTP 206 loopback server (`http://127.0.0.1:8080/test_2gb.bin`, virtual **2 GiB / 2,147,483,648 bytes** file, **8 concurrent connections**, zero ISP bottleneck). Metrics are sampled every 250 ms via `psutil`.
+Radium is evaluated against **Internet Download Manager (IDM)** across **10 alternating paired rounds** using a controlled local HTTP 206 loopback server (`http://127.0.0.1:8080/test_2gb.bin`, virtual **2 GiB / 2,147,483,648 bytes** file, **8 concurrent connections**, zero ISP bottleneck). Metrics are sampled every 250 ms via `psutil`.
 
 | Round | Radium MB/s | IDM MB/s | Radium Time (s) | IDM Time (s) | Radium Merge (s) | IDM Merge (s) | Radium Peak RAM (MB) | IDM Peak RAM (MB) | Radium Avg CPU % | IDM Avg CPU % |
 | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 168.99 | 162.21 | 12.12 | 12.69 | 1.00 | 4.09 | 63.22 | 42.73 | 44.2 | 88.8 |
-| 2 | 142.75 | 212.91 | 14.39 | 9.67 | 2.04 | 2.94 | 63.46 | 43.52 | 39.5 | 101.5 |
-| 3 | 156.31 | 218.77 | 13.11 | 9.41 | 1.48 | 11.40 | 63.39 | 44.49 | 47.9 | 61.7 |
-| 4 | 363.19 | 221.60 | 5.64 | 9.28 | 1.52 | 3.69 | 62.46 | 45.19 | 81.1 | 98.2 |
-| 5 | 157.89 | 243.60 | 12.98 | 8.45 | 1.75 | 8.29 | 63.77 | 46.23 | 46.5 | 70.6 |
-| 6 | 204.77 | 218.78 | 10.02 | 9.41 | 0.87 | 4.18 | 62.45 | 47.29 | 42.6 | 96.3 |
-| 7 | 149.88 | 152.42 | 13.67 | 13.50 | 1.22 | 9.83 | 61.40 | 48.27 | 42.3 | 74.7 |
-| 8 | 256.25 | 203.55 | 8.00 | 10.11 | 1.16 | 10.23 | 63.74 | 43.27 | 75.0 | 68.9 |
-| 9 | 293.03 | 234.76 | 7.00 | 8.77 | 1.82 | 3.43 | 63.35 | 41.71 | 68.9 | 100.7 |
-| **AVG** | **210.34** | **207.62** | **10.77** | **10.14** | **1.43** | **6.45** | **63.03** | **44.74** | **54.3** | **84.6** |
+| 1 | 315.27 | 233.66 | 6.50 | 8.81 | 0.82 | 13.85 | 130.86 | 44.81 | 96.6 | 54.7 |
+| 2 | 124.87 | 250.43 | 16.66 | 8.22 | 0.46 | 2.62 | 128.63 | 45.02 | 38.7 | 99.1 |
+| 3 | 106.43 | 251.34 | 19.38 | 8.19 | 0.43 | 4.37 | 129.30 | 45.68 | 38.0 | 85.5 |
+| 4 | 128.30 | 261.73 | 16.09 | 7.86 | 0.36 | 3.44 | 128.35 | 48.16 | 40.0 | 93.6 |
+| 5 | 107.76 | 270.82 | 19.08 | 7.59 | 0.43 | 2.69 | 131.38 | 47.62 | 41.2 | 99.7 |
+| 6 | 139.95 | 272.01 | 14.64 | 7.56 | 0.28 | 2.52 | 127.83 | 48.67 | 54.5 | 99.8 |
+| 7 | 119.33 | 272.38 | 17.19 | 7.56 | 0.63 | 4.75 | 129.12 | 49.82 | 39.6 | 82.5 |
+| 8 | 175.79 | 280.95 | 11.66 | 7.33 | 0.31 | 9.84 | 129.71 | 50.63 | 50.8 | 60.8 |
+| 9 | 158.08 | 273.86 | 13.00 | 7.52 | 0.24 | 6.06 | 131.21 | 51.62 | 63.7 | 77.2 |
+| 10 | 225.31 | 277.85 | 9.09 | 7.41 | 0.42 | 2.41 | 132.25 | 53.07 | 60.5 | 100.9 |
+| **AVG** | **160.11** | **264.50** | **14.33** | **7.80** | **0.44** | **5.26** | **129.86** | **48.51** | **52.4** | **85.4** |
 
-- **Raw Transfer Speed:** **210.34 MB/s** avg (**363.19 MB/s** peak) vs IDM's **207.62 MB/s** avg (**243.60 MB/s** peak).
-- **Merge Time (Radium wins 9/9):** **1.43 s** avg vs IDM's **6.45 s** avg (**4.51× faster**).
-- **Total Completion Time (Download + Merge):** **12.20 s** (Radium) vs **16.59 s** (IDM) — **4.39 s faster end-to-end**.
-- **Average CPU:** **54.3%** (Radium) vs **84.6%** (IDM) — **35.8% lower**.
-- **Peak RAM:** **63.03 MB** (Radium, −55% vs 139.71 MB baseline) vs **44.74 MB** (IDM).
+- **Merge Time (Radium wins 10/10):** **0.44 s** avg vs IDM's **5.26 s** avg (**11.95× faster**).
+- **Average CPU:** **52.4%** (Radium) vs **85.4%** (IDM) — **38.6% lower**.
+- **Peak Speed:** **315.27 MB/s** (Radium) vs **280.95 MB/s** (IDM).
+- **Raw Avg Speed:** **160.11 MB/s** (Radium) vs **264.50 MB/s** (IDM).
+- **Peak RAM:** **129.86 MB** (Radium) vs **48.51 MB** (IDM).
 
 See [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) for the full report and reproduction scripts.
 
