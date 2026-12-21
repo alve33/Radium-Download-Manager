@@ -134,6 +134,9 @@ async function refreshNativeCaptureSettings(force = false) {
       if (settings && typeof settings.captureEnabled === "boolean") {
         G.enableCapture = settings.captureEnabled;
       }
+      if (settings && Array.isArray(settings.pausedSites) && typeof RadiumSitePause !== "undefined") {
+        RadiumSitePause.syncFromApp(settings.pausedSites).catch(() => {});
+      }
       captureSettingsUpdatedAt = Date.now();
     })
     .catch(() => {})

@@ -626,6 +626,16 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         json::Array exts = {"zip", "rar", "7z", "iso", "exe", "msi", "mp4", "mkv", "webm", "mp3", "flac", "pdf", "tar", "gz", "bin"};
         res["interceptExtensions"] = std::move(exts);
         res["minCaptureSizeBytes"] = static_cast<int64_t>(s.min_capture_size_bytes);
+        json::Array paused_sites;
+        for (const auto& [host, cat] : s.site_rules) {
+            std::string lower_cat = cat;
+            std::transform(lower_cat.begin(), lower_cat.end(), lower_cat.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lower_cat == "pause" || lower_cat == "paused" || lower_cat == "ignore" || lower_cat == "skip") {
+                paused_sites.push_back(host);
+            }
+        }
+        res["pausedSites"] = std::move(paused_sites);
         res["serverEpochMs"] = static_cast<int64_t>(NowEpochMs());
         return MakeRpcResult(id, std::move(res)).dump();
     }
