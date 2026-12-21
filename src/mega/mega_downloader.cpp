@@ -159,32 +159,56 @@ MegaResult<MegaDownloadOutcome> MegaDownloader::Download(
     }
 
     auto info = *probe_res.value;
-    if (!options.target_file_name.empty() && info.files.size() > 1) {
-        std::string target_sanitized = MegaNodeResolver::SanitizeSegment(options.target_file_name);
+    if ((!options.target_node_handle.empty() || !options.target_file_name.empty()) && info.files.size() > 1) {
+        const std::string target_sanitized = MegaNodeResolver::SanitizeSegment(options.target_file_name);
+        bool matched_target = false;
+        size_t name_match_count = 0;
+        const MegaNode* name_match_ptr = nullptr;
+        const MegaNode* chosen_ptr = nullptr;
         for (const auto& f : info.files) {
-            if (f.name == options.target_file_name || f.name == target_sanitized) {
-                MegaNode chosen = f;
-                if (chosen.download_url.empty()) {
-                    auto dl_info = api.GetFolderFileDownloadInfo(parsed.handle, chosen.handle, cancel_flag);
-                    if (!dl_info.ok()) {
-                        return MegaResult<MegaDownloadOutcome>::Err(
-                            dl_info.error->code, dl_info.error->message,
-                            dl_info.error->api_code, dl_info.error->http_status, dl_info.error->retryable);
-                    }
-                    if (!dl_info.value->contains("g")) {
-                        return MegaResult<MegaDownloadOutcome>::Err("ERR_MEGA_INVALID_RESPONSE", "Missing download URL for selected folder file");
-                    }
-                    chosen.download_url = (*dl_info.value)["g"].as_string();
-                }
-                info.link_type = MegaLinkType::kFile;
-                info.root_name = chosen.name;
-                info.total_size = chosen.size;
-                info.file_count = 1;
-                info.files.clear();
-                info.files.push_back(std::move(chosen));
+            if (!options.target_node_handle.empty() && f.handle == options.target_node_handle) {
+                chosen_ptr = &f;
                 break;
             }
+            if (!options.target_file_name.empty() && f.relative_path == options.target_file_name) {
+                chosen_ptr = &f;
+                break;
+            }
+            if (!options.target_file_name.empty() &&
+                (f.name == options.target_file_name || f.name == target_sanitized)) {
+                ++name_match_count;
+                name_match_ptr = &f;
+            }
         }
+        if (!chosen_ptr && name_match_count == 1) {
+            chosen_ptr = name_match_ptr;
+        }
+        if (!chosen_ptr) {
+            return MegaResult<MegaDownloadOutcome>::Err(
+                "ERR_MEGA_TARGET_NOT_FOUND",
+                "Selected file was not found (or filename is ambiguous) inside MEGA folder; refusing to download entire folder.");
+        }
+        MegaNode chosen = *chosen_ptr;
+        if (chosen.download_url.empty()) {
+            auto dl_info = api.GetFolderFileDownloadInfo(parsed.handle, chosen.handle, cancel_flag);
+            if (!dl_info.ok()) {
+                return MegaResult<MegaDownloadOutcome>::Err(
+                    dl_info.error->code, dl_info.error->message,
+                    dl_info.error->api_code, dl_info.error->http_status, dl_info.error->retryable);
+            }
+            if (!dl_info.value->contains("g")) {
+                return MegaResult<MegaDownloadOutcome>::Err("ERR_MEGA_INVALID_RESPONSE", "Missing download URL for selected folder file");
+            }
+            chosen.download_url = (*dl_info.value)["g"].as_string();
+        }
+        info.link_type = MegaLinkType::kFile;
+        info.root_name = chosen.name;
+        info.total_size = chosen.size;
+        info.file_count = 1;
+        info.files.clear();
+        info.files.push_back(std::move(chosen));
+        matched_target = true;
+        (void)matched_target;
     }
 
     MegaDownloadOutcome outcome;

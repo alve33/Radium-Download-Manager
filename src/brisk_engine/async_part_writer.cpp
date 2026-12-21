@@ -106,7 +106,7 @@ uint64_t GlobalWriteBudget::AvailableBytes() const noexcept {
 AsyncPartWriter::AsyncPartWriter(AsyncPartWriterConfig cfg)
     : m_cfg(std::move(cfg)),
       m_budget(m_cfg.budget ? m_cfg.budget : GlobalWriteBudget::Shared()),
-      m_task_budget(std::make_unique<GlobalWriteBudget>(16ULL * 1024ULL * 1024ULL)) {
+      m_task_budget(std::make_unique<GlobalWriteBudget>(24ULL * 1024ULL * 1024ULL)) {
     if (m_cfg.coalesce_bytes == 0) {
         m_cfg.coalesce_bytes = 1048576;
     }
@@ -428,8 +428,16 @@ Result<void> AsyncPartWriter::Close(bool complete, uint64_t final_size) {
         if (m_sparse_active) {
             DWORD bytes_ret = 0;
             FILE_SET_SPARSE_BUFFER sparse_off{FALSE};
-            DeviceIoControl(h, FSCTL_SET_SPARSE, &sparse_off, sizeof(sparse_off),
-                            nullptr, 0, &bytes_ret, nullptr);
+            OVERLAPPED sparse_ov{};
+            sparse_ov.hEvent = m_write_event;
+            if (m_write_event) {
+                ResetEvent(m_write_event);
+            }
+            BOOL ok = DeviceIoControl(h, FSCTL_SET_SPARSE, &sparse_off, sizeof(sparse_off),
+                                      nullptr, 0, &bytes_ret, m_write_event ? &sparse_ov : nullptr);
+            if (!ok && m_write_event && GetLastError() == ERROR_IO_PENDING) {
+                (void)GetOverlappedResult(h, &sparse_ov, &bytes_ret, TRUE);
+            }
             m_sparse_active = false;
         }
         if (final_size > 0) {
@@ -576,6 +584,30 @@ void AsyncPartWriter::WriterLoop() {
         return ok;
     };
 
+    auto reap_completed = [&]() {
+        HANDLE h = m_handle ? static_cast<HANDLE>(m_handle) : INVALID_HANDLE_VALUE;
+        for (size_t i = 0; i < inflight.size();) {
+            if (HasOverlappedIoCompleted(&inflight[i]->ov)) {
+                std::unique_ptr<InFlightWrite> slot = std::move(inflight[i]);
+                inflight.erase(inflight.begin() + static_cast<ptrdiff_t>(i));
+                DWORD written = 0;
+                bool ok = false;
+                if (h != INVALID_HANDLE_VALUE && GetOverlappedResult(h, &slot->ov, &written, FALSE)) {
+                    ok = (written == static_cast<DWORD>(slot->len));
+                    if (!ok) {
+                        RecordIoError("ERR_IO_WRITE_FAILED", "Overlapped WriteFile short write");
+                    }
+                } else {
+                    RecordIoError("ERR_IO_WRITE_FAILED",
+                                  "GetOverlappedResult failed (" + std::to_string(GetLastError()) + ")");
+                }
+                finish_slot(*slot, ok);
+            } else {
+                ++i;
+            }
+        }
+    };
+
     auto drain_all_inflight = [&]() -> bool {
         bool all_ok = true;
         while (!inflight.empty()) {
@@ -585,6 +617,8 @@ void AsyncPartWriter::WriterLoop() {
         }
         return all_ok;
     };
+
+    auto has_inflight = [&]() { return !inflight.empty(); };
 
     auto submit_buffer = [&](int segment_id, CoalesceBuf& buf) -> bool {
         if (buf.data.empty()) {
@@ -650,13 +684,40 @@ void AsyncPartWriter::WriterLoop() {
         p.clear();
         return all_ok;
     };
+
+    auto flush_largest_pending = [&](std::map<int, CoalesceBuf>& p) {
+        if (p.empty()) {
+            return;
+        }
+        auto best = p.begin();
+        for (auto it = std::next(p.begin()); it != p.end(); ++it) {
+            if (it->second.data.size() > best->second.data.size()) {
+                best = it;
+            }
+        }
+        submit_buffer(best->first, best->second);
+        p.erase(best);
+    };
 #else
     auto drain_all_inflight = []() { return true; };
+    auto reap_completed = []() {};
+    auto has_inflight = []() { return false; };
     auto submit_buffer = [&](int segment_id, CoalesceBuf& buf) { return FlushBuffer(segment_id, buf); };
     auto submit_all = [&](std::map<int, CoalesceBuf>& p) { return FlushAllBuffers(p); };
+    auto flush_largest_pending = [&](std::map<int, CoalesceBuf>& p) {
+        if (p.empty()) return;
+        auto best = p.begin();
+        for (auto it = std::next(p.begin()); it != p.end(); ++it) {
+            if (it->second.data.size() > best->second.data.size()) best = it;
+        }
+        FlushBuffer(best->first, best->second);
+        p.erase(best);
+    };
 #endif
 
     for (;;) {
+        reap_completed();
+
         WriteOp op;
         bool has_op = false;
         bool timed_out = false;
@@ -672,6 +733,13 @@ void AsyncPartWriter::WriterLoop() {
                 }
                 if (m_stop_requested) {
                     break;
+                }
+                if (has_inflight()) {
+                    // Release lock immediately and drain oldest inflight write so m_task_budget
+                    // frees up instead of sleeping for 200ms while HTTP workers stall.
+                    lock.unlock();
+                    drain_all_inflight();
+                    continue;
                 }
                 if (pending.empty()) {
                     m_queue_cv.wait(lock, [&]() {
@@ -692,7 +760,7 @@ void AsyncPartWriter::WriterLoop() {
                         return m_queue_head < m_queue.size() ||
                                m_stop_requested ||
                                m_discarding.load(std::memory_order_acquire) ||
-                               m_budget->UnderMemoryPressure();
+                               IsBackpressured();
                     });
                     timed_out = !woke;
                 }
@@ -716,9 +784,9 @@ void AsyncPartWriter::WriterLoop() {
         }
 
         if (!has_op) {
-            if (timed_out || m_budget->UnderMemoryPressure()) {
-                if (m_budget->UnderMemoryPressure()) {
-                    submit_all(pending);
+            if (timed_out || IsBackpressured()) {
+                if (IsBackpressured()) {
+                    flush_largest_pending(pending);
                 } else {
                     const auto now = std::chrono::steady_clock::now();
                     for (auto it = pending.begin(); it != pending.end();) {
@@ -753,19 +821,22 @@ void AsyncPartWriter::WriterLoop() {
                     buf.data = std::move(op.data);
                     buf.first_append = std::chrono::steady_clock::now();
                 }
-                if (buf.data.size() >= m_cfg.coalesce_bytes || m_budget->UnderMemoryPressure()) {
+                if (buf.data.size() >= m_cfg.coalesce_bytes) {
                     submit_buffer(it->first, buf);
                     pending.erase(it);
+                } else if (IsBackpressured()) {
+                    flush_largest_pending(pending);
                 }
             } else {
-                const bool immediate =
-                    (op.data.size() >= m_cfg.coalesce_bytes) || m_budget->UnderMemoryPressure();
-                if (immediate) {
+                if (op.data.size() >= m_cfg.coalesce_bytes) {
                     CoalesceBuf buf{op.offset, std::move(op.data), std::chrono::steady_clock::now()};
                     submit_buffer(op.segment_id, buf);
                 } else {
                     CoalesceBuf buf{op.offset, std::move(op.data), std::chrono::steady_clock::now()};
                     pending.emplace(op.segment_id, std::move(buf));
+                    if (IsBackpressured()) {
+                        flush_largest_pending(pending);
+                    }
                 }
             }
         } else if (op.kind == WriteOp::Kind::kFlushSegment) {

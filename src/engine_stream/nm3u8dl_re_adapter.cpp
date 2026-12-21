@@ -674,6 +674,13 @@ static bool VerifyToolWithOptionalSidecarSha256(const std::filesystem::path& bin
             expected_sha256 = engine_stream::managed_tools::ParseSingleChecksum(txt);
         }
     }
+    if (expected_sha256.empty()) {
+        const std::string stem = bin_path.stem().string();
+        if (const auto* pinned = engine_stream::pinned_tools::FindPinnedTool(stem);
+            pinned && pinned->sha256_hex && pinned->sha256_hex[0] != '\0') {
+            expected_sha256 = pinned->sha256_hex;
+        }
+    }
     auto vr = engine_stream::video_core::VerifyPinnedToolBinary(
         bin_path, expected_sha256, /*allow_unpinned_local=*/expected_sha256.empty());
     if (!vr.allowed_to_run) {

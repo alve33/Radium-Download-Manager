@@ -111,7 +111,8 @@ struct MegaTransferOptions {
     uint64_t speed_limit_bps{0};
     bool verify_mac{true};
     std::string password;                   // Optional password for #P! protected links
-    std::string target_file_name;           // Optional filename filter when downloading 1 file from a folder
+    std::string target_file_name;           // Optional relative path/filename filter when downloading 1 file from a folder
+    std::string target_node_handle;         // Optional exact MEGA node handle (preferred over filename to avoid duplicate-name collisions)
     std::string api_gateway{"https://g.api.mega.co.nz/"};
 };
 

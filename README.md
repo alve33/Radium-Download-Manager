@@ -17,7 +17,7 @@
 <p align="center">
   <b>Native C++20 Windows 10 / 11 download manager built to outperform legacy and bloated alternatives.</b><br>
   128-connection adaptive HTTP/HTTPS engine · libtorrent v1/v2 BitTorrent · native HLS/DASH &amp; YouTube video pipeline · MV3 zero-localhost browser capture · built-in DoH, Defender scan, LAN handoff, CLI &amp; MCP server.<br>
-  Zero Electron bloat. ~37.5 MB peak RAM during 2 GiB multi-connection transfers (17.3% lower than IDM).
+  Zero Electron bloat. 57.21 MB avg peak RAM (isolated 2 GiB bench) / 60.18 MB alternating; 387.59 MB/s clean SSD throughput; 46.8% avg CPU.
 </p>
 
 <p align="center">
@@ -64,7 +64,7 @@ Radium is a lightweight, high-speed Windows 10 / 11 download manager designed to
   <tr>
     <td width="25%" valign="top">
       <h3>⚡ Native Speed</h3>
-      Zero Electron bloat. Written purely in C++20 with Win32 and Direct2D/GDI. Starts in milliseconds and maintains a minimal memory footprint (~37.5 MB peak RAM during 2 GiB multi-connection transfers, verified in benchmarks below).
+      Zero Electron bloat. Written purely in C++20 with Win32 and Direct2D/GDI. Starts in milliseconds and maintains a minimal memory footprint (57.21 MB avg peak RAM isolated / 60.18 MB alternating during 2 GiB transfers, see benchmarks/RESULTS.md).
     </td>
     <td width="25%" valign="top">
       <h3>🔀 Adaptive 128-Worker Engine</h3>

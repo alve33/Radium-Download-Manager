@@ -12618,6 +12618,32 @@ int main(int argc, char** argv) {
         return true;
     });
 
+    run(120, "TestPinnedToolsManifestAndRelinkSampledHashBlocks", []() -> bool {
+        // 1. D1: Pinned tools manifest contains official metadata for all 3 managed tools
+        {
+            using namespace radium::engine_stream::pinned_tools;
+            for (const char* name : {"yt-dlp", "ffmpeg", "gallery-dl"}) {
+                const auto* e = FindPinnedTool(name);
+                if (!e || !e->min_version || e->min_version[0] == '\0' ||
+                    !e->official_url || e->official_url[0] == '\0') {
+                    return false;
+                }
+            }
+            if (FindPinnedTool("unknown-tool") != nullptr) return false;
+        }
+        // 2. R2: Sampled-range hash mismatch blocks relink even when total_bytes & ETag match
+        {
+            using namespace radium::brisk::relink;
+            ResourceIdentity orig{65536, "\"etag-same\"", "", {"hashA", "hashB", "hashC"}};
+            ResourceIdentity cand_match{65536, "\"etag-same\"", "", {"hashA", "hashB", "hashC"}};
+            ResourceIdentity cand_mismatch{65536, "\"etag-same\"", "", {"hashA", "HASH_WRONG", "hashC"}};
+            if (!CheckRelinkIdentity(orig, cand_match).safe_to_resume) return false;
+            auto mv = CheckRelinkIdentity(orig, cand_mismatch);
+            if (mv.safe_to_resume || mv.verdict != IdentityVerdict::kSampleHashMismatch) return false;
+        }
+        return true;
+    });
+
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;
 }

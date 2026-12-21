@@ -149,6 +149,36 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                                     cand.total_bytes = probe.value->content_length;
                                     cand.etag = probe.value->etag;
                                     cand.last_modified = probe.value->last_modified;
+                                    // R2: Fetch sampled byte ranges from candidate URL when range requests are supported
+                                    const std::filesystem::path part_p = !sel_task->part_path.empty()
+                                        ? std::filesystem::path(sel_task->part_path)
+                                        : (std::filesystem::path(sel_task->save_dir) / (sel_task->file_name + "." + sel_task->task_id + ".part"));
+                                    std::error_code pec;
+                                    if (probe.value->accept_ranges_bytes && std::filesystem::exists(part_p, pec)) {
+                                        const uint64_t fsz = std::filesystem::file_size(part_p, pec);
+                                        constexpr uint64_t kSampleLen = 4096;
+                                        if (!pec && fsz > 0) {
+                                            std::vector<std::pair<uint64_t, uint64_t>> offsets;
+                                            offsets.push_back({0, std::min<uint64_t>(kSampleLen, fsz)});
+                                            if (fsz >= kSampleLen * 3) {
+                                                offsets.push_back({(fsz / 2) - (kSampleLen / 2), kSampleLen});
+                                                offsets.push_back({fsz - kSampleLen, kSampleLen});
+                                            }
+                                            std::atomic<bool> scancel{false};
+                                            for (const auto& [off, len] : offsets) {
+                                                std::string sbuf;
+                                                auto sr = brisk::HttpClient::PerformGet(
+                                                    new_u, sel_task->headers, off, off + len - 1, 4000, false, scancel,
+                                                    [](const brisk::HttpResponseMeta& m) { return m.status_code == 206; },
+                                                    [&](const uint8_t* data, size_t n) {
+                                                        sbuf.append(reinterpret_cast<const char*>(data), n);
+                                                        return sbuf.size() <= len;
+                                                    });
+                                                if (!sr.ok() || sbuf.size() != len) break;
+                                                cand.sample_range_sha256.push_back(CryptoUtils::ComputeBufferSha256Hex(sbuf));
+                                            }
+                                        }
+                                    }
                                     auto check = ctx->controller->VerifyRelinkIdentity(sel, cand);
                                     if (!check.safe_to_resume) {
                                         std::wstring warn_w =
@@ -379,35 +409,71 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                 if (!sel.empty()) {
                     auto t = ctx->controller->GetTask(sel);
                     if (!t.has_value() || t->total_bytes == 0) {
-                        MessageBoxW(hwnd, L"Select a file with a known total size to repair.", L"Verify & Repair", MB_OK | MB_ICONINFORMATION);
+                        MessageBoxW(hwnd, L"Select a file with a known total size to verify & repair.", L"Verify & Repair", MB_OK | MB_ICONINFORMATION);
                     } else {
-                        std::wstring range_input;
-                        if (ShowSimpleInputDialogWin32(
-                                hwnd, L"Verify & Repair Damaged Ranges",
-                                L"Enter byte range start-end to re-fetch (e.g. 0-65536):",
-                                L"0-65536", range_input)) {
-                            const std::string sr = WToUtf8(range_input);
-                            const auto dash = sr.find('-');
-                            uint64_t rstart = 0, rend = 0;
-                            bool parsed = false;
-                            if (dash != std::string::npos) {
-                                try {
-                                    rstart = std::stoull(sr.substr(0, dash));
-                                    rend = std::stoull(sr.substr(dash + 1));
-                                    parsed = (rend > rstart);
-                                } catch (...) {}
-                            }
-                            if (!parsed) {
-                                MessageBoxW(hwnd, L"Invalid byte range format. Use start-end (e.g. 0-65536).", L"Verify & Repair", MB_OK | MB_ICONWARNING);
-                            } else {
-                                auto rep = ctx->controller->VerifyAndRepairTask(sel, {{rstart, rend}});
-                                if (rep.ok()) {
-                                    std::wstring ok_msg = L"Repaired " + std::to_wstring(*rep.value) + L" damaged byte range(s).";
-                                    MessageBoxW(hwnd, ok_msg.c_str(), L"Verify & Repair", MB_OK | MB_ICONINFORMATION);
+                        const std::filesystem::path fp = std::filesystem::path(t->save_dir) / t->file_name;
+                        std::filesystem::path blocks_path = fp;
+                        blocks_path += ".blocks.json";
+                        std::error_code ec;
+                        if (std::filesystem::exists(blocks_path, ec)) {
+                            std::ifstream bfs(blocks_path, std::ios::binary);
+                            std::string bjson((std::istreambuf_iterator<char>(bfs)), std::istreambuf_iterator<char>());
+                            std::vector<std::string> hashes;
+                            uint64_t block_size = 0;
+                            try {
+                                auto root = json::Parse(bjson);
+                                block_size = static_cast<uint64_t>(std::max<int64_t>(0, root["blockSize"].as_int64(0)));
+                                if (root["hashes"].is_array()) {
+                                    for (const auto& h : root["hashes"].as_array()) {
+                                        hashes.push_back(h.as_string());
+                                    }
+                                }
+                            } catch (...) {}
+                            if (block_size > 0 && !hashes.empty()) {
+                                std::atomic<bool> cancel_flag{false};
+                                uint64_t bytes_repaired = 0;
+                                auto rep = ctx->controller->AutoVerifyAndRepairTask(
+                                    sel, hashes, block_size, cancel_flag, bytes_repaired);
+                                if (rep.ok() && rep.value) {
+                                    std::wstring msg = (*rep.value == 0)
+                                        ? L"All blocks verified clean — 0 bytes damaged."
+                                        : (L"Automatically repaired " + std::to_wstring(*rep.value) +
+                                           L" damaged block(s) (" + std::to_wstring(bytes_repaired) + L" bytes).");
+                                    MessageBoxW(hwnd, msg.c_str(), L"Verify & Repair Complete", MB_OK | MB_ICONINFORMATION);
                                 } else {
                                     MessageBoxW(hwnd,
-                                        Utf8ToW(rep.error ? rep.error->message : "Range repair failed.").c_str(),
-                                        L"Verify & Repair", MB_OK | MB_ICONWARNING);
+                                        Utf8ToW(rep.error ? rep.error->message : "Auto verify & repair failed.").c_str(),
+                                        L"Verify & Repair Failed", MB_OK | MB_ICONWARNING);
+                                }
+                            } else {
+                                MessageBoxW(hwnd, L"Invalid .blocks.json manifest.", L"Verify & Repair", MB_OK | MB_ICONWARNING);
+                            }
+                        } else {
+                            // Automatic SHA-256 verification against optional .sha256 sidecar or compute digest
+                            auto sha_res = CryptoUtils::ComputeFileSha256Hex(fp);
+                            if (!sha_res.ok() || !sha_res.value) {
+                                MessageBoxW(hwnd, L"Could not read file for integrity verification.", L"Verify & Repair", MB_OK | MB_ICONWARNING);
+                            } else {
+                                std::filesystem::path sha_sidecar = fp;
+                                sha_sidecar += ".sha256";
+                                std::string expected_sha;
+                                if (std::filesystem::exists(sha_sidecar, ec)) {
+                                    std::ifstream sfs(sha_sidecar, std::ios::binary);
+                                    std::string stxt((std::istreambuf_iterator<char>(sfs)), std::istreambuf_iterator<char>());
+                                    expected_sha = engine_stream::managed_tools::ParseSingleChecksum(stxt);
+                                }
+                                if (!expected_sha.empty()) {
+                                    const bool match = (ToLower(*sha_res.value) == expected_sha);
+                                    std::wstring msg = match
+                                        ? (L"SHA-256 verified clean!\n" + Utf8ToW(*sha_res.value))
+                                        : (L"SHA-256 MISMATCH!\nExpected: " + Utf8ToW(expected_sha) +
+                                           L"\nActual:   " + Utf8ToW(*sha_res.value));
+                                    MessageBoxW(hwnd, msg.c_str(), L"Verify & Repair",
+                                                MB_OK | (match ? MB_ICONINFORMATION : MB_ICONERROR));
+                                } else {
+                                    std::wstring msg = L"No block-hash manifest (.blocks.json) or .sha256 sidecar found.\n"
+                                                       L"Computed file SHA-256:\n" + Utf8ToW(*sha_res.value);
+                                    MessageBoxW(hwnd, msg.c_str(), L"Verify Integrity", MB_OK | MB_ICONINFORMATION);
                                 }
                             }
                         }
