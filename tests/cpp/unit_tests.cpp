@@ -63,16 +63,16 @@
 #include "engine_ftp/ftp_client.hpp"
 #include "engine_stream/rtsp_mms_adapter.hpp"
 #include "engine_torrent/bencode.hpp"
-#include "engine_torrent/multi_file_storage.hpp"
-#include "engine_torrent/peer_wire_protocol.hpp"
-#include "engine_torrent/piece_manager.hpp"
+#include "legacy_torrent/multi_file_storage.hpp"
+#include "legacy_torrent/peer_wire_protocol.hpp"
+#include "legacy_torrent/piece_manager.hpp"
 #include "engine_torrent/torrent_engine.hpp"
 #include "engine_torrent/torrent_rss_filter.hpp"
-#include "engine_torrent/torrent_rate_meter.hpp"
+#include "legacy_torrent/torrent_rate_meter.hpp"
 #include "engine_torrent/torrent_parser.hpp"
 #include <array>
 #include <utility>
-#include "engine_torrent/dht_client.hpp"
+#include "legacy_torrent/dht_client.hpp"
 
 bool TestBitTorrentEngineTransferAndIntegrity();
 
@@ -82,7 +82,7 @@ bool TestDhtIterativePeerDiscoveryLive();
 bool TestMultiPeerTransferAndSeedingControls();
 #include "mock_torrent_fixtures.hpp"
 #include "mock_peer_server.hpp"
-#include "engine_torrent/tracker_client.hpp"
+#include "legacy_torrent/tracker_client.hpp"
 #include "ipc/ipc_server.hpp"
 #include "platform/windows_integrations.hpp"
 #include "security/antivirus_scanner.hpp"
@@ -12672,6 +12672,36 @@ int main(int argc, char** argv) {
             if (out.find("https://cdn.example.com/release.iso") == std::string::npos) return false;
         }
         return true;
+    });
+
+    run(122, "TestRssSeenSetPersistenceAcrossRestart", []() -> bool {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_rss_persist_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        const auto seen_file = tmp_dir / "rss_seen_guids.txt";
+        {
+            using namespace radium::torrent::rss;
+            const std::string xml =
+                "<rss><channel>"
+                "<item><title>Debian 13 AMD64</title><guid>deb-13</guid>"
+                "<enclosure url=\"https://cdimage.example/debian.torrent\"/></item>"
+                "</channel></rss>";
+            auto items = ParseRssFeed(xml);
+            RssFilterRule rule;
+            rule.include_terms = {"debian"};
+            auto seen1 = LoadSeenGuids(seen_file);
+            auto m1 = SelectNewMatchingItems(items, rule, seen1);
+            if (m1.size() != 1 || !SaveSeenGuids(seen_file, seen1)) {
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            // Simulate restart: reload seen-set from disk; item must NOT re-queue
+            auto seen2 = LoadSeenGuids(seen_file);
+            auto m2 = SelectNewMatchingItems(items, rule, seen2);
+            std::filesystem::remove_all(tmp_dir, ec);
+            return m2.empty();
+        }
     });
 
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";

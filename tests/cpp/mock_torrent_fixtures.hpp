@@ -21,8 +21,8 @@
 #endif
 
 #include "engine_torrent/bencode.hpp"
-#include "engine_torrent/peer_wire_protocol.hpp"
-#include "engine_torrent/tracker_client.hpp"
+#include "legacy_torrent/peer_wire_protocol.hpp"
+#include "legacy_torrent/tracker_client.hpp"
 
 namespace radium::torrent::testing {
 

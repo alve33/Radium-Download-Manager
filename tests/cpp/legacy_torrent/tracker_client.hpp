@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+﻿// SPDX-License-Identifier: Apache-2.0
 // Radium Download Manager — BitTorrent Tracker Client (BEP 3 HTTP/HTTPS, BEP 15 UDP Trackers, BEP 23 Compact)
 #pragma once
 
@@ -32,7 +32,7 @@
 #include "common/logger.hpp"
 #include "common/types.hpp"
 #include "engine_torrent/bencode.hpp"
-#include "engine_torrent/peer_wire_protocol.hpp"
+#include "legacy_torrent/peer_wire_protocol.hpp"
 
 namespace radium::torrent {
 

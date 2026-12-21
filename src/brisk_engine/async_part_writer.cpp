@@ -23,8 +23,8 @@ GlobalWriteBudget::GlobalWriteBudget(uint64_t capacity_bytes)
     : m_capacity(std::max<uint64_t>(65536ULL, capacity_bytes)) {}
 
 uint64_t GlobalWriteBudget::ComputeSystemCappedCapacity() noexcept {
-    constexpr uint64_t kMaxCap = 24ULL * 1024ULL * 1024ULL;
-    constexpr uint64_t kMinCap = 12ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMaxCap = 32ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMinCap = 24ULL * 1024ULL * 1024ULL;
 #ifdef _WIN32
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
@@ -106,7 +106,7 @@ uint64_t GlobalWriteBudget::AvailableBytes() const noexcept {
 AsyncPartWriter::AsyncPartWriter(AsyncPartWriterConfig cfg)
     : m_cfg(std::move(cfg)),
       m_budget(m_cfg.budget ? m_cfg.budget : GlobalWriteBudget::Shared()),
-      m_task_budget(std::make_unique<GlobalWriteBudget>(24ULL * 1024ULL * 1024ULL)) {
+      m_task_budget(std::make_unique<GlobalWriteBudget>(32ULL * 1024ULL * 1024ULL)) {
     if (m_cfg.coalesce_bytes == 0) {
         m_cfg.coalesce_bytes = 1048576;
     }
@@ -512,7 +512,7 @@ void AsyncPartWriter::WriterLoop() {
     // True QD=8 non-blocking overlapped WriteFile pipeline on Windows NTFS.
     // Uses a secondary FILE_FLAG_NO_BUFFERING handle with 4 KiB-aligned VirtualAlloc slabs
     // to bypass Windows Cache Manager dirty-page throttling (CcCanIWrite) after heavy bursts.
-    constexpr size_t kMaxInFlight = 8;
+    constexpr size_t kMaxInFlight = 4;
     constexpr size_t kDirectAlign = 4096;
     constexpr size_t kDirectSlabBytes = 4ULL * 1024ULL * 1024ULL; // 4 MiB max per direct slab
 
@@ -780,6 +780,7 @@ void AsyncPartWriter::WriterLoop() {
     };
 #else
     auto drain_all_inflight = []() { return true; };
+    auto drain_one_oldest = []() { return true; };
     auto reap_completed = []() {};
     auto has_inflight = []() { return false; };
     auto submit_buffer = [&](int segment_id, CoalesceBuf& buf) { return FlushBuffer(segment_id, buf); };
@@ -815,10 +816,9 @@ void AsyncPartWriter::WriterLoop() {
                     break;
                 }
                 if (has_inflight()) {
-                    // Release lock immediately and drain oldest inflight write so m_task_budget
-                    // frees up instead of sleeping for 200ms while HTTP workers stall.
+                    // Drain only the oldest inflight write (sliding window) instead of flushing all 8 to QD=0.
                     lock.unlock();
-                    drain_all_inflight();
+                    drain_one_oldest();
                     continue;
                 }
                 if (pending.empty()) {

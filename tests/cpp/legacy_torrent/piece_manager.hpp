@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+﻿// SPDX-License-Identifier: Apache-2.0
 // Radium Download Manager — BitTorrent Piece & Block Scheduler with Rarest-First & Endgame Mode
 #pragma once
 
@@ -12,8 +12,8 @@
 
 #include "common/crypto_utils.hpp"
 #include "common/logger.hpp"
-#include "engine_torrent/multi_file_storage.hpp"
-#include "engine_torrent/peer_wire_protocol.hpp"
+#include "legacy_torrent/multi_file_storage.hpp"
+#include "legacy_torrent/peer_wire_protocol.hpp"
 #include "engine_torrent/torrent_parser.hpp"
 
 namespace radium::torrent {

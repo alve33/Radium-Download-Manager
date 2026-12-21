@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -118,6 +120,28 @@ inline std::vector<RssFeedItem> SelectNewMatchingItems(
         out.push_back(it);
     }
     return out;
+}
+
+inline std::unordered_set<std::string> LoadSeenGuids(const std::filesystem::path& path) {
+    std::unordered_set<std::string> out;
+    std::ifstream ifs(path);
+    std::string line;
+    while (std::getline(ifs, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (!line.empty()) out.insert(std::move(line));
+    }
+    return out;
+}
+
+inline bool SaveSeenGuids(const std::filesystem::path& path, const std::unordered_set<std::string>& seen) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return false;
+    for (const auto& g : seen) {
+        ofs << g << '\n';
+    }
+    return ofs.good();
 }
 
 } // namespace radium::torrent::rss

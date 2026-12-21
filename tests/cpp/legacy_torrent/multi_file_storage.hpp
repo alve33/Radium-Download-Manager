@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+﻿// SPDX-License-Identifier: Apache-2.0
 // Radium Download Manager — Multi-File Storage Adaptor
 // Direct reuse of aria2 MultiDiskAdaptor mapping and boundary offset calculation algorithms
 #pragma once

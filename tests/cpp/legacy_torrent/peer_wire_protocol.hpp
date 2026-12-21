@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+﻿// SPDX-License-Identifier: Apache-2.0
 // Radium Download Manager — BitTorrent Peer Wire Protocol (BEP 3, BEP 23, BEP 52)
 // Direct reuse of aria2 BitTorrent wire framing, handshake, and compact peer unpacking algorithms
 #pragma once

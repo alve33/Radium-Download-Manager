@@ -1279,7 +1279,8 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                         auto items = torrent::rss::ParseRssFeed(xml);
                         torrent::rss::RssFilterRule rule;
                         if (!inc.empty()) rule.include_terms.push_back(inc);
-                        static std::unordered_set<std::string> seen_rss_guids;
+                        const auto seen_path = PathSanitizer::GetDefaultDownloadDir() / ".radium_rss_seen_guids.txt";
+                        auto seen_rss_guids = torrent::rss::LoadSeenGuids(seen_path);
                         auto matched = torrent::rss::SelectNewMatchingItems(items, rule, seen_rss_guids);
                         int added = 0;
                         for (const auto& it : matched) {
@@ -1287,6 +1288,9 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                             t.url = it.url;
                             t.task_type = TaskType::kTorrent;
                             if (ctx->controller->AddTask(std::move(t), true).ok()) ++added;
+                        }
+                        if (!matched.empty()) {
+                            torrent::rss::SaveSeenGuids(seen_path, seen_rss_guids);
                         }
                         std::wstring summary = L"Parsed " + std::to_wstring(items.size()) +
                                                L" feed item(s); queued " + std::to_wstring(added) + L" new match(es).";

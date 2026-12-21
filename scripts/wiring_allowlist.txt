@@ -6,12 +6,6 @@
 # - Deleted 2 zero-reference dead headers: sqlite_download_repository.hpp, common_dialogs.hpp
 # - Removed 7 false-positive regex exceptions (now verified directly by check_wiring.py)
 
-# Duplicate native torrent stack tested in unit_tests.cpp beside libtorrent (pending consolidation)
-src/engine_torrent/dht_client.hpp | 2027-02-01 | torrent-team | tests-only (unit_tests.cpp) | tests/cpp/unit_tests.cpp | Native DHT helper tested beside libtorrent
-src/engine_torrent/piece_manager.hpp | 2027-02-01 | torrent-team | tests-only (unit_tests.cpp) | tests/cpp/unit_tests.cpp | Native piece manager tested beside libtorrent
-src/engine_torrent/torrent_rate_meter.hpp | 2027-02-01 | torrent-team | tests-only (unit_tests.cpp) | tests/cpp/unit_tests.cpp | Native rate meter tested beside libtorrent
-src/engine_torrent/tracker_client.hpp | 2027-02-01 | torrent-team | tests-only (unit_tests.cpp) | tests/cpp/unit_tests.cpp | Native tracker client tested beside libtorrent
-
 # Compiled in radium_engines and unit-tested; not yet wired to live aria2 WebSocket event emitter
 src/remote/aria2_notify.hpp | 2027-02-01 | remote-team | tests-only (mdm_parity_tests.cpp) | tests/unit/mdm_parity_tests.cpp | Aria2 snapshot diff notifier pending WebSocket emitter wiring
 

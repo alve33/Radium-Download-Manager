@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+﻿// SPDX-License-Identifier: Apache-2.0
 // Radium Download Manager — BitTorrent DHT Client (BEP 5 Kademlia DHT Iterative Peer Discovery)
 #pragma once
 
@@ -27,7 +27,7 @@
 #include "common/logger.hpp"
 #include "common/types.hpp"
 #include "engine_torrent/bencode.hpp"
-#include "engine_torrent/peer_wire_protocol.hpp"
+#include "legacy_torrent/peer_wire_protocol.hpp"
 
 namespace radium::torrent {
 

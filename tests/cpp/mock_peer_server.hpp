@@ -19,7 +19,7 @@
 #define closesocket close
 #endif
 
-#include "engine_torrent/peer_wire_protocol.hpp"
+#include "legacy_torrent/peer_wire_protocol.hpp"
 
 namespace radium::torrent::testing {
 
