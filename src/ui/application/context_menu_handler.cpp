@@ -50,6 +50,8 @@
 
 #include "archive/zip_preview.hpp"
 #include "engine_stream/video_core_helpers.hpp"
+#include "engine_torrent/torrent_engine.hpp"
+#include "engine_torrent/torrent_rss_filter.hpp"
 #include "mega/mega_engine.h"
 #include "ui/application/context_menu_handler.hpp"
 #include "ui/application/win32_window_context.hpp"
@@ -1146,6 +1148,65 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                     EnableWindow(hwnd, TRUE);
                     SetForegroundWindow(hwnd);
                 }
+            } else if (cmd == IDM_CTX_TORRENT_BLOCKLIST) {
+                wchar_t szFile[MAX_PATH] = L"";
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = hwnd;
+                ofn.lpstrFile = szFile;
+                ofn.nMaxFile = MAX_PATH;
+                ofn.lpstrFilter = L"IP Blocklists (*.p2p;*.dat;*.txt)\0*.p2p;*.dat;*.txt\0All Files (*.*)\0*.*\0";
+                ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+                if (GetOpenFileNameW(&ofn)) {
+                    std::ifstream ifs(std::filesystem::path(szFile), std::ios::binary);
+                    if (ifs) {
+                        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                        const size_t count = torrent::TorrentIpBlocklist::Global().LoadFromText(content);
+                        torrent::TorrentEngine::RefreshIpFilter();
+                        std::wstring msg = L"Loaded " + std::to_wstring(count) +
+                                           L" merged IPv4 blocklist range(s) and applied to BitTorrent session.";
+                        MessageBoxW(hwnd, msg.c_str(), L"Torrent IP Blocklist Loaded", MB_OK | MB_ICONINFORMATION);
+                    }
+                }
+            } else if (cmd == IDM_CTX_TORRENT_RSS) {
+                std::wstring feed_url_w;
+                if (ShowSimpleInputDialogWin32(hwnd, L"Fetch Torrent RSS Feed",
+                        L"Enter RSS feed URL (http/https):", L"", feed_url_w)) {
+                    const std::string feed_url = WToUtf8(feed_url_w);
+                    std::wstring inc_w;
+                    ShowSimpleInputDialogWin32(hwnd, L"RSS Include Filter",
+                        L"Optional title filter substring (blank = all):", L"", inc_w);
+                    const std::string inc = WToUtf8(inc_w);
+                    std::string xml;
+                    std::atomic<bool> cancel{false};
+                    auto gres = brisk::HttpClient::PerformGet(
+                        feed_url, {}, std::nullopt, std::nullopt, 10000, false, cancel,
+                        [](const brisk::HttpResponseMeta& m) { return m.status_code >= 200 && m.status_code < 400; },
+                        [&](const uint8_t* data, size_t len) {
+                            if (xml.size() >= 1024 * 1024) return false;
+                            xml.append(reinterpret_cast<const char*>(data), std::min(len, 1024 * 1024 - xml.size()));
+                            return true;
+                        });
+                    if (!gres.ok() || xml.empty()) {
+                        MessageBoxW(hwnd, L"Failed to fetch RSS feed XML.", L"Torrent RSS Error", MB_OK | MB_ICONWARNING);
+                    } else {
+                        auto items = torrent::rss::ParseRssFeed(xml);
+                        torrent::rss::RssFilterRule rule;
+                        if (!inc.empty()) rule.include_terms.push_back(inc);
+                        static std::unordered_set<std::string> seen_rss_guids;
+                        auto matched = torrent::rss::SelectNewMatchingItems(items, rule, seen_rss_guids);
+                        int added = 0;
+                        for (const auto& it : matched) {
+                            TaskModel t;
+                            t.url = it.url;
+                            t.task_type = TaskType::kTorrent;
+                            if (ctx->controller->AddTask(std::move(t), true).ok()) ++added;
+                        }
+                        std::wstring summary = L"Parsed " + std::to_wstring(items.size()) +
+                                               L" feed item(s); queued " + std::to_wstring(added) + L" new match(es).";
+                        MessageBoxW(hwnd, summary.c_str(), L"Torrent RSS Feed", MB_OK | MB_ICONINFORMATION);
+                    }
+                }
             } else if (cmd == IDM_CTX_SETTINGS) ctx->view->OpenSettingsCenter(SettingsCategory::kGeneral);
             else if (cmd == IDM_CTX_BROWSER_STAT) ctx->view->OpenSettingsCenter(SettingsCategory::kBrowserIntegration);
             else if (cmd == IDM_CTX_STARTUP_LOG) ShowStartupLogDialogWin32(hwnd, *ctx->controller, ctx->view->GetPalette());
@@ -1175,6 +1236,8 @@ void ShowGlobalToolsMenuWin32(HWND hwnd, Win32WindowContext* ctx, POINT screen_p
     HMENU hTorrentTools = CreatePopupMenu();
     AppendMenuW(hTorrentTools, MF_STRING, IDM_CTX_OPEN_TORRENT, L"Open Torrent File...");
     AppendMenuW(hTorrentTools, MF_STRING, IDM_CTX_CREATE_TORRENT, L"Create Torrent File...");
+    AppendMenuW(hTorrentTools, MF_STRING, IDM_CTX_TORRENT_BLOCKLIST, L"Load IP Blocklist (P2P / .dat)...");
+    AppendMenuW(hTorrentTools, MF_STRING, IDM_CTX_TORRENT_RSS, L"Fetch Torrent RSS Feed...");
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hTorrentTools), L"Torrent Tools");
 
     HMENU hDiag = CreatePopupMenu();

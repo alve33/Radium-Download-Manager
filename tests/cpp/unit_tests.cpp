@@ -67,6 +67,7 @@
 #include "engine_torrent/peer_wire_protocol.hpp"
 #include "engine_torrent/piece_manager.hpp"
 #include "engine_torrent/torrent_engine.hpp"
+#include "engine_torrent/torrent_rss_filter.hpp"
 #include "engine_torrent/torrent_rate_meter.hpp"
 #include "engine_torrent/torrent_parser.hpp"
 #include <array>
@@ -12460,6 +12461,50 @@ int main(int argc, char** argv) {
             ctrl.Shutdown();
         }
         std::filesystem::remove_all(tmp_dir, ec);
+        return true;
+    });
+
+    run(117, "TestSectionCTorrentRssFilterAndIpBlocklist", []() -> bool {
+        // 1. C1: RSS feed parsing (enclosures + magnet links), include/exclude filtering, and seen-set dedupe
+        {
+            using namespace radium::torrent::rss;
+            const std::string xml =
+                "<rss><channel>"
+                "<item><title><![CDATA[Ubuntu 24.04 LTS x64]]></title><guid>g1</guid>"
+                "<enclosure url=\"https://releases.example/ubuntu.torrent\" type=\"application/x-bittorrent\"/></item>"
+                "<item><title>Ubuntu 24.04 Sample Cam</title><guid>g2</guid>"
+                "<link>magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567</link></item>"
+                "<item><title>Fedora 41 Workstation</title><guid>g3</guid>"
+                "<link>magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98</link></item>"
+                "</channel></rss>";
+            auto items = ParseRssFeed(xml);
+            if (items.size() != 3) return false;
+            RssFilterRule rule;
+            rule.include_terms = {"ubuntu"};
+            rule.exclude_terms = {"cam"};
+            std::unordered_set<std::string> seen;
+            auto first = SelectNewMatchingItems(items, rule, seen);
+            if (first.size() != 1 || first[0].guid != "g1") return false;
+            // Second pass with same seen set must deduplicate
+            auto second = SelectNewMatchingItems(items, rule, seen);
+            if (!second.empty()) return false;
+        }
+        // 2. C4: IP blocklist loader merges overlapping P2P ranges and blocks exact matches
+        {
+            auto& bl = radium::torrent::TorrentIpBlocklist::Global();
+            bl.Clear();
+            const std::string p2p =
+                "# comment\n"
+                "BadRangeA:198.51.100.1-198.51.100.10\n"
+                "BadRangeB:198.51.100.5-198.51.100.20\n"
+                "BadRangeC:203.0.113.4-203.0.113.4\n";
+            const size_t merged = bl.LoadFromText(p2p);
+            if (merged != 2 || bl.RangeCount() != 2) return false;
+            if (!bl.IsBlocked("198.51.100.15") || !bl.IsBlocked("203.0.113.4") || bl.IsBlocked("192.0.2.1")) {
+                return false;
+            }
+            bl.Clear();
+        }
         return true;
     });
 
