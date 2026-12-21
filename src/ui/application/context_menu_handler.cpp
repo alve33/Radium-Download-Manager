@@ -124,6 +124,34 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                     CopyTextToClipboardWin32(hwnd, sel_task->url);
                     ctx->view->SetFeedbackMessage("Copied download URL to clipboard");
                 }
+            } else if (cmd == IDM_CTX_COPY_FILE_DROP) {
+                if (has_sel) {
+                    const std::filesystem::path full_path = std::filesystem::path(Utf8ToW(sel_task->save_dir)) / Utf8ToW(sel_task->file_name);
+                    std::error_code ec;
+                    if (!std::filesystem::exists(full_path, ec)) {
+                        ctx->view->SetFeedbackMessage("File not found on disk");
+                    } else if (OpenClipboard(hwnd)) {
+                        EmptyClipboard();
+                        const std::wstring wp = full_path.wstring();
+                        const size_t bytes = sizeof(DROPFILES) + (wp.size() + 2) * sizeof(wchar_t);
+                        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+                        if (hMem) {
+                            auto* df = static_cast<DROPFILES*>(GlobalLock(hMem));
+                            if (df) {
+                                df->pFiles = sizeof(DROPFILES);
+                                df->fWide = TRUE;
+                                auto* dest = reinterpret_cast<wchar_t*>(reinterpret_cast<char*>(df) + sizeof(DROPFILES));
+                                std::memcpy(dest, wp.c_str(), wp.size() * sizeof(wchar_t));
+                                GlobalUnlock(hMem);
+                                SetClipboardData(CF_HDROP, hMem);
+                                ctx->view->SetFeedbackMessage("Copied file to clipboard (ready to paste in Explorer)");
+                            } else {
+                                GlobalFree(hMem);
+                            }
+                        }
+                        CloseClipboard();
+                    }
+                }
             } else if (cmd == IDM_CTX_REFRESH_URL) {
                 if (has_sel) {
                     std::wstring new_url_w;

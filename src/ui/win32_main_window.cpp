@@ -1044,6 +1044,7 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             AppendMenuW(hMenu, MF_STRING, IDM_CTX_RENAME, L"Rename File...");
             AppendMenuW(hMenu, MF_STRING, IDM_CTX_MOVE_TO, L"Move To Folder...");
             AppendMenuW(hMenu, MF_STRING, IDM_CTX_COPY_URL, L"Copy URL to Clipboard");
+            AppendMenuW(hMenu, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_COPY_FILE_DROP, L"Copy File (Paste in Explorer)");
             AppendMenuW(hMenu, MF_STRING, IDM_CTX_REFRESH_URL, L"Change / Refresh URL...");
             AppendMenuW(hMenu, MF_STRING, IDM_CTX_ADD_MIRROR, L"Add Mirror URL...");
 
