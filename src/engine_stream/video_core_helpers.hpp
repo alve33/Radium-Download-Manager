@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "engine_stream/managed_tools.hpp"
+#include "engine_stream/pinned_tools_manifest.hpp"
 #include "engine_stream/video_extractor.hpp"
 
 namespace radium::engine_stream::video_core {
@@ -140,6 +141,12 @@ inline ManagedToolStatus InspectManagedTool(
         if (ifs) {
             std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
             expected_sha256 = managed_tools::ParseSingleChecksum(txt);
+        }
+    }
+    if (expected_sha256.empty()) {
+        if (const auto* pinned = pinned_tools::FindPinnedTool(tool_name);
+            pinned && pinned->sha256_hex && pinned->sha256_hex[0] != '\0') {
+            expected_sha256 = pinned->sha256_hex;
         }
     }
     st.has_pinned_hash = !expected_sha256.empty();
