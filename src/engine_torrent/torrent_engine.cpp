@@ -657,15 +657,19 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
                 task.pause_reason = pause_requested.load() ? PauseReason::kUser : PauseReason::kNone;
                 return Result<void>::Err("ERR_CANCELED", "Magnet metadata fetch interrupted");
             }
+            const auto meta_elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now() - meta_start).count();
+            if (meta_elapsed > 0) {
+                task.status_detail = "Fetching metadata (" + std::to_string(meta_elapsed) + "s)";
+            }
             if (magnet_metadata_timeout_sec > 0) {
-                const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::steady_clock::now() - meta_start).count();
-                if (elapsed >= magnet_metadata_timeout_sec) {
+                if (meta_elapsed >= magnet_metadata_timeout_sec) {
                     cleanup_handle(true);
                     task.state = TaskState::kFailed;
                     task.error_code = "ERR_MAGNET_METADATA_UNSUPPORTED";
                     task.error_message = "Failed to retrieve magnet metainfo from available peers or DHT";
-                    task.status_detail = "Failed: Magnet metadata retrieval failed";
+                    task.status_detail = "Failed: Magnet metadata retrieval timed out after " +
+                                         std::to_string(meta_elapsed) + "s";
                     return Result<void>::Err("ERR_MAGNET_METADATA_UNSUPPORTED", task.error_message);
                 }
             }

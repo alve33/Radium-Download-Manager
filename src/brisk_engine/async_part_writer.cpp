@@ -520,7 +520,7 @@ void AsyncPartWriter::WriterLoop() {
             free_events.push_back(ev);
         }
     }
-    std::vector<InFlightWrite> inflight;
+    std::vector<std::unique_ptr<InFlightWrite>> inflight;
     inflight.reserve(kMaxInFlight);
 
     auto finish_slot = [&](InFlightWrite& slot, bool ok) {
@@ -558,13 +558,13 @@ void AsyncPartWriter::WriterLoop() {
         if (inflight.empty()) {
             return true;
         }
-        InFlightWrite slot = std::move(inflight.front());
+        std::unique_ptr<InFlightWrite> slot = std::move(inflight.front());
         inflight.erase(inflight.begin());
         HANDLE h = m_handle ? static_cast<HANDLE>(m_handle) : INVALID_HANDLE_VALUE;
         DWORD written = 0;
         bool ok = false;
-        if (h != INVALID_HANDLE_VALUE && GetOverlappedResult(h, &slot.ov, &written, TRUE)) {
-            ok = (written == static_cast<DWORD>(slot.len));
+        if (h != INVALID_HANDLE_VALUE && GetOverlappedResult(h, &slot->ov, &written, TRUE)) {
+            ok = (written == static_cast<DWORD>(slot->len));
             if (!ok) {
                 RecordIoError("ERR_IO_WRITE_FAILED", "Overlapped WriteFile short write");
             }
@@ -572,7 +572,7 @@ void AsyncPartWriter::WriterLoop() {
             RecordIoError("ERR_IO_WRITE_FAILED",
                           "GetOverlappedResult failed (" + std::to_string(GetLastError()) + ")");
         }
-        finish_slot(slot, ok);
+        finish_slot(*slot, ok);
         return ok;
     };
 
@@ -607,27 +607,27 @@ void AsyncPartWriter::WriterLoop() {
             RecyclePoolBuffer(std::move(buf.data));
             return false;
         }
-        InFlightWrite slot;
-        slot.event = free_events.back();
+        auto slot = std::make_unique<InFlightWrite>();
+        slot->event = free_events.back();
         free_events.pop_back();
-        ResetEvent(slot.event);
-        slot.segment_id = segment_id;
-        slot.offset = buf.start_offset;
-        slot.len = buf.data.size();
-        slot.data = std::move(buf.data);
-        slot.ov.Offset = static_cast<DWORD>(slot.offset & 0xFFFFFFFFULL);
-        slot.ov.OffsetHigh = static_cast<DWORD>((slot.offset >> 32) & 0xFFFFFFFFULL);
-        slot.ov.hEvent = slot.event;
-        slot.t_start = std::chrono::steady_clock::now();
+        ResetEvent(slot->event);
+        slot->segment_id = segment_id;
+        slot->offset = buf.start_offset;
+        slot->len = buf.data.size();
+        slot->data = std::move(buf.data);
+        slot->ov.Offset = static_cast<DWORD>(slot->offset & 0xFFFFFFFFULL);
+        slot->ov.OffsetHigh = static_cast<DWORD>((slot->offset >> 32) & 0xFFFFFFFFULL);
+        slot->ov.hEvent = slot->event;
+        slot->t_start = std::chrono::steady_clock::now();
 
         DWORD written = 0;
-        BOOL ok = WriteFile(h, slot.data.data(), static_cast<DWORD>(slot.len), &written, &slot.ov);
+        BOOL ok = WriteFile(h, slot->data.data(), static_cast<DWORD>(slot->len), &written, &slot->ov);
         if (ok) {
-            const bool full = (written == static_cast<DWORD>(slot.len));
+            const bool full = (written == static_cast<DWORD>(slot->len));
             if (!full) {
                 RecordIoError("ERR_IO_WRITE_FAILED", "WriteFile short write");
             }
-            finish_slot(slot, full);
+            finish_slot(*slot, full);
             return full;
         }
         DWORD err = GetLastError();
@@ -636,7 +636,7 @@ void AsyncPartWriter::WriterLoop() {
             return true;
         }
         RecordIoError("ERR_IO_WRITE_FAILED", "WriteFile failed (" + std::to_string(err) + ")");
-        finish_slot(slot, false);
+        finish_slot(*slot, false);
         return false;
     };
 
