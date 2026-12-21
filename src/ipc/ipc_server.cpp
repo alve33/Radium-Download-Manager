@@ -1279,6 +1279,72 @@ struct IpcRpcDispatch {
         return MakeRpcResult(id, std::move(res)).dump();
     }
 
+    static std::optional<std::string> ValidateCachedManifestBody(
+        const json::Value& id,
+        std::string_view stream_type,
+        std::string_view cached_body) {
+        if (cached_body.empty()) return std::nullopt;
+        std::string_view trimmed = cached_body;
+        while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t' || trimmed.front() == '\r' || trimmed.front() == '\n')) {
+            trimmed.remove_prefix(1);
+        }
+        if (stream_type == "HLS" && !trimmed.starts_with("#EXTM3U")) {
+            return MakeRpcError(id, -32602, "ERR_STREAM_INVALID_MANIFEST: Manifest body does not begin with #EXTM3U").dump();
+        }
+        if (stream_type == "DASH" &&
+            trimmed.find("<MPD") == std::string_view::npos &&
+            trimmed.find("<mpd") == std::string_view::npos) {
+            return MakeRpcError(id, -32602, "ERR_STREAM_INVALID_MANIFEST: Manifest body does not contain <MPD> root tag").dump();
+        }
+        return std::nullopt;
+    }
+
+    static std::string ResolveStreamFilename(
+        const json::Value& params,
+        bool is_explicit_youtube,
+        const std::string& vid,
+        const std::string& url,
+        const std::string& out_fmt) {
+        std::string title = params["pageTitle"].as_string();
+        auto yt_suffix = title.rfind(" - YouTube");
+        if (yt_suffix != std::string::npos && yt_suffix + 10 == title.size()) {
+            title = title.substr(0, yt_suffix);
+        }
+        if (is_explicit_youtube && !vid.empty()) {
+            std::string pre_t = stream::YouTubeStreamPrewarmer::Instance().GetTitle(vid);
+            if (!pre_t.empty() && (title.empty() || title == "video" || title == "youtube_video")) {
+                title = pre_t;
+            }
+        }
+        std::string file_name;
+        if (params.contains("fileName") && !params["fileName"].as_string().empty() &&
+            params["fileName"].as_string() != "video.mp4" && params["fileName"].as_string() != "youtube_video.mp4") {
+            file_name = PathSanitizer::SanitizeFileName(params["fileName"].as_string());
+        } else if (!title.empty()) {
+            std::string sanitized_title = PathSanitizer::SanitizeFileName(title);
+            std::string dot_ext = "." + out_fmt;
+            if (sanitized_title.size() > dot_ext.size() &&
+                sanitized_title.substr(sanitized_title.size() - dot_ext.size()) == dot_ext) {
+                file_name = sanitized_title;
+            } else {
+                file_name = sanitized_title + dot_ext;
+            }
+        }
+        if (file_name.empty()) {
+            std::string raw_target = url;
+            auto qpos = raw_target.find('?');
+            if (qpos != std::string::npos) raw_target = raw_target.substr(0, qpos);
+            auto spos = raw_target.rfind('/');
+            std::string leaf = (spos != std::string::npos) ? raw_target.substr(spos + 1) : "";
+            if (!leaf.empty() && leaf.find('.') != std::string::npos) {
+                file_name = PathSanitizer::SanitizeFileName(leaf);
+            } else {
+                file_name = "video." + out_fmt;
+            }
+        }
+        return file_name;
+    }
+
     static std::string HandleStreamAdd(IpcServer& self, std::string_view, const json::Value& id, const json::Value& params) {
         std::string stream_type = params["streamType"].as_string("HLS");
         std::string source_type = params["sourceType"].as_string();
@@ -1362,22 +1428,8 @@ struct IpcRpcDispatch {
             }
         }
 
-        if (stream_type == "HLS" && !cached_body.empty()) {
-            std::string_view trimmed = cached_body;
-            while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t' || trimmed.front() == '\r' || trimmed.front() == '\n')) {
-                trimmed.remove_prefix(1);
-            }
-            if (!trimmed.starts_with("#EXTM3U")) {
-                return MakeRpcError(id, -32602, "ERR_STREAM_INVALID_MANIFEST: Manifest body does not begin with #EXTM3U").dump();
-            }
-        } else if (stream_type == "DASH" && !cached_body.empty()) {
-            std::string_view trimmed = cached_body;
-            while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t' || trimmed.front() == '\r' || trimmed.front() == '\n')) {
-                trimmed.remove_prefix(1);
-            }
-            if (trimmed.find("<MPD") == std::string_view::npos && trimmed.find("<mpd") == std::string_view::npos) {
-                return MakeRpcError(id, -32602, "ERR_STREAM_INVALID_MANIFEST: Manifest body does not contain <MPD> root tag").dump();
-            }
+        if (auto err = ValidateCachedManifestBody(id, stream_type, cached_body)) {
+            return *err;
         }
 
         TaskModel t;
@@ -1441,43 +1493,8 @@ struct IpcRpcDispatch {
             }
         }
 
-        std::string title = params["pageTitle"].as_string();
-        auto yt_suffix = title.rfind(" - YouTube");
-        if (yt_suffix != std::string::npos && yt_suffix + 10 == title.size()) {
-            title = title.substr(0, yt_suffix);
-        }
-        if (is_explicit_youtube && !vid.empty()) {
-            std::string pre_t = stream::YouTubeStreamPrewarmer::Instance().GetTitle(vid);
-            if (!pre_t.empty() && (title.empty() || title == "video" || title == "youtube_video")) {
-                title = pre_t;
-            }
-        }
         std::string out_fmt = params["outputFormat"].as_string("mp4");
-        if (params.contains("fileName") && !params["fileName"].as_string().empty() &&
-            params["fileName"].as_string() != "video.mp4" && params["fileName"].as_string() != "youtube_video.mp4") {
-            t.file_name = PathSanitizer::SanitizeFileName(params["fileName"].as_string());
-        } else if (!title.empty()) {
-            std::string sanitized_title = PathSanitizer::SanitizeFileName(title);
-            std::string dot_ext = "." + out_fmt;
-            if (sanitized_title.size() > dot_ext.size() &&
-                sanitized_title.substr(sanitized_title.size() - dot_ext.size()) == dot_ext) {
-                t.file_name = sanitized_title;
-            } else {
-                t.file_name = sanitized_title + dot_ext;
-            }
-        }
-        if (t.file_name.empty()) {
-            std::string raw_target = t.url;
-            auto qpos = raw_target.find('?');
-            if (qpos != std::string::npos) raw_target = raw_target.substr(0, qpos);
-            auto spos = raw_target.rfind('/');
-            std::string leaf = (spos != std::string::npos) ? raw_target.substr(spos + 1) : "";
-            if (!leaf.empty() && leaf.find('.') != std::string::npos) {
-                t.file_name = PathSanitizer::SanitizeFileName(leaf);
-            } else {
-                t.file_name = "video." + out_fmt;
-            }
-        }
+        t.file_name = ResolveStreamFilename(params, is_explicit_youtube, vid, t.url, out_fmt);
         ExtractHeadersMap(params["headers"], t.headers, t.auth_headers);
 
         if (params.contains("size")) {

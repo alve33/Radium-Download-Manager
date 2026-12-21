@@ -1,5 +1,5 @@
-#include "engine_stream/youtube_stream_prewarmer.hpp"
 // SPDX-License-Identifier: Apache-2.0
+#include "engine_stream/youtube_stream_prewarmer.hpp"
 #include "engine_stream/nm3u8dl_re_adapter.hpp"
 #include "engine_stream/container_slicer.hpp"
 #include "engine_stream/format_ranking.hpp"
@@ -232,97 +232,7 @@ bool Nm3u8dlReAdapter::VerifyContainerMagicBytes(const std::filesystem::path& fi
     return got >= 8;
 }
 
-std::string Nm3u8dlReAdapter::BuildYtDlpFormatSelector(
-    std::string_view requested_filter,
-    int target_height,
-    bool wants_audio_only,
-    std::string_view preferred_container) {
-    std::string filter_s = ToLowerStr(TrimView(requested_filter));
-    std::string cont = ToLowerStr(TrimView(preferred_container));
-    if (cont.empty()) cont = "mp4";
-
-    if (wants_audio_only || filter_s == "audio" || filter_s == "audio-only") {
-        return "bestaudio[ext=m4a]/bestaudio[ext=aac]/bestaudio/best/ba";
-    }
-
-    if (target_height > 0) {
-        std::string hs = std::to_string(target_height);
-        int min_w = 0;
-        int min_h = 0;
-        if (target_height >= 2160) {
-            min_w = 2600;
-            min_h = 1450;
-        } else if (target_height >= 1440) {
-            min_w = 1950;
-            min_h = 1100;
-        } else if (target_height >= 1080) {
-            min_w = 1300;
-            min_h = 750;
-        } else if (target_height >= 720) {
-            min_w = 900;
-            min_h = 500;
-        } else if (target_height >= 480) {
-            min_w = 650;
-            min_h = 370;
-        } else if (target_height >= 360) {
-            min_w = 450;
-            min_h = 250;
-        } else {
-            min_w = static_cast<int>(target_height * 1.2);
-            min_h = static_cast<int>(target_height * 0.7);
-        }
-        std::string ws = std::to_string(min_w);
-        std::string h_min = std::to_string(min_h);
-
-        // Build a robust selector that supports:
-        // 1. Standard 16:9 (e.g. 1920x1080)
-        // 2. Cinematic/Widescreen 2:1 and 2.39:1 scope (e.g. 1920x960, 1920x800)
-        // 3. Classic 4:3 (e.g. 1440x1080)
-        // 4. Vertical videos / Shorts (e.g. 1080x1920 where width is 1080)
-        // Strictly prevents silent fallback to lower qualities like 360p (/18).
-        if (cont == "mkv" || cont == "webm") {
-            return "bestvideo[height<=" + hs + "][width>=" + ws + "]+bestaudio/"
-                   "bestvideo[height=" + hs + "]+bestaudio/"
-                   "bestvideo[width=" + hs + "]+bestaudio/"
-                   "bestvideo[height<=" + hs + "][height>=" + h_min + "]+bestaudio/"
-                   "best[height<=" + hs + "]/bestvideo[height<=" + hs + "]+bestaudio/b";
-        }
-
-        // When MP4 is requested, prioritize universally compatible H.264/AVC1 streams
-        // (which matches the standard bitrate estimates and hardware decoders), then AV1/VP9 in MP4 container
-        return "bestvideo[height<=" + hs + "][width>=" + ws + "][vcodec^=avc1]+bestaudio[ext=m4a]/"
-               "bestvideo[height=" + hs + "][vcodec^=avc1]+bestaudio[ext=m4a]/"
-               "bestvideo[width=" + hs + "][vcodec^=avc1]+bestaudio[ext=m4a]/"
-               "bestvideo[height<=" + hs + "][height>=" + h_min + "][vcodec^=avc1]+bestaudio[ext=m4a]/"
-               "bestvideo[height<=" + hs + "][width>=" + ws + "][ext=mp4]+bestaudio[ext=m4a]/"
-               "bestvideo[height=" + hs + "][ext=mp4]+bestaudio[ext=m4a]/"
-               "bestvideo[width=" + hs + "][ext=mp4]+bestaudio[ext=m4a]/"
-               "bestvideo[height<=" + hs + "][height>=" + h_min + "][ext=mp4]+bestaudio[ext=m4a]/"
-               "bestvideo[height<=" + hs + "][width>=" + ws + "]+bestaudio/"
-               "bestvideo[height=" + hs + "]+bestaudio/"
-               "bestvideo[width=" + hs + "]+bestaudio/"
-               "bestvideo[height<=" + hs + "][height>=" + h_min + "]+bestaudio/"
-               "best[height<=" + hs + "]/bestvideo[height<=" + hs + "]+bestaudio/b";
-    }
-
-    if (!filter_s.empty() && filter_s != "best" && filter_s != "auto") {
-        if (std::all_of(filter_s.begin(), filter_s.end(), ::isdigit)) {
-            // Specific itag format code
-            return filter_s + "+bestaudio/" + filter_s;
-        }
-        std::smatch hm;
-        static const std::regex kHRe(R"((\d{3,4})p?)");
-        if (std::regex_search(filter_s, hm, kHRe)) {
-            int th = std::stoi(hm[1].str());
-            return BuildYtDlpFormatSelector(requested_filter, th, false, preferred_container);
-        }
-    }
-
-    if (cont == "mkv" || cont == "webm") {
-        return "bestvideo+bestaudio/best";
-    }
-    return "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best";
-}
+// BuildYtDlpFormatSelector() extracted to src/engine_stream/nm3u8dl_command_builder.cpp
 
 Result<MediaQualityResult> Nm3u8dlReAdapter::VerifyMediaQuality(
     const std::filesystem::path& file_path,
@@ -468,7 +378,7 @@ Result<MediaQualityResult> Nm3u8dlReAdapter::VerifyMediaQuality(
                     if (root["format"].is_object()) {
                         std::string dur_s = root["format"]["duration"].as_string();
                         if (!dur_s.empty()) {
-                            try { qr.probed_duration_sec = std::stod(dur_s); } catch (...) {}
+                            try { qr.probed_duration_sec = std::stod(dur_s); } catch (const std::exception&) {}
                         }
                     }
                     if (root["streams"].is_array()) {
@@ -480,18 +390,18 @@ Result<MediaQualityResult> Nm3u8dlReAdapter::VerifyMediaQuality(
                                 qr.probed_width = static_cast<int>(s["width"].as_int64(0));
                                 qr.probed_height = static_cast<int>(s["height"].as_int64(0));
                                 if (qr.probed_duration_sec <= 0.0 && !s["duration"].as_string().empty()) {
-                                    try { qr.probed_duration_sec = std::stod(s["duration"].as_string()); } catch (...) {}
+                                    try { qr.probed_duration_sec = std::stod(s["duration"].as_string()); } catch (const std::exception&) {}
                                 }
                             } else if (ctype == "audio" && qr.probed_audio_codec.empty()) {
                                 qr.probed_audio_codec = cname;
                                 if (qr.probed_duration_sec <= 0.0 && !s["duration"].as_string().empty()) {
-                                    try { qr.probed_duration_sec = std::stod(s["duration"].as_string()); } catch (...) {}
+                                    try { qr.probed_duration_sec = std::stod(s["duration"].as_string()); } catch (const std::exception&) {}
                                 }
                             }
                         }
                     }
                 }
-            } catch (...) {}
+            } catch (const std::exception&) {}
         }
     } else if (!ffmpeg_bin.empty() && std::filesystem::exists(ffmpeg_bin, ec)) {
         // Fallback: Probe container metadata, dimensions, and codecs via ffmpeg -i <file>
@@ -586,14 +496,14 @@ Result<MediaQualityResult> Nm3u8dlReAdapter::VerifyMediaQuality(
                     double mins = std::stod(m[2].str());
                     double secs = std::stod(m[3].str());
                     qr.probed_duration_sec = hours * 3600.0 + mins * 60.0 + secs;
-                } catch (...) {}
+                } catch (const std::exception&) {}
             }
             if (qr.probed_video_codec.empty() && std::regex_search(line, m, kVideoRe)) {
                 qr.probed_video_codec = ToLowerStr(m[1].str());
                 try {
                     qr.probed_width = std::stoi(m[2].str());
                     qr.probed_height = std::stoi(m[3].str());
-                } catch (...) {}
+                } catch (const std::exception&) {}
             }
             if (qr.probed_audio_codec.empty() && std::regex_search(line, m, kAudioRe)) {
                 qr.probed_audio_codec = ToLowerStr(m[1].str());
@@ -925,381 +835,9 @@ Result<std::string> Nm3u8dlReAdapter::VerifyWorkerBinary() const {
     return res;
 }
 
-Result<void> Nm3u8dlReAdapter::ValidateManifestSafety(std::string_view url, std::string_view body) const {
-    if (!url.empty()) {
-        if (url.front() == '-' || url.front() == '@') {
-            return Result<void>::Err("ERR_SEC_FLAG_INJECTION", "Manifest URL cannot begin with '-' or '@'");
-        }
-        for (char c : url) {
-            if (static_cast<unsigned char>(c) <= 32 || c == '"' || c == '\\' || c == '\'' || c == '`') {
-                return Result<void>::Err("ERR_SEC_FLAG_INJECTION", "Invalid or dangerous characters in manifest URL");
-            }
-        }
-        auto pu = brisk::HttpClient::ParseUrl(url);
-        if (!pu.ok()) {
-            return Result<void>::Err(pu.error->code, pu.error->message);
-        }
-        if (pu.value->is_loopback_or_private && !m_cfg.allow_loopback_manifests) {
-            return Result<void>::Err("ERR_SEC_SSRF_BLOCKED", "Loopback/private manifest URLs are blocked");
-        }
-    }
-
-    if (body.size() > 10 * 1024 * 1024) {
-        return Result<void>::Err("ERR_STREAM_MANIFEST_TOO_LARGE", "Manifest exceeds 10 MB maximum size limit");
-    }
-
-    // Defect B Fix: Reject JSON descriptors or non-manifest bodies passed as cached_manifest_body
-    std::string trimmed = TrimView(body);
-    if (!trimmed.empty()) {
-        if (trimmed.front() == '{' || trimmed.front() == '[') {
-            return Result<void>::Err(
-                "ERR_STREAM_INVALID_MANIFEST",
-                "Nm3u8dlReAdapter expects actual HLS (#EXTM3U) or DASH (<MPD) manifest text, not a JSON descriptor");
-        }
-        bool is_hls = (trimmed.rfind("#EXTM3U", 0) == 0 ||
-                       trimmed.find("#EXT-X-STREAM-INF") != std::string::npos ||
-                       trimmed.find("#EXT-X-TARGETDURATION") != std::string::npos);
-        bool is_dash = (trimmed.find("<MPD") != std::string::npos ||
-                        trimmed.find(":MPD") != std::string::npos);
-        bool is_mss = (trimmed.find("<SmoothStreamingMedia") != std::string::npos);
-        if (!is_hls && !is_dash && !is_mss) {
-            return Result<void>::Err(
-                "ERR_STREAM_INVALID_MANIFEST",
-                "Cached manifest body is not a valid HLS (#EXTM3U) or MPEG-DASH (<MPD) manifest");
-        }
-    } else if (!url.empty() && PathSanitizer::IsWebpageWatchUrl(url)) {
-        return Result<void>::Err(
-            "ERR_STREAM_INVALID_MANIFEST",
-            "Webpage watch URL cannot be passed directly to N_m3u8DL-RE as an HLS/DASH manifest");
-    }
-
-    std::string lower(body);
-    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-
-    // Line-by-line structural check for URI lines and key tags
-    std::istringstream stream(lower);
-    std::string line;
-    while (std::getline(stream, line)) {
-        line = TrimView(line);
-        if (line.empty()) continue;
-        if (line.find("file://") != std::string::npos ||
-            line.find("smb://") != std::string::npos ||
-            line.find("\\\\") != std::string::npos) {
-            return Result<void>::Err("ERR_SEC_HOSTILE_MANIFEST", "Manifest contains forbidden local file/UNC URI");
-        }
-        if (!m_cfg.allow_loopback_manifests) {
-            bool is_private_or_loopback = false;
-            // Check both http and https for loopback, RFC 1918, link-local, and IPv6
-            const char* bad_prefixes[] = {
-                "http://127.", "https://127.",
-                "http://localhost", "https://localhost",
-                "http://169.254.", "https://169.254.",
-                "http://10.", "https://10.",
-                "http://192.168.", "https://192.168.",
-                "http://[::1]", "https://[::1]",
-                "http://[fe80:", "https://[fe80:"
-            };
-            for (const char* bp : bad_prefixes) {
-                if (line.find(bp) != std::string::npos) {
-                    is_private_or_loopback = true;
-                    break;
-                }
-            }
-            if (!is_private_or_loopback && (line.find("http://172.") != std::string::npos || line.find("https://172.") != std::string::npos)) {
-                auto pos = line.find("://172.");
-                if (pos != std::string::npos) {
-                    size_t oct_start = pos + 7;
-                    size_t oct_end = line.find('.', oct_start);
-                    if (oct_end != std::string::npos) {
-                        try {
-                            int oct = std::stoi(line.substr(oct_start, oct_end - oct_start));
-                            if (oct >= 16 && oct <= 31) is_private_or_loopback = true;
-                        } catch (...) {}
-                    }
-                }
-            }
-            if (is_private_or_loopback) {
-                return Result<void>::Err("ERR_SEC_HOSTILE_MANIFEST", "Manifest contains loopback/link-local SSRF segment URI");
-            }
-        }
-    }
-    return Result<void>::Ok();
-}
-
-Result<std::filesystem::path> Nm3u8dlReAdapter::WriteRestrictedResponseFile(
-    const std::filesystem::path& task_tmp_dir,
-    const std::string& filename,
-    const std::vector<std::string>& lines) {
-
-    std::error_code ec;
-    std::filesystem::create_directories(task_tmp_dir, ec);
-    if (ec) {
-        return Result<std::filesystem::path>::Err("ERR_STORAGE_TMP", "Cannot create task temp dir");
-    }
-    std::filesystem::path rsp_path = task_tmp_dir / filename;
-
-#ifdef _WIN32
-    SECURITY_ATTRIBUTES sa;
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = FALSE;
-    PSECURITY_DESCRIPTOR pSD = nullptr;
-    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;;GA;;;SY)(A;;GA;;;OW)",
-            SDDL_REVISION_1,
-            &pSD,
-            nullptr)) {
-        sa.lpSecurityDescriptor = pSD;
-    } else {
-        sa.lpSecurityDescriptor = nullptr;
-    }
-
-    HANDLE hFile = CreateFileW(
-        rsp_path.wstring().c_str(),
-        GENERIC_WRITE,
-        0, // Exclusive access (no sharing while writing credentials)
-        &sa,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_TEMPORARY,
-        nullptr);
-
-    if (pSD) {
-        LocalFree(pSD);
-    }
-
-    if (hFile == INVALID_HANDLE_VALUE) {
-        return Result<std::filesystem::path>::Err("ERR_STORAGE_RSP", "Cannot create restricted response file");
-    }
-    std::ostringstream content;
-    for (const auto& line : lines) content << line << "\n";
-    std::string data = content.str();
-    DWORD written = 0;
-    BOOL ok = WriteFile(hFile, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
-    FlushFileBuffers(hFile);
-    CloseHandle(hFile);
-    if (!ok || written != static_cast<DWORD>(data.size())) {
-        return Result<std::filesystem::path>::Err("ERR_STORAGE_RSP", "Incomplete write to response file");
-    }
-    return Result<std::filesystem::path>::Ok(rsp_path);
-#else
-    ::chmod(task_tmp_dir.c_str(), 0700);
-    int fd = ::open(rsp_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
-    if (fd < 0) {
-        return Result<std::filesystem::path>::Err("ERR_STORAGE_RSP", "Cannot create restricted response file");
-    }
-
-    std::ostringstream content;
-    for (const auto& line : lines) {
-        content << line << "\n";
-    }
-    std::string data = content.str();
-    ssize_t w = ::write(fd, data.data(), data.size());
-    ::fsync(fd);
-    ::close(fd);
-    if (w != static_cast<ssize_t>(data.size())) {
-        return Result<std::filesystem::path>::Err("ERR_STORAGE_RSP", "Incomplete write to response file");
-    }
-    return Result<std::filesystem::path>::Ok(rsp_path);
-#endif
-}
-
-Result<std::filesystem::path> Nm3u8dlReAdapter::WriteNetscapeCookieFile(
-    const std::filesystem::path& task_tmp_dir,
-    const std::string& filename,
-    const std::string& cookie_str,
-    const std::string& domain_hint) {
-    if (cookie_str.empty()) {
-        return Result<std::filesystem::path>::Err("ERR_COOKIE_EMPTY", "Cookie string is empty");
-    }
-
-    std::string primary_domain = ".youtube.com";
-    std::string root_domain;
-    if (!domain_hint.empty()) {
-        std::string d = domain_hint;
-        auto ppos = d.find("://");
-        if (ppos != std::string::npos) d = d.substr(ppos + 3);
-        auto spos = d.find_first_of("/:?#");
-        if (spos != std::string::npos) d = d.substr(0, spos);
-        if (d.find("youtube.com") != std::string::npos || d.find("youtu.be") != std::string::npos) {
-            primary_domain = ".youtube.com";
-        } else if (!d.empty()) {
-            std::string reg = engine_stream::VideoExtractionManager::ExtractRegistrableDomain(d);
-            if (!reg.empty()) {
-                root_domain = "." + reg;
-                primary_domain = root_domain;
-            } else {
-                primary_domain = (d.front() == '.') ? d : ("." + d);
-            }
-        }
-    }
-
-    std::vector<std::string> lines;
-    lines.push_back("# Netscape HTTP Cookie File");
-    lines.push_back("# https://curl.se/docs/http-cookies.html");
-    lines.push_back("# This file is generated by Radium Download Manager. Do not edit.");
-
-    std::string_view sv = cookie_str;
-    while (!sv.empty()) {
-        auto semi = sv.find(';');
-        std::string_view pair = (semi != std::string_view::npos) ? sv.substr(0, semi) : sv;
-        sv = (semi != std::string_view::npos) ? sv.substr(semi + 1) : std::string_view();
-
-        while (!pair.empty() && (pair.front() == ' ' || pair.front() == '\t' || pair.front() == '\r' || pair.front() == '\n')) {
-            pair.remove_prefix(1);
-        }
-        while (!pair.empty() && (pair.back() == ' ' || pair.back() == '\t' || pair.back() == '\r' || pair.back() == '\n')) {
-            pair.remove_suffix(1);
-        }
-        if (pair.empty()) continue;
-
-        auto eq = pair.find('=');
-        if (eq == std::string_view::npos || eq == 0) continue;
-
-        std::string key(pair.substr(0, eq));
-        std::string val(pair.substr(eq + 1));
-
-        std::string entry = primary_domain + "\tTRUE\t/\tTRUE\t2147483647\t" + key + "\t" + val;
-        lines.push_back(entry);
-
-        if (primary_domain == ".youtube.com") {
-            std::string gentry = ".google.com\tTRUE\t/\tTRUE\t2147483647\t" + key + "\t" + val;
-            lines.push_back(gentry);
-        }
-    }
-
-    return WriteRestrictedResponseFile(task_tmp_dir, filename, lines);
-}
-
-Result<StreamProbeResult> Nm3u8dlReAdapter::ParseMetaJson(const std::filesystem::path& meta_json_path) {
-    std::ifstream ifs(meta_json_path);
-    if (!ifs) {
-        return Result<StreamProbeResult>::Err("ERR_STREAM_INVALID_MANIFEST", "meta.json was not generated by worker");
-    }
-    std::stringstream buf;
-    buf << ifs.rdbuf();
-    std::string raw = buf.str();
-    if (raw.empty()) {
-        return Result<StreamProbeResult>::Err("ERR_STREAM_INVALID_MANIFEST", "Empty meta.json output");
-    }
-
-    if (raw.size() >= 3 && static_cast<unsigned char>(raw[0]) == 0xEF &&
-        static_cast<unsigned char>(raw[1]) == 0xBB && static_cast<unsigned char>(raw[2]) == 0xBF) {
-        raw = raw.substr(3);
-    }
-
-    json::Value root;
-    try {
-        root = json::Parse(raw);
-    } catch (const std::exception& e) {
-        return Result<StreamProbeResult>::Err("ERR_STREAM_INVALID_MANIFEST", std::string("Invalid meta.json: ") + e.what());
-    }
-
-    StreamProbeResult out;
-    if (root.is_array()) {
-        const auto& arr = root.as_array();
-        for (size_t idx = 0; idx < arr.size(); ++idx) {
-            const auto& item = arr[idx];
-            StreamTrack tr;
-            std::string id = item["Id"].as_string();
-            if (id.empty()) id = item["id"].as_string();
-            if (id.empty()) id = std::to_string(idx);
-            tr.id = id;
-
-            tr.resolution = item["Resolution"].as_string();
-            if (tr.resolution.empty()) tr.resolution = item["resolution"].as_string();
-
-            tr.codecs = item["Codecs"].as_string();
-            if (tr.codecs.empty()) tr.codecs = item["codecs"].as_string();
-
-            tr.group_id = item["GroupId"].as_string();
-            if (tr.group_id.empty()) tr.group_id = item["groupId"].as_string();
-
-            tr.language = item["Language"].as_string();
-            if (tr.language.empty()) tr.language = item["language"].as_string("und");
-
-            tr.name = item["Name"].as_string();
-            if (tr.name.empty()) tr.name = item["name"].as_string();
-
-            tr.bandwidth = static_cast<uint64_t>(item["Bandwidth"].as_int64(item["bandwidth"].as_int64(0)));
-            tr.segments_count = static_cast<uint32_t>(item["SegmentsCount"].as_int64(item["segmentsCount"].as_int64(0)));
-
-            std::string mtype = item["MediaType"].as_string(item["mediaType"].as_string(""));
-            if (mtype.empty()) {
-                if (!tr.resolution.empty()) {
-                    mtype = "VIDEO";
-                } else if (!tr.group_id.empty() && (tr.group_id.find("sub") != std::string::npos || tr.group_id.find("Sub") != std::string::npos)) {
-                    mtype = "SUBTITLES";
-                } else if (!tr.group_id.empty() && (tr.group_id.find("aud") != std::string::npos || tr.group_id.find("Aud") != std::string::npos)) {
-                    mtype = "AUDIO";
-                } else if (tr.codecs.find("mp4a") != std::string::npos || tr.codecs.find("aac") != std::string::npos || tr.codecs.find("opus") != std::string::npos) {
-                    mtype = "AUDIO";
-                } else {
-                    mtype = "VIDEO";
-                }
-            }
-            tr.media_type = mtype;
-
-            std::string enc = item["EncryptionMethod"].as_string(item["encryptionMethod"].as_string("NONE"));
-            tr.encryption_method = enc;
-            tr.encrypted = (enc != "NONE" && !enc.empty());
-
-            if (tr.encryption_method == "SAMPLE_AES_CTR" || tr.encryption_method == "CENC" ||
-                tr.encryption_method == "WIDEVINE" || tr.encryption_method == "PLAYREADY" ||
-                tr.encryption_method == "FAIRPLAY") {
-                out.drm_protected = true;
-                if (out.drm_system.empty()) out.drm_system = tr.encryption_method;
-            }
-
-            out.tracks.push_back(std::move(tr));
-        }
-
-        if (out.manifest_url.empty() && !arr.empty()) {
-            std::string orig = arr[0]["OriginalUrl"].as_string();
-            if (orig.empty()) orig = arr[0]["Url"].as_string();
-            out.manifest_url = orig;
-        }
-    } else {
-        out.manifest_url = root["url"].as_string();
-        out.is_live = root["isLive"].as_bool(false);
-        out.drm_protected = root["drmProtected"].as_bool(false);
-        out.drm_system = root["drmSystem"].as_string("");
-
-        const auto& tracks_arr = root["tracks"].as_array();
-        for (const auto& item : tracks_arr) {
-            StreamTrack tr;
-            tr.id = item["id"].as_string();
-            tr.media_type = item["mediaType"].as_string("VIDEO");
-            tr.group_id = item["groupId"].as_string();
-            tr.language = item["language"].as_string("und");
-            tr.name = item["name"].as_string();
-            tr.codecs = item["codecs"].as_string();
-            tr.resolution = item["resolution"].as_string();
-            tr.bandwidth = static_cast<uint64_t>(item["bandwidth"].as_int64(0));
-            tr.frame_rate = item["frameRate"].as_double(0.0);
-            tr.segments_count = static_cast<uint32_t>(item["segmentsCount"].as_int64(0));
-            tr.duration_sec = item["durationSec"].as_double(0.0);
-            tr.encrypted = item["encrypted"].as_bool(false);
-            tr.encryption_method = item["encryptionMethod"].as_string("NONE");
-
-            if (tr.encryption_method == "SAMPLE_AES_CTR" || tr.encryption_method == "CENC" ||
-                tr.encryption_method == "WIDEVINE" || tr.encryption_method == "PLAYREADY" ||
-                tr.encryption_method == "FAIRPLAY") {
-                out.drm_protected = true;
-                if (out.drm_system.empty()) out.drm_system = tr.encryption_method;
-            }
-            out.tracks.push_back(std::move(tr));
-        }
-    }
-
-    if (out.drm_protected) {
-        return Result<StreamProbeResult>::Err(
-            "ERR_STREAM_DRM_PROTECTED",
-            "Stream uses unsupported DRM protection (" + out.drm_system + "). Radium does not circumvent DRM.");
-    }
-    if (out.tracks.empty()) {
-        return Result<StreamProbeResult>::Err("ERR_STREAM_INVALID_MANIFEST", "No downloadable tracks found in manifest");
-    }
-    return Result<StreamProbeResult>::Ok(std::move(out));
-}
+// ValidateManifestSafety() extracted to src/engine_stream/manifest_safety.cpp
+// WriteRestrictedResponseFile() & WriteNetscapeCookieFile() extracted to src/engine_stream/nm3u8dl_command_builder.cpp
+// ParseMetaJson() extracted to src/engine_stream/nm3u8dl_progress_parser.cpp
 
 Result<StreamProbeResult> Nm3u8dlReAdapter::ProbeManifest(
     const std::string& manifest_url,
@@ -2583,7 +2121,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                 if (root["requiresCipherExtraction"].as_bool(false) && video_url.empty()) requires_cipher = true;
                 if (!used_cached_quality_fallback && root["requiresAudioMux"].as_bool(false) && !wants_audio_only) requires_audio_mux = true;
             }
-        } catch (...) {}
+        } catch (const std::exception&) {}
     }
 
     if (video_url.empty() && (req_filter.empty() || req_filter == "best") && task.url.find("googlevideo.com") != std::string::npos) {
@@ -2865,7 +2403,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                         if (ex_res.ok()) {
                             parsed_yt = true;
                         }
-                    } catch (...) {}
+                    } catch (const std::exception&) {}
                 }
             }
 
@@ -2960,7 +2498,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                         task.status_detail = task.error_message;
                         return Result<std::filesystem::path>::Err(task.error_code, task.error_message);
                     }
-                } catch (...) {}
+                } catch (const std::exception&) {}
             }
         }
     }
@@ -3096,7 +2634,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
             if (std::regex_search(track_url, clen_match, kClenRegex)) {
                 try {
                     track_total = std::stoull(clen_match[1].str());
-                } catch (...) {}
+                } catch (const std::exception&) {}
             }
             const size_t track_slot = static_cast<size_t>(track_idx - 1);
             {

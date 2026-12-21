@@ -699,7 +699,7 @@ static TaskModel ParseTaskRow(sqlite3_stmt* stmt) {
         for (const auto& [k, v] : h_val.as_object()) {
             t.headers[k] = v.as_string();
         }
-    } catch (...) {}
+    } catch (const std::exception&) {}
 
     const void* blob_ptr = sqlite3_column_blob(stmt, 25);
     int blob_len = sqlite3_column_bytes(stmt, 25);
@@ -714,7 +714,7 @@ static TaskModel ParseTaskRow(sqlite3_stmt* stmt) {
                 for (const auto& [k, v] : a_val.as_object()) {
                     t.auth_headers[k] = v.as_string();
                 }
-            } catch (...) {}
+            } catch (const std::exception&) {}
         }
     }
 
@@ -754,7 +754,7 @@ static TaskModel ParseTaskRow(sqlite3_stmt* stmt) {
                 t.torrent_fastresume_filesize = static_cast<uint64_t>(s_val["torrent_fastresume_filesize"].as_int64(0));
             }
         }
-    } catch (...) {}
+    } catch (const std::exception&) {}
 
     t.expected_sha256 = ColText(stmt, 27);
     t.error_code = ColText(stmt, 28);
@@ -771,7 +771,7 @@ static TaskModel ParseTaskRow(sqlite3_stmt* stmt) {
                 }
             }
         }
-    } catch (...) {}
+    } catch (const std::exception&) {}
 
     t.schedule_stop_time_local = ColText(stmt, 31);
     t.created_at_ms = sqlite3_column_int64(stmt, 32);

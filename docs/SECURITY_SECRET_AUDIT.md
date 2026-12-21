@@ -14,7 +14,8 @@
 | `.radpart.json` sidecar `url` | Download folder sidecar | **Allowlist-redacted inside `SerializeManifest()`**: strips `user:pass@` userinfo, `#fragment`, and all query parameters not on the safe allowlist. |
 | `host_policy.host` | SQLite table `host_policy` | Hostname only — never full URL, path, query string, or credentials. |
 
-## Open License / Provenance Flags (Require Copyright Owner Confirmation)
-- `src/packs/specialized_packs.hpp:1` carries `// SPDX-License-Identifier: GPL-3.0-or-later` while the repository root license is Apache-2.0.
-- `src/remote/remote_control.hpp:1` carries `// SPDX-License-Identifier: GPL-3.0-or-later`.
-- Neither file has been silently relicensed; confirm full authorship/copyright before updating headers to `Apache-2.0`.
+## License / Provenance Status (Resolved)
+- `src/packs/specialized_packs.hpp:1` — verified sole repo authorship (`sayedalve`), matches `specialized_packs.cpp` (`Apache-2.0`); header unified to `// SPDX-License-Identifier: Apache-2.0`.
+- `src/remote/remote_control.hpp:1` — verified sole repo authorship (`sayedalve`), matches `remote_control.cpp` (`Apache-2.0`); header unified to `// SPDX-License-Identifier: Apache-2.0`.
+- `src/ui/views/desktop_actions_controller.cpp:1` — already `// SPDX-License-Identifier: Apache-2.0`.
+- Zero `GPL-3.0-or-later` SPDX headers remain under `src/`.

@@ -582,11 +582,11 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
     win32::UniqueHFont owned_title_font, owned_body_font, owned_bold_font, owned_small_font, owned_small_bold_font;
     if (ctx) {
         ctx->render_cache.EnsureFonts(m);
-        hFontTitle = ctx->render_cache.hFontTitle;
-        hFontBody = ctx->render_cache.hFontBody;
-        hFontBold = ctx->render_cache.hFontBold;
-        hFontSmall = ctx->render_cache.hFontSmall;
-        hFontSmallBold = ctx->render_cache.hFontSmallBold;
+        hFontTitle = ctx->render_cache.hFontTitle.get();
+        hFontBody = ctx->render_cache.hFontBody.get();
+        hFontBold = ctx->render_cache.hFontBold.get();
+        hFontSmall = ctx->render_cache.hFontSmall.get();
+        hFontSmallBold = ctx->render_cache.hFontSmallBold.get();
     }
     if (!hFontTitle) {
         owned_title_font.reset(CreateFontW(

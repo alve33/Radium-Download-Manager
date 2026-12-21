@@ -139,7 +139,7 @@ int main(int argc, char* argv[]) {
             std::string tok;
             while (std::getline(iss, tok, ',')) {
                 if (!tok.empty()) {
-                    try { select_indexes.push_back(static_cast<uint32_t>(std::stoul(tok))); } catch (...) {}
+                    try { select_indexes.push_back(static_cast<uint32_t>(std::stoul(tok))); } catch (const std::exception&) {}
                 }
             }
         } else if ((arg == "wait" || arg == "pause" || arg == "start" || arg == "remove") && mode.empty()) {

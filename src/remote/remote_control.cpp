@@ -1640,7 +1640,7 @@ std::optional<CrashMonitorArgs> CrashMonitorArgs::Parse(int argc, const char* co
         } else if (a == "--data" && i + 1 < argc) {
             out.data_dir = argv[++i];
         } else if (a == "--parent" && i + 1 < argc) {
-            try { out.parent_pid = static_cast<uint32_t>(std::stoul(argv[++i])); } catch (...) {}
+            try { out.parent_pid = static_cast<uint32_t>(std::stoul(argv[++i])); } catch (const std::exception&) {}
         }
     }
     if (!found || out.pipe_name.empty() || out.parent_pid == 0) return std::nullopt;

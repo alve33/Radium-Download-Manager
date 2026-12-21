@@ -214,7 +214,7 @@ int main(int argc, char* argv[]) {
                 try {
                     const auto p = std::stoul(argv[++i]);
                     if (p > 0 && p <= 65535) remote_port = static_cast<uint16_t>(p);
-                } catch (...) {}
+                } catch (const std::exception&) {}
             }
             else if (a == "--token" && i + 1 < argc) remote_token = argv[++i];
             else if (a == "--json") json_out = true;

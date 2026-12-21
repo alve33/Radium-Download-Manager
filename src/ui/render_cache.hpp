@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "ui/design_system.hpp"
+#include "common/win32_raii.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -28,32 +29,26 @@ public:
     }
 
     ~GdiPrimitiveCache() {
-        for (auto& [_, br] : m_brushes) {
-            if (br) DeleteObject(br);
+        m_brushes.clear();
+        m_pens.clear();
+        if (m_glass_dc && m_glass_old_bmp) {
+            SelectObject(m_glass_dc.get(), m_glass_old_bmp);
+            m_glass_old_bmp = nullptr;
         }
-        for (auto& [_, pn] : m_pens) {
-            if (pn) DeleteObject(pn);
-        }
-        if (m_glass_dc) {
-            if (m_glass_old_bmp) SelectObject(m_glass_dc, m_glass_old_bmp);
-            DeleteDC(m_glass_dc);
-        }
-        if (m_glass_bmp) DeleteObject(m_glass_bmp);
+        m_glass_bmp.reset();
+        m_glass_dc.reset();
     }
 
     HBRUSH GetSolidBrush(COLORREF color) {
         auto it = m_brushes.find(color);
         if (it != m_brushes.end()) {
-            return it->second;
+            return it->second.get();
         }
         if (m_brushes.size() >= 128) {
-            for (auto& [_, b] : m_brushes) {
-                if (b) DeleteObject(b);
-            }
             m_brushes.clear();
         }
         HBRUSH br = CreateSolidBrush(color);
-        m_brushes.emplace(color, br);
+        m_brushes.emplace(color, win32::UniqueHBrush(br));
         return br;
     }
 
@@ -63,22 +58,19 @@ public:
             : (static_cast<uint64_t>(static_cast<uint32_t>(border_w)) << 32) | static_cast<uint64_t>(color);
         auto it = m_pens.find(key);
         if (it != m_pens.end()) {
-            return it->second;
+            return it->second.get();
         }
         if (m_pens.size() >= 128) {
-            for (auto& [_, p] : m_pens) {
-                if (p) DeleteObject(p);
-            }
             m_pens.clear();
         }
         HPEN pen = (border_w > 0) ? CreatePen(PS_SOLID, border_w, color) : CreatePen(PS_NULL, 0, 0);
-        m_pens.emplace(key, pen);
+        m_pens.emplace(key, win32::UniqueHPen(pen));
         return pen;
     }
 
     bool EnsureGlassPixelSurface(HDC ref_dc, HDC& out_dc, uint32_t*& out_bits) {
         if (!m_glass_dc) {
-            m_glass_dc = CreateCompatibleDC(ref_dc);
+            m_glass_dc.reset(CreateCompatibleDC(ref_dc));
             if (!m_glass_dc) return false;
             BITMAPINFO bmi{};
             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -88,18 +80,18 @@ public:
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB;
             void* bits = nullptr;
-            m_glass_bmp = CreateDIBSection(m_glass_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+            m_glass_bmp.reset(CreateDIBSection(m_glass_dc.get(), &bmi, DIB_RGB_COLORS, &bits, nullptr, 0));
             if (!m_glass_bmp || !bits) {
-                DeleteDC(m_glass_dc);
-                m_glass_dc = nullptr;
+                m_glass_bmp.reset();
+                m_glass_dc.reset();
                 return false;
             }
             m_glass_bits = reinterpret_cast<uint32_t*>(bits);
-            m_glass_old_bmp = SelectObject(m_glass_dc, m_glass_bmp);
+            m_glass_old_bmp = SelectObject(m_glass_dc.get(), m_glass_bmp.get());
         }
-        out_dc = m_glass_dc;
+        out_dc = m_glass_dc.get();
         out_bits = m_glass_bits;
-        return m_glass_dc != nullptr && m_glass_bits != nullptr;
+        return m_glass_dc && m_glass_bits != nullptr;
     }
 
     std::wstring TruncateMiddleCached(HDC hdc, const std::wstring& filename, int max_w, int font_px) {
@@ -194,18 +186,18 @@ private:
         m_trunc_cache[key] = TruncEntry{src, max_w, font_px, trunc};
     }
 
-    std::unordered_map<COLORREF, HBRUSH> m_brushes;
-    std::unordered_map<uint64_t, HPEN> m_pens;
-    HDC m_glass_dc{nullptr};
-    HBITMAP m_glass_bmp{nullptr};
+    std::unordered_map<COLORREF, win32::UniqueHBrush> m_brushes;
+    std::unordered_map<uint64_t, win32::UniqueHPen> m_pens;
+    win32::UniqueHDc m_glass_dc;
+    win32::UniqueHBitmap m_glass_bmp;
     HGDIOBJ m_glass_old_bmp{nullptr};
     uint32_t* m_glass_bits{nullptr};
     std::unordered_map<uint64_t, TruncEntry> m_trunc_cache;
 };
 
 struct WindowPaintResources {
-    HDC back_dc{nullptr};
-    HBITMAP back_bmp{nullptr};
+    win32::UniqueHDc back_dc;
+    win32::UniqueHBitmap back_bmp;
     HGDIOBJ back_old_bmp{nullptr};
     int back_w{0};
     int back_h{0};
@@ -215,11 +207,11 @@ struct WindowPaintResources {
     int font_body_px{0};
     int font_bold_px{0};
     int font_caption_px{0};
-    HFONT hFontTitle{nullptr};
-    HFONT hFontBody{nullptr};
-    HFONT hFontBold{nullptr};
-    HFONT hFontSmall{nullptr};
-    HFONT hFontSmallBold{nullptr};
+    win32::UniqueHFont hFontTitle;
+    win32::UniqueHFont hFontBody;
+    win32::UniqueHFont hFontBold;
+    win32::UniqueHFont hFontSmall;
+    win32::UniqueHFont hFontSmallBold;
 
     ~WindowPaintResources() {
         DestroyBackbuffer();
@@ -230,23 +222,22 @@ struct WindowPaintResources {
         int tw = (std::max)(1, w);
         int th = (std::max)(1, h);
         if (!back_dc) {
-            back_dc = CreateCompatibleDC(hdc_screen);
+            back_dc.reset(CreateCompatibleDC(hdc_screen));
             if (!back_dc) return nullptr;
         }
         if (!back_bmp || back_w != tw || back_h != th) {
             if (back_bmp) {
-                if (back_old_bmp) SelectObject(back_dc, back_old_bmp);
-                DeleteObject(back_bmp);
-                back_bmp = nullptr;
+                if (back_old_bmp) SelectObject(back_dc.get(), back_old_bmp);
+                back_bmp.reset();
                 back_old_bmp = nullptr;
             }
-            back_bmp = CreateCompatibleBitmap(hdc_screen, tw, th);
+            back_bmp.reset(CreateCompatibleBitmap(hdc_screen, tw, th));
             if (!back_bmp) return nullptr;
-            back_old_bmp = SelectObject(back_dc, back_bmp);
+            back_old_bmp = SelectObject(back_dc.get(), back_bmp.get());
             back_w = tw;
             back_h = th;
         }
-        return back_dc;
+        return back_dc.get();
     }
 
     void EnsureFonts(const LayoutMetrics& m) {
@@ -265,11 +256,11 @@ struct WindowPaintResources {
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                 DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
         };
-        hFontTitle = mk(m.font_title_px, FW_SEMIBOLD);
-        hFontBody = mk(m.font_body_px, FW_NORMAL);
-        hFontBold = mk(m.font_body_strong_px, FW_SEMIBOLD);
-        hFontSmall = mk(m.font_caption_px, FW_NORMAL);
-        hFontSmallBold = mk(m.font_caption_px, FW_SEMIBOLD);
+        hFontTitle.reset(mk(m.font_title_px, FW_SEMIBOLD));
+        hFontBody.reset(mk(m.font_body_px, FW_NORMAL));
+        hFontBold.reset(mk(m.font_body_strong_px, FW_SEMIBOLD));
+        hFontSmall.reset(mk(m.font_caption_px, FW_NORMAL));
+        hFontSmallBold.reset(mk(m.font_caption_px, FW_SEMIBOLD));
         font_dpi = m.dpi;
         font_title_px = m.font_title_px;
         font_body_px = m.font_body_px;
@@ -281,32 +272,22 @@ private:
     void DestroyBackbuffer() {
         if (back_dc) {
             if (back_old_bmp) {
-                SelectObject(back_dc, back_old_bmp);
+                SelectObject(back_dc.get(), back_old_bmp);
                 back_old_bmp = nullptr;
             }
-            DeleteDC(back_dc);
-            back_dc = nullptr;
+            back_dc.reset();
         }
-        if (back_bmp) {
-            DeleteObject(back_bmp);
-            back_bmp = nullptr;
-        }
+        back_bmp.reset();
         back_w = 0;
         back_h = 0;
     }
 
     void DestroyFonts() {
-        auto del = [](HFONT& f) {
-            if (f) {
-                DeleteObject(f);
-                f = nullptr;
-            }
-        };
-        del(hFontTitle);
-        del(hFontBody);
-        del(hFontBold);
-        del(hFontSmall);
-        del(hFontSmallBold);
+        hFontTitle.reset();
+        hFontBody.reset();
+        hFontBold.reset();
+        hFontSmall.reset();
+        hFontSmallBold.reset();
     }
 };
 

@@ -86,7 +86,7 @@ std::string InjectAuthToken(const std::string& payload, const std::string& token
             parsed["authToken"] = token;
             return parsed.dump();
         }
-    } catch (...) {}
+    } catch (const std::exception&) {}
     return payload;
 }
 
@@ -100,7 +100,7 @@ std::string ExtractJsonRpcId(const std::string& payload) {
                 return it->second.dump();
             }
         }
-    } catch (...) {}
+    } catch (const std::exception&) {}
     return "null";
 }
 

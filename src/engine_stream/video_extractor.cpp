@@ -562,21 +562,21 @@ int64_t VideoExtractionManager::ParseUrlExpirationEpoch(const std::string& url) 
     if (std::regex_search(url, m, dec_exp_re) && m.size() > 1) {
         try {
             return std::stoll(m[1].str());
-        } catch (...) {}
+        } catch (const std::exception&) {}
     }
 
     static const std::regex hex_oe_re(R"((?:[?&])oe=([0-9a-fA-F]{8})(?:[&#]|$))");
     if (std::regex_search(url, m, hex_oe_re) && m.size() > 1) {
         try {
             return std::stoll(m[1].str(), nullptr, 16);
-        } catch (...) {}
+        } catch (const std::exception&) {}
     }
 
     static const std::regex hdnea_exp_re(R"(exp=(1[7-9]\d{8}|2\d{9}))", std::regex::icase);
     if (std::regex_search(url, m, hdnea_exp_re) && m.size() > 1) {
         try {
             return std::stoll(m[1].str());
-        } catch (...) {}
+        } catch (const std::exception&) {}
     }
 
     return 0;
@@ -852,7 +852,7 @@ Result<ExtractionMetadata> VideoExtractionManager::ParseBilibiliPlayInfoJson(
                     }
                 }
             }
-        } catch (...) {}
+        } catch (const std::exception&) {}
     }
 
     if (meta.title.empty()) {
@@ -1798,10 +1798,10 @@ Result<ExtractionMetadata> VideoExtractionManager::ParseHlsMasterPlaylist(
         vf.video_url = ResolveHlsUrl(master_url, l);
         uint64_t bw = 0;
         if (pending_inf.count("AVERAGE-BANDWIDTH")) {
-            try { bw = std::stoull(pending_inf["AVERAGE-BANDWIDTH"]); } catch (...) {}
+            try { bw = std::stoull(pending_inf["AVERAGE-BANDWIDTH"]); } catch (const std::exception&) {}
         }
         if (bw == 0 && pending_inf.count("BANDWIDTH")) {
-            try { bw = std::stoull(pending_inf["BANDWIDTH"]); } catch (...) {}
+            try { bw = std::stoull(pending_inf["BANDWIDTH"]); } catch (const std::exception&) {}
         }
         vf.tbr_kbps = bw / 1000ULL;
         if (pending_inf.count("RESOLUTION")) {
@@ -1810,11 +1810,11 @@ Result<ExtractionMetadata> VideoExtractionManager::ParseHlsMasterPlaylist(
                 try {
                     vf.width = static_cast<uint32_t>(std::stoul(pending_inf["RESOLUTION"].substr(0, x)));
                     vf.height = static_cast<uint32_t>(std::stoul(pending_inf["RESOLUTION"].substr(x + 1)));
-                } catch (...) {}
+                } catch (const std::exception&) {}
             }
         }
         if (pending_inf.count("FRAME-RATE")) {
-            try { vf.fps = std::stod(pending_inf["FRAME-RATE"]); } catch (...) {}
+            try { vf.fps = std::stod(pending_inf["FRAME-RATE"]); } catch (const std::exception&) {}
         }
         vf.has_video = (vf.width > 0 || vf.height > 0);
         vf.quality_label = vf.height > 0 ? (std::to_string(vf.height) + "p") : "Stream";
@@ -2007,7 +2007,7 @@ Result<ExtractionMetadata> RunYtDlpMetadataProbe(const ExtractionRequest& req) {
                         std::string vline;
                         while (std::getline(viss, vline)) {
                             if (vline.rfind("#EXTINF:", 0) == 0) {
-                                try { total_dur += std::stod(vline.substr(8)); } catch (...) {}
+                                try { total_dur += std::stod(vline.substr(8)); } catch (const std::exception&) {}
                             }
                         }
                         hls_res.value->duration_seconds = total_dur;
@@ -2468,69 +2468,7 @@ Result<ExtractionMetadata> VideoExtractionManager::ExtractMetadata(const Extract
     return res;
 }
 
-Result<ExtractedFormat> VideoExtractionManager::SelectBestFormat(
-    const ExtractionMetadata& metadata,
-    const std::string& preferred_quality_or_id) const {
-    if (metadata.formats.empty()) {
-        return Result<ExtractedFormat>::Err(
-            "ERR_EXTRACTOR_NO_VIDEO_FOUND",
-            "No downloadable formats available to select.");
-    }
-
-    std::string pref = ToLowerAscii(preferred_quality_or_id);
-    if (pref.empty() || pref == "best" || pref == "auto" || pref == "highest") {
-        for (const auto& f : metadata.formats) {
-            if (f.has_video && f.is_downloadable && !f.is_drm_protected) {
-                return Result<ExtractedFormat>::Ok(f);
-            }
-        }
-        return Result<ExtractedFormat>::Ok(metadata.formats.front());
-    }
-
-    if (pref.find("audio") != std::string::npos || pref == "m4a" || pref == "mp3") {
-        for (const auto& f : metadata.formats) {
-            if (!f.has_video && f.has_audio && f.is_downloadable) {
-                return Result<ExtractedFormat>::Ok(f);
-            }
-        }
-        if (!metadata.raw_audio_streams.empty()) {
-            return Result<ExtractedFormat>::Ok(metadata.raw_audio_streams.front());
-        }
-    }
-
-    for (const auto& f : metadata.formats) {
-        if (!f.is_downloadable || f.is_drm_protected) continue;
-        if (ToLowerAscii(f.format_id) == pref || ToLowerAscii(f.quality_label) == pref) {
-            return Result<ExtractedFormat>::Ok(f);
-        }
-    }
-
-    uint32_t target_h = 0;
-    if (pref.find("4k") != std::string::npos || pref.find("2160") != std::string::npos) target_h = 2160;
-    else if (pref.find("2k") != std::string::npos || pref.find("1440") != std::string::npos) target_h = 1440;
-    else {
-        static const std::regex h_re(R"((\d{3,4})p?)");
-        std::smatch m;
-        if (std::regex_search(pref, m, h_re) && m.size() > 1) {
-            target_h = static_cast<uint32_t>(std::stoul(m[1].str()));
-        }
-    }
-
-    if (target_h > 0) {
-        for (const auto& f : metadata.formats) {
-            if (f.has_video && f.is_downloadable && !f.is_drm_protected && f.height == target_h) {
-                return Result<ExtractedFormat>::Ok(f);
-            }
-        }
-        for (const auto& f : metadata.formats) {
-            if (f.has_video && f.is_downloadable && !f.is_drm_protected && f.height > 0 && f.height <= target_h) {
-                return Result<ExtractedFormat>::Ok(f);
-            }
-        }
-    }
-
-    return Result<ExtractedFormat>::Ok(metadata.formats.front());
-}
+// SelectBestFormat() extracted to src/engine_stream/format_selector.cpp
 
 void VideoExtractionManager::InvalidateCacheForUrl(const std::string& url) {
     std::string norm = NormalizeExtractorUrl(url);
@@ -3024,12 +2962,12 @@ Result<BiliUrlInfo> BilibiliHelper::ParseBilibiliUrl(const std::string& url) {
                             for (int p = std::min(a, b); p <= std::max(a, b) && info.selected_pages.size() < 500; ++p) {
                                 if (p >= 1) info.selected_pages.push_back(p);
                             }
-                        } catch (...) {}
+                        } catch (const std::exception&) {}
                     } else if (!tok.empty()) {
                         try {
                             int p = std::stoi(tok);
                             if (p >= 1) info.selected_pages.push_back(p);
-                        } catch (...) {}
+                        } catch (const std::exception&) {}
                     }
                 }
             }
@@ -3040,20 +2978,20 @@ Result<BiliUrlInfo> BilibiliHelper::ParseBilibiliUrl(const std::string& url) {
         try {
             info.mid = std::stoull(m[1].str());
             info.season_id = std::stoull(m[2].str());
-        } catch (...) {}
+        } catch (const std::exception&) {}
         return Result<BiliUrlInfo>::Ok(std::move(info));
     }
     if (std::regex_search(url, m, kFavRe)) {
-        try { info.mid = std::stoull(m[1].str()); } catch (...) {}
+        try { info.mid = std::stoull(m[1].str()); } catch (const std::exception&) {}
         static const std::regex kFidRe(R"((?:^|[?&])fid=(\d+))");
         std::smatch fm;
         if (std::regex_search(url, fm, kFidRe)) {
-            try { info.favorite_id = std::stoull(fm[1].str()); } catch (...) {}
+            try { info.favorite_id = std::stoull(fm[1].str()); } catch (const std::exception&) {}
         }
         return Result<BiliUrlInfo>::Ok(std::move(info));
     }
     if (std::regex_search(url, m, kMlRe)) {
-        try { info.favorite_id = std::stoull(m[1].str()); } catch (...) {}
+        try { info.favorite_id = std::stoull(m[1].str()); } catch (const std::exception&) {}
         return Result<BiliUrlInfo>::Ok(std::move(info));
     }
     return Result<BiliUrlInfo>::Err("ERR_BILI_INVALID_URL", "Not a recognized Bilibili video/season/favorite URL");
@@ -3214,74 +3152,7 @@ std::string BilibiliHelper::ConvertDanmakuToAss(const std::vector<DanmakuItem>& 
     return oss.str();
 }
 
-uint8_t VideoExtractionManager::PictureRank(std::string_view vcodec) noexcept {
-    if (vcodec.empty()) return 1;
-    std::string c(vcodec);
-    std::transform(c.begin(), c.end(), c.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    if (c == "none") return 0;
-    auto starts = [&](std::initializer_list<const char*> prefixes) {
-        for (const char* p : prefixes) {
-            if (c.rfind(p, 0) == 0) return true;
-        }
-        return false;
-    };
-    if (starts({"av01", "av1"})) return 10;
-    if (starts({"vp9.2", "vp09.02", "vp9.02", "vp09.2"})) return 9;
-    if (starts({"vp9", "vp09"})) return 8;
-    if (starts({"h265", "x265", "hv", "hev"})) return 7;
-    if (starts({"h264", "x264", "avc"})) return 6;
-    if (starts({"vp8", "vp08"})) return 5;
-    if (starts({"mp4v", "h263"})) return 4;
-    if (starts({"theora"})) return 3;
-    return 2;
-}
-
-uint8_t VideoExtractionManager::SoundRank(std::string_view acodec) noexcept {
-    if (acodec.empty()) return 1;
-    std::string c(acodec);
-    std::transform(c.begin(), c.end(), c.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    if (c == "none") return 0;
-    auto starts = [&](std::initializer_list<const char*> prefixes) {
-        for (const char* p : prefixes) {
-            if (c.rfind(p, 0) == 0) return true;
-        }
-        return false;
-    };
-    if (starts({"flac", "alac"})) return 13;
-    if (starts({"wav", "aiff"})) return 12;
-    if (starts({"opus"})) return 11;
-    if (starts({"vorbis", "ogg"})) return 10;
-    if (starts({"aac"})) return 9;
-    if (starts({"m4", "mp4"})) return 8;
-    if (starts({"mp3"})) return 7;
-    if (starts({"ac4", "ac-4"})) return 6;
-    if (starts({"ec3", "eac3", "ec-3", "eac-3", "e-ac-3", "e-ac3"})) return 5;
-    if (starts({"ac3", "ac-3"})) return 4;
-    if (starts({"dts"})) return 3;
-    return 2;
-}
-
-std::string VideoExtractionManager::CodecDisplayName(std::string_view vcodec) {
-    if (vcodec.empty()) return {};
-    std::string c(vcodec);
-    while (!c.empty() && std::isspace(static_cast<unsigned char>(c.front()))) c.erase(c.begin());
-    while (!c.empty() && std::isspace(static_cast<unsigned char>(c.back()))) c.pop_back();
-    std::transform(c.begin(), c.end(), c.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    if (c.rfind("dvh", 0) == 0) return "H.265";
-    if (c.rfind("dav1", 0) == 0) return "AV1";
-    if (c.rfind("dva", 0) == 0) return "H.264";
-    switch (PictureRank(c)) {
-        case 10: return "AV1";
-        case 8:
-        case 9: return "VP9";
-        case 7: return "H.265";
-        case 6: return "H.264";
-        case 5: return "VP8";
-        case 4: return (c.rfind("mp4v", 0) == 0) ? "MPEG-4" : "H.263";
-        case 3: return "Theora";
-        default: return {};
-    }
-}
+// PictureRank(), SoundRank(), CodecDisplayName() extracted to src/engine_stream/format_selector.cpp
 
 VideoExtractionManager::BgutilPotStatus VideoExtractionManager::DetectBgutilPotProvider() {
     BgutilPotStatus st;

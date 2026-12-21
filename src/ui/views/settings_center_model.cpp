@@ -576,6 +576,7 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
     const auto saved = m_controller.GetSettings();
     const auto& s = m_draft_settings;
     std::string def_dir = PathSanitizer::GetDefaultDownloadsDir(PathSanitizer::GetExecutableDir()).string();
+    const auto bstat = GetBrowserIntegrationStatus();
 
     std::vector<SettingItemView> items;
     auto add_item = [&](
@@ -609,6 +610,7 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
     };
 
     // 1. General
+    const auto build_general = [&]() {
     add_item(
         "start_minimized", SettingsCategory::kGeneral, "Startup & Window Behavior",
         "Start Minimised to System Tray",
@@ -634,8 +636,10 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
     add_item("theme", SettingsCategory::kGeneral, "Interface & Accessibility",
         "Appearance", "Choose System to follow Windows automatically, or select Light or Dark.",
         SettingControlType::kDropdown, theme_label, "System", false, s.theme != saved.theme);
+    };
 
     // 2. Downloads & Queue
+    const auto build_downloads = [&]() {
     add_item(
         "max_concurrent_tasks", SettingsCategory::kDownloads, "Queue Concurrency",
         "Maximum Simultaneous Downloads",
@@ -678,8 +682,10 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
         SettingControlType::kDropdown,
         s.queue_completion_action, "NONE",
         false, s.queue_completion_action != saved.queue_completion_action);
+    };
 
     // 3. Save Locations
+    const auto build_save_locations = [&]() {
     add_item(
         "default_download_dir", SettingsCategory::kSaveLocations, "Destination Folders",
         "Default Download Directory",
@@ -696,8 +702,10 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
             std::to_string(s.site_rules.size()) + " rules", "0 rules",
             false, false);
     }
+    };
 
     // 4. Connections & Speed Limits
+    const auto build_network = [&]() {
     add_item(
         "default_connections_per_task", SettingsCategory::kConnectionsAndSpeed, "Segmented HTTP Engine",
         "Default Connections per Task",
@@ -754,8 +762,10 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
         SettingControlType::kDiagnosticReadOnly,
         s.server_auth_username.empty() ? "(None)" : s.server_auth_username, "(None)",
         false, s.server_auth_username != saved.server_auth_username);
+    };
 
     // 5. Browser Integration
+    const auto build_browser = [&]() {
     add_item(
         "browser_capture_enabled", SettingsCategory::kBrowserIntegration, "Extension Capture & Interception",
         "Enable Browser Download & Media Capture",
@@ -770,7 +780,6 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
         SettingControlType::kDropdown,
         FormatBytes(s.min_capture_size_bytes), "1.0 MiB",
         false, s.min_capture_size_bytes != saved.min_capture_size_bytes);
-    auto bstat = GetBrowserIntegrationStatus();
     const auto ext_onboarding = m_controller.GetExtensionOnboardingState();
     const auto ext_dir = radium::core::ExtensionInstaller::DefaultInstallDir(
         m_controller.GetConfig().state_db_path.parent_path());
@@ -794,8 +803,10 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
         SettingControlType::kDiagnosticReadOnly,
         bstat.ipc_server_running ? "Connected" : "Standby", "Connected",
         bstat.ipc_server_running, false);
+    };
 
     // 7. Notifications
+    const auto build_notifications = [&]() {
     add_item(
         "show_completion_notification", SettingsCategory::kNotifications, "System Tray Notifications",
         "Show Completion & Error Notifications",
@@ -803,8 +814,10 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
         SettingControlType::kToggleSwitch,
         s.show_completion_notification ? "Enabled" : "Muted", "Enabled",
         s.show_completion_notification, s.show_completion_notification != saved.show_completion_notification);
+    };
 
     // 7b. Integrations & Remote (Remote Control, Aria2 RPC, Click'n'Load 2, Debrid)
+    const auto build_integrations = [&]() {
     add_item(
         "remote_control_enabled", SettingsCategory::kBrowserIntegration, "Remote Control Server",
         "Enable Remote Control API",
@@ -989,8 +1002,10 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
         "Store an encrypted API key (Windows DPAPI) for the selected Debrid provider.",
         SettingControlType::kActionButton,
         s.debrid_api_key_encrypted.empty() ? "Set API Key" : "Key Saved", "", false, false);
+    };
 
     // 8. Keyboard Shortcuts (read-only; shortcuts are not customizable)
+    const auto build_shortcuts = [&]() {
     const auto add_shortcut = [&](std::string key, std::string action, std::string chord) {
         add_item(
             std::move(key), SettingsCategory::kKeyboardShortcuts, "Keyboard Shortcuts",
@@ -1007,8 +1022,10 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
     add_shortcut("shortcut_close_settings", "Close Settings Center", "Esc");
     add_shortcut("shortcut_select_rows", "Move selection between tasks", "Up / Down");
     add_shortcut("shortcut_select_edges", "Select first or last task", "Home / End");
+    };
 
     // 9. About & Diagnostics
+    const auto build_about = [&]() {
     auto ab = GetAboutDialogView();
     add_item(
         "diag_app_summary", SettingsCategory::kAboutAndDiagnostics, "About Radium",
@@ -1075,6 +1092,17 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
         ab.repository_url,
         SettingControlType::kActionButton,
         "Open GitHub", "", false, false);
+    };
+
+    build_general();
+    build_downloads();
+    build_save_locations();
+    build_network();
+    build_browser();
+    build_notifications();
+    build_integrations();
+    build_shortcuts();
+    build_about();
 
     return items;
 }

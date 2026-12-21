@@ -80,7 +80,7 @@ std::optional<std::string> LookupHashInManifest(
                 }
             }
         }
-    } catch (...) {}
+    } catch (const std::exception&) {}
 
     // Support SHA2-256SUMS format: "<64-hex>  <filename>"
     std::istringstream lss(content);
@@ -314,7 +314,7 @@ Result<std::filesystem::path> BinaryVerifier::StageAndVerifyToolBinary(
                     }
                 }
             }
-        } catch (...) {}
+        } catch (const std::exception&) {}
     }
     entries[ToLowerAscii(filename)] = expected_lower;
 

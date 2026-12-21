@@ -164,7 +164,7 @@ void DownloadController::LoadPersistedSettingsLocked() {
         m_cfg.min_split_bytes = m_settings.min_split_bytes;
         m_max_concurrent.store(m_settings.max_concurrent_tasks);
         m_global_speed_limit_bps.store(m_settings.speed_limit_bps);
-    } catch (...) {}
+    } catch (const std::exception&) {}
 }
 
 std::string SerializeAppSettings(const AppSettings& settings) {
@@ -259,7 +259,7 @@ DownloadController::ExtensionOnboardingState DownloadController::GetExtensionOnb
         state.installed_version = val["installedVersion"].as_string("");
         state.installed_commit = val["installedCommit"].as_string("");
         state.install_dir = val["installDir"].as_string("");
-    } catch (...) {}
+    } catch (const std::exception&) {}
     return state;
 }
 
@@ -286,7 +286,7 @@ Result<void> DownloadController::MarkExtensionOnboardingDisplayed(const std::str
                 state.installed_commit = val["installedCommit"].as_string("");
                 state.install_dir = val["installDir"].as_string("");
             }
-        } catch (...) {}
+        } catch (const std::exception&) {}
     }
 
     json::Value obj = json::Object{};
@@ -313,7 +313,7 @@ Result<void> DownloadController::RecordInstalledExtension(
                 std::string existing_action = val["action"].as_string("");
                 if (!existing_action.empty()) prev_action = existing_action;
             }
-        } catch (...) {}
+        } catch (const std::exception&) {}
     }
 
     json::Value obj = json::Object{};

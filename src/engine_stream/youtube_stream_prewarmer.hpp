@@ -84,7 +84,7 @@ public:
         if (std::regex_search(url, m, kExpireRe)) {
             try {
                 return std::stoull(m[1].str());
-            } catch (...) {}
+            } catch (const std::exception&) {}
         }
         return 0;
     }

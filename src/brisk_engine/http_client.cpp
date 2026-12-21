@@ -233,7 +233,7 @@ bool IsLoopbackHost(std::string_view host) {
             try {
                 int oct = std::stoi(h.substr(4, dot2 - 4));
                 if (oct >= 16 && oct <= 31) return true;
-            } catch (...) {}
+            } catch (const std::exception&) {}
         }
     }
     return false;
@@ -321,7 +321,7 @@ void PopulateHeaderField(HttpResponseMeta& meta, const std::string& k, const std
         try {
             meta.content_length = std::stoull(v);
             meta.has_content_length = true;
-        } catch (...) {}
+        } catch (const std::exception&) {}
     } else if (kl == "transfer-encoding") {
         if (ToLower(v).find("chunked") != std::string::npos) {
             meta.is_chunked = true;

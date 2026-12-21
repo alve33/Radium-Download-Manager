@@ -4,6 +4,7 @@
 #include "ui/design/win32_theme_helpers.hpp"
 #include "ui/localization.hpp"
 #include "ui/render_cache.hpp"
+#include "common/win32_raii.hpp"
 #include "ui/startup_log_dialog.hpp"
 #include "ui/extension_setup_dialog.hpp"
 #include "security/admin_check.hpp"
@@ -478,31 +479,29 @@ void DrawThemeGlyphGdi(HDC hdc, const RECT& rc, ColorRgba col, ColorRgba cutout,
     const int glyph_size = static_cast<int>(std::min(rc.right - rc.left, rc.bottom - rc.top));
     const int radius = std::max(4, glyph_size / 4);
     const int stroke = std::max(1, glyph_size / 18);
-    HPEN pen = CreatePen(PS_SOLID, stroke, col.ToWin32ColorRef());
-    HPEN cutout_pen = CreatePen(PS_SOLID, 1, cutout.ToWin32ColorRef());
-    HBRUSH brush = CreateSolidBrush(col.ToWin32ColorRef());
-    HBRUSH cutout_brush = CreateSolidBrush(cutout.ToWin32ColorRef());
-    HGDIOBJ old_pen = SelectObject(hdc, pen);
-    HGDIOBJ old_brush = SelectObject(hdc, brush);
+    win32::UniqueHPen pen(CreatePen(PS_SOLID, stroke, col.ToWin32ColorRef()));
+    win32::UniqueHPen cutout_pen(CreatePen(PS_SOLID, 1, cutout.ToWin32ColorRef()));
+    win32::UniqueHBrush brush(CreateSolidBrush(col.ToWin32ColorRef()));
+    win32::UniqueHBrush cutout_brush(CreateSolidBrush(cutout.ToWin32ColorRef()));
+    win32::UniqueSelectObject old_pen(hdc, pen.get());
+    win32::UniqueSelectObject old_brush(hdc, brush.get());
     if (show_moon) {
         Ellipse(hdc, cx - radius, cy - radius, cx + radius + 1, cy + radius + 1);
-        HGDIOBJ previous_brush = SelectObject(hdc, cutout_brush);
-        HGDIOBJ previous_pen = SelectObject(hdc, cutout_pen);
+        win32::UniqueSelectObject previous_brush(hdc, cutout_brush.get());
+        win32::UniqueSelectObject previous_pen(hdc, cutout_pen.get());
         const int inner_radius = std::max(3, radius - 1);
         const int crescent_offset = std::max(2, radius / 2);
         Ellipse(hdc, cx - inner_radius + crescent_offset, cy - inner_radius - 1,
                 cx + inner_radius + crescent_offset, cy + inner_radius + 1);
-        SelectObject(hdc, previous_pen);
-        SelectObject(hdc, previous_brush);
     } else {
         // A clean outlined center and short, evenly spaced rays read as a
         // modern sun glyph at toolbar scale without the heavy spoked look.
         const int center_radius = std::max(2, glyph_size / 11);
         const int ring_radius = std::max(center_radius + 2, glyph_size / 5);
-        HGDIOBJ previous_brush = SelectObject(hdc, cutout_brush);
-        HGDIOBJ previous_pen = SelectObject(hdc, pen);
+        win32::UniqueSelectObject previous_brush(hdc, cutout_brush.get());
+        win32::UniqueSelectObject previous_pen(hdc, pen.get());
         Ellipse(hdc, cx - ring_radius, cy - ring_radius, cx + ring_radius + 1, cy + ring_radius + 1);
-        SelectObject(hdc, brush);
+        SelectObject(hdc, brush.get());
         Ellipse(hdc, cx - center_radius, cy - center_radius,
                 cx + center_radius + 1, cy + center_radius + 1);
         for (int ray = 0; ray < 8; ++ray) {
@@ -516,15 +515,7 @@ void DrawThemeGlyphGdi(HDC hdc, const RECT& rc, ColorRgba col, ColorRgba cutout,
             MoveToEx(hdc, x1, y1, nullptr);
             LineTo(hdc, x2, y2);
         }
-        SelectObject(hdc, previous_pen);
-        SelectObject(hdc, previous_brush);
     }
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    DeleteObject(brush);
-    DeleteObject(cutout_brush);
-    DeleteObject(cutout_pen);
-    DeleteObject(pen);
 }
 
 void DrawSlidersGlyphGdi(HDC hdc, const RECT& rc, ColorRgba col) {
@@ -543,15 +534,11 @@ void DrawCaretGlyphGdi(HDC hdc, int cx, int cy, ColorRgba col, bool up) {
         pts[1] = {cx, cy + 2};
         pts[2] = {cx + w, cy - 2};
     }
-    HPEN hPen = CreatePen(PS_SOLID, 1, col.ToWin32ColorRef());
-    HBRUSH hBrush = CreateSolidBrush(col.ToWin32ColorRef());
-    HGDIOBJ oldPen = SelectObject(hdc, hPen);
-    HGDIOBJ oldBrush = SelectObject(hdc, hBrush);
+    win32::UniqueHPen hPen(CreatePen(PS_SOLID, 1, col.ToWin32ColorRef()));
+    win32::UniqueHBrush hBrush(CreateSolidBrush(col.ToWin32ColorRef()));
+    win32::UniqueSelectObject oldPen(hdc, hPen.get());
+    win32::UniqueSelectObject oldBrush(hdc, hBrush.get());
     Polygon(hdc, pts, 3);
-    SelectObject(hdc, oldBrush);
-    SelectObject(hdc, oldPen);
-    DeleteObject(hBrush);
-    DeleteObject(hPen);
 }
 
 void DrawFunnelGlyphGdi(HDC hdc, int x, int y, int size, ColorRgba col) {
@@ -561,44 +548,34 @@ void DrawFunnelGlyphGdi(HDC hdc, int x, int y, int size, ColorRgba col) {
         {x + size / 2 + 1, y + size - 2},
         {x + size / 2 - 1, y + size - 2}
     };
-    HPEN hPen = CreatePen(PS_SOLID, 1, col.ToWin32ColorRef());
-    HBRUSH hBrush = CreateSolidBrush(col.ToWin32ColorRef());
-    HGDIOBJ oldPen = SelectObject(hdc, hPen);
-    HGDIOBJ oldBrush = SelectObject(hdc, hBrush);
+    win32::UniqueHPen hPen(CreatePen(PS_SOLID, 1, col.ToWin32ColorRef()));
+    win32::UniqueHBrush hBrush(CreateSolidBrush(col.ToWin32ColorRef()));
+    win32::UniqueSelectObject oldPen(hdc, hPen.get());
+    win32::UniqueSelectObject oldBrush(hdc, hBrush.get());
     Polygon(hdc, pts, 4);
-    SelectObject(hdc, oldBrush);
-    SelectObject(hdc, oldPen);
-    DeleteObject(hBrush);
-    DeleteObject(hPen);
 }
 
 void DrawHamburgerGlyphGdi(HDC hdc, int x, int y, int w, int h, ColorRgba col) {
-    HPEN hPen = CreatePen(PS_SOLID, 1, col.ToWin32ColorRef());
-    HGDIOBJ oldPen = SelectObject(hdc, hPen);
+    win32::UniqueHPen hPen(CreatePen(PS_SOLID, 1, col.ToWin32ColorRef()));
+    win32::UniqueSelectObject oldPen(hdc, hPen.get());
     int y0 = y + 1;
     int y1 = y + h / 2;
     int y2 = y + h - 2;
     MoveToEx(hdc, x, y0, nullptr); LineTo(hdc, x + w, y0);
     MoveToEx(hdc, x, y1, nullptr); LineTo(hdc, x + w, y1);
     MoveToEx(hdc, x, y2, nullptr); LineTo(hdc, x + w, y2);
-    SelectObject(hdc, oldPen);
-    DeleteObject(hPen);
 }
 
 void DrawTimerClockGdi(HDC hdc, int x, int y, int radius, ColorRgba col) {
-    HPEN hPen = CreatePen(PS_SOLID, 1, col.ToWin32ColorRef());
-    HGDIOBJ oldPen = SelectObject(hdc, hPen);
-    HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    win32::UniqueHPen hPen(CreatePen(PS_SOLID, 1, col.ToWin32ColorRef()));
+    win32::UniqueSelectObject oldPen(hdc, hPen.get());
+    win32::UniqueSelectObject oldBrush(hdc, GetStockObject(NULL_BRUSH));
 
     Ellipse(hdc, x - radius, y - radius, x + radius, y + radius);
     MoveToEx(hdc, x, y, nullptr);
     LineTo(hdc, x, y - radius + 3);
     MoveToEx(hdc, x, y, nullptr);
     LineTo(hdc, x + radius - 4, y);
-
-    SelectObject(hdc, oldBrush);
-    SelectObject(hdc, oldPen);
-    DeleteObject(hPen);
 }
 
 HICON CreateRadiumAppIcon() {
@@ -611,7 +588,7 @@ HICON CreateRadiumAppIcon() {
 
     int size = 32;
     HDC hdcScreen = GetDC(nullptr);
-    HDC hdc = CreateCompatibleDC(hdcScreen);
+    win32::UniqueHDc hdc(CreateCompatibleDC(hdcScreen));
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = size;
@@ -620,41 +597,36 @@ HICON CreateRadiumAppIcon() {
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
     void* bits = nullptr;
-    HBITMAP hbmColor = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    HGDIOBJ oldBm = SelectObject(hdc, hbmColor);
+    win32::UniqueHBitmap hbmColor(CreateDIBSection(hdc.get(), &bi, DIB_RGB_COLORS, &bits, nullptr, 0));
+    {
+        win32::UniqueSelectObject oldBm(hdc.get(), hbmColor.get());
 
-    RECT rc{0, 0, size, size};
-    HBRUSH bgBr = CreateSolidBrush(RGB(0x16, 0x16, 0x18));
-    FillRect(hdc, &rc, bgBr);
-    DeleteObject(bgBr);
+        RECT rc{0, 0, size, size};
+        win32::UniqueHBrush bgBr(CreateSolidBrush(RGB(0x16, 0x16, 0x18)));
+        FillRect(hdc.get(), &rc, bgBr.get());
 
-    RECT sqRc{2, 2, size - 2, size - 2};
-    DrawRoundedBoxGdi(hdc, sqRc, 8, {0xFF, 0x47, 0x57, 255}, {0xFF, 0x47, 0x57, 255}, 1);
+        RECT sqRc{2, 2, size - 2, size - 2};
+        DrawRoundedBoxGdi(hdc.get(), sqRc, 8, {0xFF, 0x47, 0x57, 255}, {0xFF, 0x47, 0x57, 255}, 1);
 
-    HFONT hFont = CreateFontW(
-        -20, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    HGDIOBJ oldFont = SelectObject(hdc, hFont);
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, RGB(255, 255, 255));
-    RECT textRc{2, 2, size - 2, size - 2};
-    DrawTextW(hdc, L"R", 1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(hdc, oldFont);
-    DeleteObject(hFont);
-
-    SelectObject(hdc, oldBm);
-    DeleteDC(hdc);
+        win32::UniqueHFont hFont(CreateFontW(
+            -20, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+        win32::UniqueSelectObject oldFont(hdc.get(), hFont.get());
+        SetBkMode(hdc.get(), TRANSPARENT);
+        SetTextColor(hdc.get(), RGB(255, 255, 255));
+        RECT textRc{2, 2, size - 2, size - 2};
+        DrawTextW(hdc.get(), L"R", 1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    hdc.reset();
     ReleaseDC(nullptr, hdcScreen);
 
-    HBITMAP hbmMask = CreateBitmap(size, size, 1, 1, nullptr);
+    win32::UniqueHBitmap hbmMask(CreateBitmap(size, size, 1, 1, nullptr));
     ICONINFO ii{};
     ii.fIcon = TRUE;
-    ii.hbmMask = hbmMask;
-    ii.hbmColor = hbmColor;
+    ii.hbmMask = hbmMask.get();
+    ii.hbmColor = hbmColor.get();
     s_cached_icon = CreateIconIndirect(&ii);
-    DeleteObject(hbmColor);
-    DeleteObject(hbmMask);
     return s_cached_icon;
 }
 

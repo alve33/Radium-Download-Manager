@@ -338,7 +338,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                             ctx->has_manifest_qualities = true;
                         }
                     }
-                } catch (...) {}
+                } catch (const std::exception&) {}
             }
 
             if (ctx->quality_choices.empty()) {
@@ -372,7 +372,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                             low_init = ToLowerStr(mroot["resolution"].as_string());
                         }
                     }
-                } catch (...) {}
+                } catch (const std::exception&) {}
             }
 
             bool matched_explicit = false;
@@ -901,7 +901,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                                         if (!qc.resolution.empty()) mroot["resolution"] = qc.resolution;
                                         next_draft.stream_options.cached_manifest_body = mroot.dump();
                                     }
-                                } catch (...) {}
+                                } catch (const std::exception&) {}
                             }
                             auto new_res = ctx->controller->BeginSpeculativeOffer(next_draft, nullptr);
                             if (new_res.ok()) {
@@ -1281,7 +1281,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                                         if (qc.itag > 0) jroot["selectedItag"] = qc.itag;
                                         t.stream_options.cached_manifest_body = jroot.dump();
                                     }
-                                } catch (...) {}
+                                } catch (const std::exception&) {}
                             }
                         }
 

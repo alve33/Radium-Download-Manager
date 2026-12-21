@@ -402,7 +402,7 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                                 try {
                                     start_s = std::stod(s_range.substr(0, dash));
                                     end_s = std::stod(s_range.substr(dash + 1));
-                                } catch (...) {}
+                                } catch (const std::exception&) {}
                             }
                             if (end_s > start_s) {
                                 std::filesystem::path fp = std::filesystem::path(t->save_dir) / t->file_name;
@@ -457,7 +457,7 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                                         hashes.push_back(h.as_string());
                                     }
                                 }
-                            } catch (...) {}
+                            } catch (const std::exception&) {}
                             if (block_size > 0 && !hashes.empty()) {
                                 std::atomic<bool> cancel_flag{false};
                                 uint64_t bytes_repaired = 0;
@@ -1415,7 +1415,7 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                         std::to_wstring(s.max_concurrent_tasks), conc_w)) {
                     try {
                         s.max_concurrent_tasks = static_cast<uint32_t>(std::clamp(std::stoi(WToUtf8(conc_w)), 1, 32));
-                    } catch (...) {}
+                    } catch (const std::exception&) {}
                 }
                 ctx->controller->UpdateSettings(s);
                 ctx->view->SetFeedbackMessage("Setup Wizard saved settings (theme=" + s.theme_preset +

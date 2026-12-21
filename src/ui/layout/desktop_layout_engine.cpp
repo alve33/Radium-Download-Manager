@@ -1613,7 +1613,7 @@ void DesktopView::LoadColumnWidthsFromSettings() {
         while (std::getline(ss, token, ',')) {
             try {
                 widths.push_back(std::stoi(token));
-            } catch (...) {}
+            } catch (const std::exception&) {}
         }
         if (widths.size() >= 6) {
             widths[1] = std::max(widths[1], 150);

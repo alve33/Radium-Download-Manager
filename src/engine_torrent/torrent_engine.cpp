@@ -323,7 +323,7 @@ public:
             auto params = m_session->session_state(lt::session::save_dht_state);
             auto buf = lt::write_session_params_buf(params, lt::session::save_dht_state);
             WriteFileAtomic(GetDhtStatePath(), buf);
-        } catch (...) {}
+        } catch (const std::exception&) {}
     }
 
     void RegisterHandle(const std::string& task_id, const lt::torrent_handle& h, const std::filesystem::path& resume_path = {}) {
@@ -465,7 +465,7 @@ public:
                 auto params = m_session->session_state(lt::session::save_dht_state);
                 auto buf = lt::write_session_params_buf(params, lt::session::save_dht_state);
                 WriteFileAtomic(GetDhtStatePath(), buf);
-            } catch (...) {}
+            } catch (const std::exception&) {}
 
             m_session->abort();
             ses_to_close = std::move(m_session);
@@ -1335,7 +1335,7 @@ std::vector<RssTorrentArticle> RssTorrentFeedParser::ParseFeedXml(const std::str
                     art.torrent_url = u;
                     std::string len_s = ExtractXmlAttrValue(attrs, "length");
                     if (!len_s.empty()) {
-                        try { art.size_bytes = std::stoull(len_s); } catch (...) {}
+                        try { art.size_bytes = std::stoull(len_s); } catch (const std::exception&) {}
                     }
                     break;
                 }
@@ -1366,7 +1366,7 @@ std::optional<RssEpisode> RssTorrentFeedParser::ExtractEpisode(const std::string
                 static_cast<uint32_t>(std::stoul(m[1].str())),
                 static_cast<uint32_t>(std::stoul(m[2].str()))
             };
-        } catch (...) {}
+        } catch (const std::exception&) {}
     }
     return std::nullopt;
 }
@@ -1430,7 +1430,7 @@ bool RssTorrentFeedParser::MatchesFilter(
                         break;
                     }
                 }
-            } catch (...) {}
+            } catch (const std::exception&) {}
         }
         if (!matched) return false;
     }

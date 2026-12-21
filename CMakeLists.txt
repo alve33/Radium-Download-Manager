@@ -143,7 +143,11 @@ add_library(radium_engines STATIC
     src/brisk_engine/site_handlers.cpp
     src/brisk_engine/http_download_engine.cpp
     src/brisk_engine/segment_planner.cpp
+    src/engine_stream/manifest_safety.cpp
+    src/engine_stream/nm3u8dl_command_builder.cpp
+    src/engine_stream/nm3u8dl_progress_parser.cpp
     src/engine_stream/nm3u8dl_re_adapter.cpp
+    src/engine_stream/format_selector.cpp
     src/engine_stream/video_extractor.cpp
     src/packs/specialized_packs.cpp
     src/remote/aria2_notify.cpp

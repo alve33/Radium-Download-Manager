@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include <cassert>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
@@ -62,13 +63,15 @@ public:
             to_join.swap(m_workers);
         }
         for (auto& t : to_join) {
-            if (t.joinable()) {
-                if (t.get_id() == std::this_thread::get_id()) {
-                    // Should never happen in normal teardown; avoid self-join deadlock.
-                    continue;
-                }
-                t.join();
+            if (!t.joinable()) continue;
+            if (t.get_id() == std::this_thread::get_id()) {
+                // Defensive guard: never destroy a joinable std::thread (std::terminate).
+                // In debug builds, assert immediately so callers never trigger self-teardown.
+                assert(false && "UiTaskRunner::RequestStopAndJoin() called from a worker thread");
+                t.detach();
+                continue;
             }
+            t.join();
         }
     }
 

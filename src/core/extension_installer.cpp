@@ -408,7 +408,7 @@ ExtensionInstallResult ExtensionInstaller::DownloadAndInstall(
                     cached_sha256 = cj["sha256"].as_string("");
                     cached_source_url = cj["sourceUrl"].as_string("");
                 }
-            } catch (...) {}
+            } catch (const std::exception&) {}
         }
     }
 

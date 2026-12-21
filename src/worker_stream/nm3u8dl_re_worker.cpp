@@ -279,13 +279,13 @@ WorkerOptions ParseWorkerArgs(int argc, char* argv[]) {
                 ++i;
             }
         } else if (tok == "--download-retry-count" && i + 1 < expanded.size()) {
-            try { opts.download_retry_count = static_cast<uint32_t>(std::stoul(expanded[i + 1])); } catch (...) {}
+            try { opts.download_retry_count = static_cast<uint32_t>(std::stoul(expanded[i + 1])); } catch (const std::exception&) {}
             i += 2;
         } else if (tok == "--http-request-timeout" && i + 1 < expanded.size()) {
             try {
                 uint32_t sec = static_cast<uint32_t>(std::stoul(expanded[i + 1]));
                 opts.http_request_timeout_ms = sec > 0 ? (sec * 1000) : 30000;
-            } catch (...) {}
+            } catch (const std::exception&) {}
             i += 2;
         } else if ((tok == "-R" || tok == "--max-speed") && i + 1 < expanded.size()) {
             std::string val = expanded[i + 1];
@@ -297,7 +297,7 @@ WorkerOptions ParseWorkerArgs(int argc, char* argv[]) {
                 multiplier = 1000000;
                 val.pop_back();
             }
-            try { opts.max_speed_kbps = (std::stoull(val) * multiplier) / 1000; } catch (...) {}
+            try { opts.max_speed_kbps = (std::stoull(val) * multiplier) / 1000; } catch (const std::exception&) {}
             i += 2;
         } else if (tok == "--sub-format" && i + 1 < expanded.size()) {
             opts.sub_format = ToUpper(expanded[i + 1]);
@@ -314,15 +314,15 @@ WorkerOptions ParseWorkerArgs(int argc, char* argv[]) {
             if (parts.size() == 3) {
                 try {
                     limit_sec = std::stoul(parts[0]) * 3600 + std::stoul(parts[1]) * 60 + std::stoul(parts[2]);
-                } catch (...) {}
+                } catch (const std::exception&) {}
             } else if (parts.size() == 2) {
                 try {
                     limit_sec = std::stoul(parts[0]) * 60 + std::stoul(parts[1]);
-                } catch (...) {}
+                } catch (const std::exception&) {}
             } else if (!parts.empty()) {
                 try {
                     limit_sec = std::stoul(parts[0]);
-                } catch (...) {}
+                } catch (const std::exception&) {}
             }
             opts.live_record_limit_sec = limit_sec;
             i += 2;
@@ -740,7 +740,7 @@ std::string UnescapeXmlEntities(std::string_view sv) {
                             i = semi;
                             continue;
                         }
-                    } catch (...) {}
+                    } catch (const std::exception&) {}
                 }
             }
         }
@@ -931,7 +931,7 @@ std::string ExpandDashTemplate(std::string tmpl, const std::string& rep_id, uint
     while (std::regex_search(tmpl, m, kNumRe)) {
         int width = 1;
         if (m[1].matched) {
-            try { width = std::stoi(m[1].str()); } catch (...) {}
+            try { width = std::stoi(m[1].str()); } catch (const std::exception&) {}
         }
         std::ostringstream ss;
         ss << std::setw(width) << std::setfill('0') << number;
@@ -941,7 +941,7 @@ std::string ExpandDashTemplate(std::string tmpl, const std::string& rep_id, uint
     while (std::regex_search(tmpl, m, kTimeRe)) {
         int width = 1;
         if (m[1].matched) {
-            try { width = std::stoi(m[1].str()); } catch (...) {}
+            try { width = std::stoi(m[1].str()); } catch (const std::exception&) {}
         }
         std::ostringstream ss;
         ss << std::setw(width) << std::setfill('0') << time_val;
@@ -1112,7 +1112,7 @@ bool TryExtractViaYtDlp(const std::string& url, ManifestMeta& meta) {
             meta.tracks.push_back(std::move(tr));
             return true;
         }
-    } catch (...) {}
+    } catch (const std::exception&) {}
     return false;
 }
 
@@ -1498,7 +1498,7 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
                 try {
                     std::string bw_s = rep->GetAttr("bandwidth");
                     if (!bw_s.empty()) bw = std::stoull(bw_s);
-                } catch (...) {}
+                } catch (const std::exception&) {}
                 std::string width = rep->GetAttr("width");
                 std::string height = rep->GetAttr("height");
                 std::string res = (!width.empty() && !height.empty()) ? (width + "x" + height) : "";
@@ -1558,12 +1558,12 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
                         if (!sn.empty()) start_num = std::stoi(sn);
                         std::string sc = seg_tmpl->GetAttr("segmentCount");
                         if (!sc.empty()) count = std::stoi(sc);
-                    } catch (...) {}
+                    } catch (const std::exception&) {}
 
                     uint64_t timescale = 1;
                     std::string ts_str = seg_tmpl->GetAttr("timescale");
                     if (!ts_str.empty()) {
-                        try { timescale = std::stoull(ts_str); } catch (...) {}
+                        try { timescale = std::stoull(ts_str); } catch (const std::exception&) {}
                     }
                     if (timescale == 0) timescale = 1;
 
@@ -1583,17 +1583,17 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
                         if (s_uptr->tag != "S") continue;
                         std::string t_str = s_uptr->GetAttr("t");
                         if (!t_str.empty()) {
-                            try { current_time = std::stoull(t_str); } catch (...) {}
+                            try { current_time = std::stoull(t_str); } catch (const std::exception&) {}
                         }
                         uint64_t d = 0;
                         std::string d_str = s_uptr->GetAttr("d");
                         if (!d_str.empty()) {
-                            try { d = std::stoull(d_str); } catch (...) {}
+                            try { d = std::stoull(d_str); } catch (const std::exception&) {}
                         }
                         int r = 0;
                         std::string r_str = s_uptr->GetAttr("r");
                         if (!r_str.empty()) {
-                            try { r = std::stoi(r_str); } catch (...) {}
+                            try { r = std::stoi(r_str); } catch (const std::exception&) {}
                         }
                         int repeat_count = 0;
                         if (r >= 0) {
@@ -1604,7 +1604,7 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
                                 if (s_parent->children[nxt]->tag == "S") {
                                     std::string nt_str = s_parent->children[nxt]->GetAttr("t");
                                     if (!nt_str.empty()) {
-                                        try { next_t = std::stoull(nt_str); } catch (...) {}
+                                        try { next_t = std::stoull(nt_str); } catch (const std::exception&) {}
                                     }
                                     break;
                                 }
@@ -1654,7 +1654,7 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
                         uint64_t seg_dur = 0;
                         std::string dur_str = seg_tmpl->GetAttr("duration");
                         if (!dur_str.empty()) {
-                            try { seg_dur = std::stoull(dur_str); } catch (...) {}
+                            try { seg_dur = std::stoull(dur_str); } catch (const std::exception&) {}
                         }
                         if (count <= 0 && mpd_duration_sec > 0.0 && seg_dur > 0) {
                             double seg_duration_sec = static_cast<double>(seg_dur) / static_cast<double>(timescale);
@@ -1711,7 +1711,7 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
             if (ParseYouTubeJsonIntoMeta(root, opts, meta)) {
                 return true;
             }
-        } catch (...) {}
+        } catch (const std::exception&) {}
     }
 
     // 4. HTML Webpage containing ytInitialPlayerResponse (YouTube watch/shorts/embed page)
@@ -1724,7 +1724,7 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
                 if (ParseYouTubeJsonIntoMeta(root, opts, meta)) {
                     return true;
                 }
-            } catch (...) {}
+            } catch (const std::exception&) {}
         }
     }
 
@@ -1770,13 +1770,13 @@ std::vector<TrackItem> SelectTracks(const std::vector<TrackItem>& tracks, const 
             try {
                 out_w = std::stoi(std::string(r.substr(0, x_pos)));
                 out_h = std::stoi(std::string(r.substr(x_pos + 1)));
-            } catch (...) {}
+            } catch (const std::exception&) {}
         } else {
             std::smatch m;
             std::string s(r);
             static const std::regex kRe(R"((\d{3,4})p?)");
             if (std::regex_search(s, m, kRe)) {
-                try { out_h = std::stoi(m[1].str()); } catch (...) {}
+                try { out_h = std::stoi(m[1].str()); } catch (const std::exception&) {}
             }
         }
     };
@@ -1787,7 +1787,7 @@ std::vector<TrackItem> SelectTracks(const std::vector<TrackItem>& tracks, const 
         std::smatch m;
         static const std::regex kRe(R"((?:height\s*=\s*|res\s*=\s*["']?|^)(\d{3,4})p?)");
         if (std::regex_search(s, m, kRe)) {
-            try { return std::stoi(m[1].str()); } catch (...) {}
+            try { return std::stoi(m[1].str()); } catch (const std::exception&) {}
         }
         return 0;
     };
@@ -1865,7 +1865,7 @@ std::vector<TrackItem> SelectTracks(const std::vector<TrackItem>& tracks, const 
     if (criteria.count("res")) {
         crit_target_h = extract_target_height(criteria["res"]);
     } else if (criteria.count("height")) {
-        try { crit_target_h = std::stoi(criteria["height"]); } catch (...) {}
+        try { crit_target_h = std::stoi(criteria["height"]); } catch (const std::exception&) {}
     }
 
     for (const auto& c : candidates) {
@@ -1922,7 +1922,7 @@ std::vector<TrackItem> SelectTracks(const std::vector<TrackItem>& tracks, const 
                     uint64_t target_bw = std::stoull(v.front() == '>' || v.front() == '<' ? v.substr(1) : v);
                     if (v.rfind(">=", 0) == 0 && c.bandwidth < target_bw) pass = false;
                     else if (v.front() == '<' && c.bandwidth > target_bw) pass = false;
-                } catch (...) {}
+                } catch (const std::exception&) {}
             }
             if (!pass) break;
         }
