@@ -500,7 +500,8 @@ Result<DebridAccountStatus> DebridFeatureModule::VerifyAccount(std::atomic<bool>
             headers["Authorization"] = "Bearer " + token;
             break;
         case 1:
-            endpoint = "https://api.alldebrid.com/v4/user?agent=Radium&apikey=" + token;
+            endpoint = "https://api.alldebrid.com/v4/user?agent=Radium";
+            headers["Authorization"] = "Bearer " + token;
             break;
         case 2:
             endpoint = "https://www.premiumize.me/api/account/info?apikey=" + token;

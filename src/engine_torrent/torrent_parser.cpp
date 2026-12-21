@@ -498,8 +498,9 @@ Result<TorrentInfo> TorrentParser::ParseMagnetUri(std::string_view magnet_uri) {
         std::string val = PathSanitizer::UrlDecode(param.substr(eq + 1));
 
         if (key == "xt") {
-            // Exact Topic: urn:btih:<hash>
-            std::string btih_prefix = "urn:btih:";
+            // Exact Topic: urn:btih:<v1-hash> or BEP 52 urn:btmh:1220<v2-sha256-hex>
+            const std::string btih_prefix = "urn:btih:";
+            const std::string btmh_prefix = "urn:btmh:1220";
             if (val.compare(0, btih_prefix.size(), btih_prefix) == 0) {
                 std::string hash = val.substr(btih_prefix.size());
                 if (hash.size() == 40) {
@@ -508,6 +509,12 @@ Result<TorrentInfo> TorrentParser::ParseMagnetUri(std::string_view magnet_uri) {
                 } else if (hash.size() == 32) {
                     info.info_hash_raw = Base32ToBytes(hash);
                     info.info_hash_hex = ToLower(BytesToHex(info.info_hash_raw.data(), info.info_hash_raw.size()));
+                }
+            } else if (val.compare(0, btmh_prefix.size(), btmh_prefix) == 0) {
+                std::string hash = val.substr(btmh_prefix.size());
+                if (hash.size() == 64 && info.info_hash_raw.empty()) {
+                    info.info_hash_hex = ToLower(hash);
+                    info.info_hash_raw = HexToBytes(info.info_hash_hex);
                 }
             }
         } else if (key == "dn") {
@@ -522,8 +529,9 @@ Result<TorrentInfo> TorrentParser::ParseMagnetUri(std::string_view magnet_uri) {
         }
     }
 
-    if (info.info_hash_hex.empty() || info.info_hash_raw.size() != 20) {
-        return Result<TorrentInfo>::Err("ERR_MAGNET_NO_HASH", "Magnet URI missing valid urn:btih hash");
+    if (info.info_hash_hex.empty() ||
+        (info.info_hash_raw.size() != 20 && info.info_hash_raw.size() != 32)) {
+        return Result<TorrentInfo>::Err("ERR_MAGNET_NO_HASH", "Magnet URI missing valid urn:btih or urn:btmh hash");
     }
 
     if (info.name.empty()) {

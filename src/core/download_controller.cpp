@@ -2611,10 +2611,10 @@ Result<bool> DownloadController::TryAutoRefreshExpiredUrl(
         cand_id.etag = probe.value->etag;
         cand_id.last_modified = probe.value->last_modified;
     } else {
-        // Single-use URLs must not be burned by a HEAD probe; accept only if origin matched filename.
-        cand_id.total_bytes = task.total_bytes;
-        cand_id.etag = task.etag;
-        cand_id.last_modified = task.last_modified;
+        // Never fabricate candidate identity from the task itself; single-use URLs cannot be
+        // pre-verified via HEAD without burning the token, so wait for explicit user relink.
+        set_wait_reason("single-use URL cannot be pre-verified without burning link; please confirm relink manually");
+        return Result<bool>::Ok(false);
     }
 
     auto verdict = VerifyRelinkIdentity(task_id, cand_id);

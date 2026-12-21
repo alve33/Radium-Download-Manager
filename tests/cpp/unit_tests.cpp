@@ -13041,6 +13041,20 @@ int main(int argc, char** argv) {
         return ok;
     });
 
+    run(132, "TestAuditBatch2HostSpoofAndBep52Magnet", []() -> bool {
+        using namespace radium::brisk::grabber;
+        const bool spoof1 = DetectCloudProvider("https://evil-mediafire.com/file/abc", "evil-mediafire.com").empty();
+        const bool spoof2 = DetectCloudProvider("https://mega.nz.attacker.com/file/abc", "mega.nz.attacker.com").empty();
+        const bool good1 = DetectCloudProvider("https://www.mediafire.com/file/abc", "www.mediafire.com") == "mediafire";
+        const bool good2 = DetectCloudProvider("https://mega.nz/file/abc", "mega.nz") == "mega";
+
+        const std::string v2_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        auto mag = radium::torrent::TorrentParser::ParseMagnetUri("magnet:?xt=urn:btmh:1220" + v2_hex + "&dn=testv2.iso");
+        const bool mag_ok = mag.ok() && mag.value && mag.value->info_hash_raw.size() == 32 &&
+            mag.value->info_hash_hex == v2_hex && mag.value->name == "testv2.iso";
+        return spoof1 && spoof2 && good1 && good2 && mag_ok;
+    });
+
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;
 }

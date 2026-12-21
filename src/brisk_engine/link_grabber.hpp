@@ -95,12 +95,20 @@ inline std::optional<std::string> ExtractGofileContentId(std::string_view url) {
     return std::nullopt;
 }
 
+inline bool MatchesHostOrSubdomain(std::string_view host, std::string_view domain) noexcept {
+    if (host == domain) return true;
+    return host.size() > domain.size() &&
+           host.compare(host.size() - domain.size(), domain.size(), domain) == 0 &&
+           host[host.size() - domain.size() - 1] == '.';
+}
+
 inline std::string DetectCloudProvider(std::string_view url, std::string_view host) {
     if (ExtractGoogleDriveFileId(url).has_value()) return "gdrive";
     if (ExtractGofileContentId(url).has_value()) return "gofile";
-    if (host.find("mediafire.com") != std::string_view::npos) return "mediafire";
-    if (host.find("rapidgator.net") != std::string_view::npos || host == "rg.to") return "rapidgator";
-    if (host.find("mega.nz") != std::string_view::npos || host.find("mega.co.nz") != std::string_view::npos) return "mega";
+    const std::string h = LowerAscii(host);
+    if (MatchesHostOrSubdomain(h, "mediafire.com")) return "mediafire";
+    if (MatchesHostOrSubdomain(h, "rapidgator.net") || h == "rg.to") return "rapidgator";
+    if (MatchesHostOrSubdomain(h, "mega.nz") || MatchesHostOrSubdomain(h, "mega.co.nz")) return "mega";
     return {};
 }
 
