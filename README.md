@@ -263,36 +263,37 @@ Radium is built from the ground up for a global user base. Internationalization 
 
 ## Performance Benchmarks
 
-Radium (**Experiment D** candidate) is evaluated against **Internet Download Manager (IDM)** across **10 alternating paired rounds** using a controlled local HTTP 206 loopback server (`http://127.0.0.1:8080/test_2gb.bin`, virtual **2 GiB / 2,147,483,648 bytes** file, **8 concurrent connections**, zero ISP bottleneck) with storage/Defender cooldown before each round. Metrics are sampled every 250 ms via `psutil`; exact CPU-seconds come from `user + system` `cpu_times()`.
+> **512.30 MiB/s mean, 595.06 median vs IDM at 250.95 mean. 10/10 loopback wins, 4/10 rounds stalled.**
 
-| Round | Radium MB/s | IDM MB/s | Radium Transfer (s) | IDM Transfer (s) | Radium Merge (s) | IDM Merge (s) | Radium Wall (s) | IDM Wall (s) | Radium Peak RAM (MB) | IDM Peak RAM (MB) | Radium CPU-s | IDM CPU-s | Radium Conns | IDM Conns |
-| :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 666.25 | 237.25 | 3.08 | 8.67 | 0.19 | 2.49 | 3.27 | 11.17 | 40.79 | 45.01 | 6.56 | 12.64 | 13 | 13 |
-| 2 | 266.79 | 256.01 | 7.69 | 8.05 | 0.09 | 2.54 | 7.78 | 10.59 | 42.21 | 45.40 | 7.22 | 11.00 | 12 | 15 |
-| 3 | 390.85 | 253.28 | 5.25 | 8.12 | 0.21 | 2.36 | 5.46 | 10.48 | 41.65 | 46.00 | 6.05 | 11.17 | 18 | 13 |
-| 4 | 329.16 | 250.32 | 6.23 | 8.22 | 0.21 | 2.34 | 6.45 | 10.55 | 42.12 | 45.45 | 5.73 | 11.92 | 11 | 15 |
-| 5 | 642.80 | 249.45 | 3.19 | 8.25 | 0.06 | 4.10 | 3.24 | 12.34 | 41.08 | 45.35 | 6.22 | 10.91 | 9 | 14 |
-| 6 | 593.54 | 256.85 | 3.45 | 8.02 | 0.10 | 4.84 | 3.56 | 12.86 | 41.76 | 46.09 | 7.00 | 11.09 | 10 | 16 |
-| 7 | 687.34 | 250.44 | 2.98 | 8.22 | 0.26 | 2.39 | 3.24 | 10.60 | 41.42 | 44.92 | 5.72 | 12.17 | 15 | 13 |
-| 8 | 596.57 | 253.81 | 3.44 | 8.11 | 0.29 | 6.08 | 3.73 | 14.17 | 41.84 | 45.12 | 6.12 | 11.02 | 8 | 11 |
-| 9 | 625.41 | 252.23 | 3.28 | 8.17 | 0.25 | 2.37 | 3.53 | 10.55 | 41.11 | 46.12 | 6.27 | 10.78 | 13 | 17 |
-| 10 | 324.25 | 249.84 | 6.33 | 8.23 | 0.23 | 2.48 | 6.56 | 10.72 | 41.95 | 45.39 | 5.59 | 12.31 | 15 | 12 |
-| **Mean** | **512.30** | **250.95** | **4.49** | **8.21** | **0.19** | **3.20** | **4.68** | **11.40** | **41.59** | **45.48** | **6.25** | **11.50** | **12.40** | **13.90** |
-| **Median** | **595.06** | **251.33** | **3.45** | **8.20** | **0.21** | **2.48** | **3.64** | **10.66** | **41.70** | **45.39** | **6.17** | **11.13** | **12.50** | **13.50** |
-| **Std Dev** | **163.91** | **5.45** | **1.73** | **0.18** | **0.08** | **1.33** | **1.72** | **1.28** | **0.48** | **0.44** | **0.54** | **0.68** | **3.06** | **1.85** |
-| **IQR** | **293.87** | **3.72** | **2.78** | **0.12** | **0.13** | **1.33** | **2.87** | **1.48** | **0.73** | **0.69** | **0.68** | **1.11** | **4.25** | **2.00** |
+Radium (**Experiment D** candidate) vs **Internet Download Manager (IDM)** across **10 alternating paired rounds** (`http://127.0.0.1:8080/test_2gb.bin`, virtual **2 GiB / 2,147,483,648 bytes**, **8 concurrent connections**, storage/Defender cooldown before each round). Byte verification passed **10/10** for both apps.
 
-- **10/10 Round Wins & Byte Verification (loopback):** Radium beat IDM in all 10 paired rounds on throughput, transfer time, merge time, total wall-clock completion time, Peak RAM, and exact CPU-seconds, with **10/10 byte verification** for both apps.
-- **Throughput:** **595.06 MB/s** median (**512.30 MB/s** mean) vs IDM's **251.33 MB/s** median (**250.95 MB/s** mean).
-- **Completion Time (wall):** **3.64 s** median (**4.68 s** mean) vs IDM's **10.66 s** median (**11.40 s** mean).
-- **Merge Time:** **0.21 s** median (**0.19 s** mean) vs IDM's **2.48 s** median (**3.20 s** mean).
-- **Peak RAM:** **41.70 MB** median (**41.59 MB** mean) vs IDM's **45.39 MB** median (**45.48 MB** mean).
-- **Exact CPU-Seconds (`user + system`):** **6.17 CPU·s** median (**6.25 CPU·s** mean) vs IDM's **11.13 CPU·s** median (**11.50 CPU·s** mean).
-- **Connections Opened (max concurrent 8):** **12.50** median (**12.40** mean) vs IDM's **13.50** median (**13.90** mean).
-- **Remaining Throughput Instability (4/10 rounds stalled):** Radium's throughput SD (`163.91 MB/s`) and IQR (`293.87 MB/s`) remain higher than IDM's (`5.45` / `3.72 MB/s`) because Rounds 2, 3, 4, and 10 experienced transient `<50 MB/s` stalls (`8–13` ticks). Even on its slowest stalled round (`266.79 MB/s`, `7.78 s` wall), Radium still finished ahead of every IDM round in this test.
-- **Simulated WAN & Public HTTPS:** On a **200 Mbps aggregate** simulated WAN (`--rate-limit-mbps 25` **per connection** × 8 conns = `23.84 MiB/s`, 40 ms latency), Radium measured **23.95 MiB/s (100.5%)**. Public HTTPS HTTP 206 **GitHub Releases** (`62,954,096` bytes) **passed** (`18.12 s`, `3.31 MB/s`). Hetzner, OVH, simultaneous public HTTPS downloads, and public HTTPS pause/resume remain **unverified** due to host/network failures in the test environment.
+| Metric | Radium (mean / median) | IDM (mean / median) | Radium Spread (SD / IQR) | Note |
+| :--- | ---: | ---: | ---: | :--- |
+| **Throughput (MiB/s)** | **512.30 / 595.06** | 250.95 / 251.33 | 163.91 / 293.87 | Min `266.79` · max `687.34` (4/10 stalled) |
+| **Completion time (wall, s)** | **4.68 / 3.64** | 11.40 / 10.66 | 1.72 / 2.87 | Transfer + merge (4.49 s + 0.19 s mean) |
+| **Merge time (s)** | **0.19 / 0.21** | 3.20 / 2.48 | 0.08 / 0.13 | Sparse single-file commit vs part merge |
+| **Peak RAM (MB)** | **41.59 / 41.70** | 45.48 / 45.39 | 0.48 / 0.73 | Avg RAM: `37.36 MB` vs `40.81 MB` |
+| **Exact CPU time (CPU·s)** | **6.25 / 6.17** | 11.50 / 11.13 | 0.54 / 0.68 | `user + system` via `psutil.cpu_times()` |
 
-These results apply only to the tested setup and do not claim universal superiority over IDM across all networks or workloads. See [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) for the full stall breakdown and [`benchmarks/bench_realworld.py`](benchmarks/bench_realworld.py) to run real-world HTTPS (TLS 1.3) benchmarks comparing **8 vs 128 connections**.
+```mermaid
+xychart-beta
+    title "Paired 10-Round Loopback Throughput (MiB/s, 8 Connections, 2 GiB Virtual File)"
+    x-axis ["R1", "R2*", "R3*", "R4*", "R5", "R6", "R7", "R8", "R9", "R10*"]
+    y-axis "Throughput (MiB/s)" 0 --> 750
+    bar [666.25, 266.79, 390.85, 329.16, 642.80, 593.54, 687.34, 596.57, 625.41, 324.25]
+    line [237.25, 256.01, 253.28, 250.32, 249.45, 256.85, 250.44, 253.81, 252.23, 249.84]
+```
+
+<sub><i>Bars: Radium (Experiment D) · Line: IDM · <code>*</code> indicates Radium rounds with transient <code>&lt;50 MiB/s</code> ticks (R2: 13, R3: 8, R4: 10, R10: 11). Even its slowest stalled round (R2: <code>266.79 MiB/s</code>, <code>7.78 s</code> wall) finished ahead of every IDM round on speed, wall time, Peak RAM, and CPU-s. Total HTTP connections opened (max 8 concurrent): Radium <code>12.40</code> mean (<code>8–18</code>) vs IDM <code>13.90</code> mean (<code>11–17</code>).</i></sub>
+
+> **Test Rig & Methodology**
+> - **Hardware:** Intel Core i7-8565U (4C/8T) · 15.8 GiB RAM · SAMSUNG MZVLB512HAJQ-000H1 (NVMe SSD)
+> - **OS:** Microsoft Windows 11 Pro Build 26300
+> - **Harness:** `benchmarks/bench_server.py` (`--mode raw`, 2 GiB virtual file, 1 MiB reusable buffer) · 250 ms `psutil` sampling · alternating order (`Radium→IDM` odd, `IDM→Radium` even) · cooldown waiting for disk write `< 5 MB/s` and `MsMpEng.exe < 15%`.
+
+- **Simulated WAN (unit-verified):** `--rate-limit-mbps` in `bench_server.py` is **per connection**. At **200 Mbps aggregate** (`25 Mbps × 8 conns = 23.84 MiB/s`, 40 ms latency), Radium measured **23.95 MiB/s (100.5%)**.
+- **Public HTTPS status:** GitHub Releases HTTP 206 (`62,954,096` bytes) **passed** (`18.12 s`, `3.31 MB/s`). Hetzner, OVH, simultaneous public HTTPS downloads, and public HTTPS pause/resume remain **unverified** due to host/network failures in the test environment.
+- **Scope:** These results cover only the tested local loopback setup and do not claim universal superiority over IDM across all networks or storage devices. See [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) for the **full 15-column per-round table** and stall analysis, and [`benchmarks/bench_realworld.py`](benchmarks/bench_realworld.py) to run real-world HTTPS benchmarks (**8 vs 128 connections**).
 
 <br>
 
