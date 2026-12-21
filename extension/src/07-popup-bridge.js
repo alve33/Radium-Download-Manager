@@ -67,12 +67,15 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
 
       return sendNativeRpc("system.handshake", { protocolVersion: "1.0" })
         .then((hs) => {
+          if (hs && hs.protocolVersion && typeof RadiumOfflineQueue !== "undefined") {
+            RadiumOfflineQueue.flush((p) => sendNativeRpc("download.offer", p)).catch(() => {});
+          }
           sendResponse({
             success: true,
             desktopConnected: Boolean(hs && hs.protocolVersion),
             workersAvailable: Boolean(hs && hs.workersAvailable),
             captureEnabled: G.enableCapture,
-            siteDisabled: isSiteDisabled(targetTabUrl),
+            siteDisabled: isSiteDisabled(targetTabUrl) || (typeof RadiumSitePause !== "undefined" && RadiumSitePause.isSitePaused(targetTabUrl)),
             playerError: (G.playerErrors && G.playerErrors.get(resolvedTabId)) || "",
             candidates: G.cacheData.get(resolvedTabId) || []
           });
@@ -329,9 +332,38 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
   if (msg.action === "setSiteCapture") {
     if (msg.tabUrl) {
       setSiteDisabled(msg.tabUrl, !msg.enabled);
+      if (typeof RadiumSitePause !== "undefined") {
+        RadiumSitePause.setSitePaused(msg.tabUrl, !msg.enabled).catch(() => {});
+      }
       persistSessionState().catch(() => {});
     }
     sendResponse({ success: true, enabled: msg.enabled });
+    return true;
+  }
+
+  if (msg.action === "getPausedSites") {
+    sendResponse({
+      success: true,
+      sites: typeof RadiumSitePause !== "undefined" ? RadiumSitePause.list() : []
+    });
+    return true;
+  }
+
+  if (msg.action === "syncPausedSites" && Array.isArray(msg.sites)) {
+    const p = typeof RadiumSitePause !== "undefined"
+      ? RadiumSitePause.syncFromApp(msg.sites)
+      : Promise.resolve([]);
+    p.then((sites) => sendResponse({ success: true, sites }))
+     .catch(() => sendResponse({ success: false, sites: [] }));
+    return true;
+  }
+
+  if (msg.action === "flushOfflineQueue") {
+    const p = typeof RadiumOfflineQueue !== "undefined"
+      ? RadiumOfflineQueue.flush((payload) => sendNativeRpc("download.offer", payload))
+      : Promise.resolve({ delivered: 0, remaining: 0 });
+    p.then((res) => sendResponse(Object.assign({ success: true }, res)))
+     .catch(() => sendResponse({ success: false, delivered: 0, remaining: 0 }));
     return true;
   }
 
@@ -1063,6 +1095,10 @@ if (typeof chrome !== "undefined") {
         payload.postType = postInfo.postType;
       }
       sendNativeRpc("download.offer", payload).catch((err) => {
+        const definitelyNotSent = Boolean(err && err.deliveryNotSent) && !(err && err.deliveryUncertain);
+        if (definitelyNotSent && typeof RadiumOfflineQueue !== "undefined") {
+          RadiumOfflineQueue.enqueue(Object.assign({ captureId: payload.correlationId }, payload)).catch(() => {});
+        }
         if (typeof chrome !== "undefined" && chrome.notifications && typeof chrome.notifications.create === "function") {
           try {
             chrome.notifications.create({
@@ -1071,7 +1107,9 @@ if (typeof chrome !== "undefined") {
               title: "Radium Download Manager",
               message: (err && err.deliveryUncertain)
                 ? "Download delivery uncertain. Check Radium before retrying."
-                : "Could not reach Radium Desktop. Ensure it is running."
+                : (definitelyNotSent
+                  ? "Radium Desktop offline. Queued download for retry when connected."
+                  : "Could not reach Radium Desktop. Ensure it is running.")
             });
           } catch (_) {}
         }

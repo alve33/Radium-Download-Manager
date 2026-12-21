@@ -1549,6 +1549,15 @@ async function onDownloadCreatedHandler(
     return { intercepted: false, reason: "CAPTURE_DISABLED" };
   }
 
+  // 1b. Per-site pause check (B2)
+  if (typeof RadiumSitePause !== "undefined" &&
+      (RadiumSitePause.isSitePaused(downloadItem.referrer) ||
+       RadiumSitePause.isSitePaused(downloadItem.finalUrl || downloadItem.url))) {
+    rec.state = "IGNORED";
+    invokeSuggest();
+    return { intercepted: false, reason: "SITE_PAUSED" };
+  }
+
   // 2. Alt-key bypass check
   if (consumeBypassIfActive(rec.tabId || downloadItem.tabId, downloadItem)) {
     rec.state = "BYPASS";
@@ -2617,12 +2626,15 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
 
       return sendNativeRpc("system.handshake", { protocolVersion: "1.0" })
         .then((hs) => {
+          if (hs && hs.protocolVersion && typeof RadiumOfflineQueue !== "undefined") {
+            RadiumOfflineQueue.flush((p) => sendNativeRpc("download.offer", p)).catch(() => {});
+          }
           sendResponse({
             success: true,
             desktopConnected: Boolean(hs && hs.protocolVersion),
             workersAvailable: Boolean(hs && hs.workersAvailable),
             captureEnabled: G.enableCapture,
-            siteDisabled: isSiteDisabled(targetTabUrl),
+            siteDisabled: isSiteDisabled(targetTabUrl) || (typeof RadiumSitePause !== "undefined" && RadiumSitePause.isSitePaused(targetTabUrl)),
             playerError: (G.playerErrors && G.playerErrors.get(resolvedTabId)) || "",
             candidates: G.cacheData.get(resolvedTabId) || []
           });
@@ -2879,9 +2891,38 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
   if (msg.action === "setSiteCapture") {
     if (msg.tabUrl) {
       setSiteDisabled(msg.tabUrl, !msg.enabled);
+      if (typeof RadiumSitePause !== "undefined") {
+        RadiumSitePause.setSitePaused(msg.tabUrl, !msg.enabled).catch(() => {});
+      }
       persistSessionState().catch(() => {});
     }
     sendResponse({ success: true, enabled: msg.enabled });
+    return true;
+  }
+
+  if (msg.action === "getPausedSites") {
+    sendResponse({
+      success: true,
+      sites: typeof RadiumSitePause !== "undefined" ? RadiumSitePause.list() : []
+    });
+    return true;
+  }
+
+  if (msg.action === "syncPausedSites" && Array.isArray(msg.sites)) {
+    const p = typeof RadiumSitePause !== "undefined"
+      ? RadiumSitePause.syncFromApp(msg.sites)
+      : Promise.resolve([]);
+    p.then((sites) => sendResponse({ success: true, sites }))
+     .catch(() => sendResponse({ success: false, sites: [] }));
+    return true;
+  }
+
+  if (msg.action === "flushOfflineQueue") {
+    const p = typeof RadiumOfflineQueue !== "undefined"
+      ? RadiumOfflineQueue.flush((payload) => sendNativeRpc("download.offer", payload))
+      : Promise.resolve({ delivered: 0, remaining: 0 });
+    p.then((res) => sendResponse(Object.assign({ success: true }, res)))
+     .catch(() => sendResponse({ success: false, delivered: 0, remaining: 0 }));
     return true;
   }
 
@@ -3613,6 +3654,10 @@ if (typeof chrome !== "undefined") {
         payload.postType = postInfo.postType;
       }
       sendNativeRpc("download.offer", payload).catch((err) => {
+        const definitelyNotSent = Boolean(err && err.deliveryNotSent) && !(err && err.deliveryUncertain);
+        if (definitelyNotSent && typeof RadiumOfflineQueue !== "undefined") {
+          RadiumOfflineQueue.enqueue(Object.assign({ captureId: payload.correlationId }, payload)).catch(() => {});
+        }
         if (typeof chrome !== "undefined" && chrome.notifications && typeof chrome.notifications.create === "function") {
           try {
             chrome.notifications.create({
@@ -3621,7 +3666,9 @@ if (typeof chrome !== "undefined") {
               title: "Radium Download Manager",
               message: (err && err.deliveryUncertain)
                 ? "Download delivery uncertain. Check Radium before retrying."
-                : "Could not reach Radium Desktop. Ensure it is running."
+                : (definitelyNotSent
+                  ? "Radium Desktop offline. Queued download for retry when connected."
+                  : "Could not reach Radium Desktop. Ensure it is running.")
             });
           } catch (_) {}
         }
@@ -3718,4 +3765,182 @@ if (typeof module !== "undefined" && module.exports) {
     consumeCapturedPostBody,
     registerRadiumContextMenus
   };
+}
+
+// === Module: extension/src/08-offline-and-pause.js ===
+// SPDX-License-Identifier: Apache-2.0
+// Radium Browser Extension — Persisted Offline Capture Queue (B1) & Per-Site Pause (B2)
+// Survives MV3 service-worker restarts via chrome.storage.local.
+
+const RADIUM_OFFLINE_QUEUE_KEY = "radium_offline_capture_queue";
+const RADIUM_PAUSED_SITES_KEY = "radium_paused_sites";
+const RADIUM_MAX_OFFLINE_QUEUE = 128;
+
+const RadiumSitePause = (() => {
+  const paused = new Set();
+
+  const normalizeHost = (raw) => {
+    if (!raw || typeof raw !== "string") return "";
+    let s = raw.trim().toLowerCase();
+    try {
+      if (s.includes("://")) s = new URL(s).hostname.toLowerCase();
+    } catch (_) {
+      s = s.replace(/^https?:\/\//, "").split(/[/?#:]/)[0];
+    }
+    return s.replace(/^\.+|\.+$/g, "");
+  };
+
+  const persist = async () => {
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+      try {
+        await chrome.storage.local.set({ [RADIUM_PAUSED_SITES_KEY]: Array.from(paused) });
+      } catch (_) {}
+    }
+  };
+
+  const load = async () => {
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+      try {
+        const res = await chrome.storage.local.get(RADIUM_PAUSED_SITES_KEY);
+        const list = res && Array.isArray(res[RADIUM_PAUSED_SITES_KEY]) ? res[RADIUM_PAUSED_SITES_KEY] : [];
+        paused.clear();
+        for (const h of list) {
+          const nh = normalizeHost(h);
+          if (nh) paused.add(nh);
+        }
+      } catch (_) {}
+    }
+    return Array.from(paused);
+  };
+
+  const isSitePaused = (urlOrHost) => {
+    const host = normalizeHost(urlOrHost);
+    if (!host || paused.size === 0) return false;
+    if (paused.has(host)) return true;
+    for (const p of paused) {
+      if (host.endsWith("." + p)) return true;
+    }
+    return false;
+  };
+
+  const setSitePaused = async (urlOrHost, shouldPause) => {
+    const host = normalizeHost(urlOrHost);
+    if (!host) return false;
+    if (shouldPause) paused.add(host);
+    else paused.delete(host);
+    await persist();
+    return shouldPause;
+  };
+
+  const syncFromApp = async (hosts) => {
+    if (!Array.isArray(hosts)) return Array.from(paused);
+    paused.clear();
+    for (const h of hosts) {
+      const nh = normalizeHost(h);
+      if (nh) paused.add(nh);
+    }
+    await persist();
+    return Array.from(paused);
+  };
+
+  const list = () => Array.from(paused);
+
+  return { normalizeHost, load, isSitePaused, setSitePaused, syncFromApp, list };
+})();
+
+const RadiumOfflineQueue = (() => {
+  const seenIds = new Set();
+  let queue = [];
+  let flushing = false;
+
+  const persist = async () => {
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+      try {
+        await chrome.storage.local.set({ [RADIUM_OFFLINE_QUEUE_KEY]: queue });
+      } catch (_) {}
+    }
+  };
+
+  const load = async () => {
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+      try {
+        const res = await chrome.storage.local.get(RADIUM_OFFLINE_QUEUE_KEY);
+        const list = res && Array.isArray(res[RADIUM_OFFLINE_QUEUE_KEY]) ? res[RADIUM_OFFLINE_QUEUE_KEY] : [];
+        queue = list.slice(-RADIUM_MAX_OFFLINE_QUEUE);
+        seenIds.clear();
+        for (const item of queue) {
+          if (item && item.captureId) seenIds.add(item.captureId);
+        }
+      } catch (_) {}
+    }
+    return queue.length;
+  };
+
+  const enqueue = async (payload) => {
+    if (!payload || !payload.captureId) return false;
+    if (seenIds.has(payload.captureId)) return false;
+    seenIds.add(payload.captureId);
+    queue.push({
+      captureId: payload.captureId,
+      payload,
+      attempts: 0,
+      nextRetryAt: Date.now() + 2000
+    });
+    if (queue.length > RADIUM_MAX_OFFLINE_QUEUE) {
+      queue.splice(0, queue.length - RADIUM_MAX_OFFLINE_QUEUE);
+    }
+    await persist();
+    return true;
+  };
+
+  const flush = async (sendFn) => {
+    if (flushing || typeof sendFn !== "function" || queue.length === 0) return { delivered: 0, remaining: queue.length };
+    flushing = true;
+    let delivered = 0;
+    const now = Date.now();
+    const keep = [];
+    try {
+      for (const item of queue) {
+        if (item.nextRetryAt > now) {
+          keep.push(item);
+          continue;
+        }
+        try {
+          const resp = await sendFn(item.payload);
+          if (resp && resp.accepted) {
+            ++delivered;
+            continue;
+          }
+        } catch (_) {}
+        item.attempts = (item.attempts || 0) + 1;
+        const delayMs = Math.min(60000, 2000 * Math.pow(2, Math.min(item.attempts, 5)));
+        item.nextRetryAt = Date.now() + delayMs;
+        keep.push(item);
+      }
+      queue = keep;
+      await persist();
+    } finally {
+      flushing = false;
+    }
+    return { delivered, remaining: queue.length };
+  };
+
+  const size = () => queue.length;
+  const clear = async () => {
+    queue = [];
+    seenIds.clear();
+    await persist();
+  };
+
+  return { load, enqueue, flush, size, clear };
+})();
+
+// Warm both persisted stores on SW startup (safe no-op in tests without chrome.storage)
+if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+  Promise.all([RadiumSitePause.load(), RadiumOfflineQueue.load()]).catch(() => {});
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports.RadiumSitePause = RadiumSitePause;
+  module.exports.RadiumOfflineQueue = RadiumOfflineQueue;
 }

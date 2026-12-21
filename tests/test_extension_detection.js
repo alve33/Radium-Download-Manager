@@ -28,7 +28,9 @@ const {
   submitMediaCandidateToRadium,
   handleRuntimeMessage,
   updateTabDocument,
-  downloadStateMachine
+  downloadStateMachine,
+  RadiumSitePause,
+  RadiumOfflineQueue
 } = require("../extension/js/background.js");
 const {
   positionOverlayHost,
@@ -1408,8 +1410,40 @@ async function runTests() {
   assert.strictEqual(biliEvent.qualities.length, 2);
   console.log("  -> PASS");
 
+  // [22/22] Testing Persisted Offline Queue (B1) & Per-Site Pause (B2)
+  console.log("\n[22/22] Testing Offline Queue Dedupe/Backoff & Per-Site Pause...");
+  assert.ok(RadiumSitePause && RadiumOfflineQueue, "RadiumSitePause and RadiumOfflineQueue exported");
+  await RadiumSitePause.syncFromApp([]);
+  assert.strictEqual(RadiumSitePause.isSitePaused("https://cdn.example.test/file.zip"), false);
+  await RadiumSitePause.setSitePaused("https://Example.Test/page", true);
+  assert.strictEqual(RadiumSitePause.isSitePaused("https://cdn.example.test/file.zip"), true, "Subdomain matches paused parent host");
+  assert.strictEqual(RadiumSitePause.isSitePaused("https://other.test/file.zip"), false, "Unrelated host not paused");
+  const pausedRes = await onDownloadCreatedHandler({
+    id: 99101,
+    url: "https://cdn.example.test/big.iso",
+    referrer: "https://example.test/downloads"
+  });
+  assert.strictEqual(pausedRes.intercepted, false);
+  assert.strictEqual(pausedRes.reason, "SITE_PAUSED");
+  await RadiumSitePause.setSitePaused("example.test", false);
+  assert.strictEqual(RadiumSitePause.isSitePaused("https://cdn.example.test/file.zip"), false);
+
+  await RadiumOfflineQueue.clear();
+  const enq1 = await RadiumOfflineQueue.enqueue({ captureId: "cap-1", url: "https://a.test/1.zip" });
+  const enqDup = await RadiumOfflineQueue.enqueue({ captureId: "cap-1", url: "https://a.test/1.zip" });
+  assert.strictEqual(enq1, true, "First enqueue succeeds");
+  assert.strictEqual(enqDup, false, "Duplicate captureId rejected");
+  assert.strictEqual(RadiumOfflineQueue.size(), 1);
+  // Before backoff window elapses, flush skips the item without calling sendFn
+  let calls = 0;
+  const earlyFlush = await RadiumOfflineQueue.flush(async () => { calls++; return { accepted: true }; });
+  assert.strictEqual(calls, 0, "Flush respects initial retry backoff");
+  assert.strictEqual(earlyFlush.remaining, 1);
+  await RadiumOfflineQueue.clear();
+  console.log("  -> PASS");
+
   console.log("\n=======================================================");
-  console.log("Browser Extension Suite: 19/19 suites (28/28 edge scenarios) PASSED.");
+  console.log("Browser Extension Suite: 20/20 suites (29/29 edge scenarios) PASSED.");
   console.log("=======================================================");
   process.exit(0);
 }

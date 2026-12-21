@@ -1377,7 +1377,13 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                 }
             } else if (cmd == IDM_CTX_MINI_MODE) {
                 static HWND hMiniWnd = nullptr;
+                static POINT s_mini_pos{80, 80};
                 if (hMiniWnd && IsWindow(hMiniWnd)) {
+                    RECT rc{};
+                    if (GetWindowRect(hMiniWnd, &rc)) {
+                        s_mini_pos.x = rc.left;
+                        s_mini_pos.y = rc.top;
+                    }
                     DestroyWindow(hMiniWnd);
                     hMiniWnd = nullptr;
                 } else {
@@ -1385,10 +1391,12 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                         HWND owner{nullptr};
                         DownloadController* controller{nullptr};
                         HWND hLabel{nullptr};
+                        POINT* saved_pos{nullptr};
                     };
                     static MiniState mini_st;
                     mini_st.owner = hwnd;
                     mini_st.controller = ctx->controller;
+                    mini_st.saved_pos = &s_mini_pos;
                     auto mini_proc = [](HWND hW, UINT m, WPARAM wp, LPARAM lp) -> LRESULT {
                         (void)lp;
                         if (m == WM_CREATE) {
@@ -1429,6 +1437,13 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                             return 0;
                         }
                         if (m == WM_CLOSE || m == WM_DESTROY) {
+                            if (mini_st.saved_pos) {
+                                RECT rc{};
+                                if (GetWindowRect(hW, &rc)) {
+                                    mini_st.saved_pos->x = rc.left;
+                                    mini_st.saved_pos->y = rc.top;
+                                }
+                            }
                             KillTimer(hW, 1);
                             if (m == WM_CLOSE) DestroyWindow(hW);
                             return 0;
@@ -1449,7 +1464,7 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                     hMiniWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                         L"RadiumMiniModeWnd", L"Radium Mini",
                         WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-                        80, 80, 290, 108, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+                        s_mini_pos.x, s_mini_pos.y, 290, 108, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
                 }
             } else if (cmd == IDM_CTX_SETTINGS) ctx->view->OpenSettingsCenter(SettingsCategory::kGeneral);
             else if (cmd == IDM_CTX_BROWSER_STAT) ctx->view->OpenSettingsCenter(SettingsCategory::kBrowserIntegration);

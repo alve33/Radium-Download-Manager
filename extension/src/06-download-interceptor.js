@@ -36,6 +36,15 @@ async function onDownloadCreatedHandler(
     return { intercepted: false, reason: "CAPTURE_DISABLED" };
   }
 
+  // 1b. Per-site pause check (B2)
+  if (typeof RadiumSitePause !== "undefined" &&
+      (RadiumSitePause.isSitePaused(downloadItem.referrer) ||
+       RadiumSitePause.isSitePaused(downloadItem.finalUrl || downloadItem.url))) {
+    rec.state = "IGNORED";
+    invokeSuggest();
+    return { intercepted: false, reason: "SITE_PAUSED" };
+  }
+
   // 2. Alt-key bypass check
   if (consumeBypassIfActive(rec.tabId || downloadItem.tabId, downloadItem)) {
     rec.state = "BYPASS";
