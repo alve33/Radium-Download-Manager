@@ -15,14 +15,116 @@
 #include "core/download_controller.hpp"
 #include "packs/specialized_packs.hpp"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#pragma comment(lib, "ws2_32.lib")
+#endif
+
 namespace {
+
+int RunLoopbackRemoteCommand(
+    const std::string& cmd,
+    const std::string& target,
+    const std::filesystem::path& out_dir,
+    uint16_t port,
+    const std::string& token) {
+#ifdef _WIN32
+    if (token.empty()) {
+        std::cerr << "Error: --remote-port requires --token <bearer_token>.\n";
+        return 2;
+    }
+    std::string method = "GET";
+    std::string path = "/api/tasks";
+    std::string body;
+    if (cmd == "list" || cmd == "tasks") {
+        method = "GET";
+        path = "/api/tasks";
+    } else if (cmd == "add" || cmd == "download") {
+        if (target.empty()) {
+            std::cerr << "Missing URL for remote " << cmd << ".\n";
+            return 2;
+        }
+        method = "POST";
+        path = "/api/tasks";
+        radium::json::Object req;
+        req["url"] = target;
+        req["save_dir"] = radium::PathSanitizer::PathToUtf8(out_dir);
+        body = radium::json::Value(std::move(req)).dump();
+    } else if (cmd == "pause" || cmd == "resume" || cmd == "remove") {
+        if (target.empty()) {
+            std::cerr << "Missing task_id for remote " << cmd << ".\n";
+            return 2;
+        }
+        method = "POST";
+        path = "/api/tasks/" + target + "/" + cmd;
+    } else {
+        std::cerr << "Unsupported command in --remote-port mode: " << cmd << "\n";
+        return 2;
+    }
+
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        std::cerr << "WSAStartup failed.\n";
+        return 1;
+    }
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        WSACleanup();
+        std::cerr << "Failed to create loopback socket.\n";
+        return 1;
+    }
+    DWORD timeout_ms = 5000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // Strictly 127.0.0.1 only
+    if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        closesocket(s);
+        WSACleanup();
+        std::cerr << "Failed to connect to running Radium on 127.0.0.1:" << port << "\n";
+        return 1;
+    }
+
+    std::string req = method + " " + path + " HTTP/1.1\r\n"
+                      "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+                      "Authorization: Bearer " + token + "\r\n"
+                      "Content-Type: application/json\r\n"
+                      "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                      "Connection: close\r\n\r\n" + body;
+    send(s, req.data(), static_cast<int>(req.size()), 0);
+    std::string resp;
+    char buf[4096];
+    int n = 0;
+    while ((n = recv(s, buf, sizeof(buf), 0)) > 0) {
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    closesocket(s);
+    WSACleanup();
+
+    const size_t sep = resp.find("\r\n\r\n");
+    const std::string status_line = resp.substr(0, resp.find("\r\n"));
+    const std::string resp_body = (sep == std::string::npos) ? "" : resp.substr(sep + 4);
+    if (!resp_body.empty()) std::cout << resp_body << "\n";
+    return (status_line.find(" 200 ") != std::string::npos || status_line.find(" 201 ") != std::string::npos) ? 0 : 1;
+#else
+    (void)cmd; (void)target; (void)out_dir; (void)port; (void)token;
+    return 1;
+#endif
+}
 
 void PrintUsage() {
     std::cout
         << "Radium CLI v" << RADIUM_VERSION_STRING << "\n"
         << "Usage:\n"
-        << "  radium-cli add <url> [--out <dir>] [--connections <n>] [--db <path>] [--json]\n"
-        << "  radium-cli list [--db <path>] [--json]\n"
+        << "  radium-cli add <url> [--out <dir>] [--connections <n>] [--db <path>] [--remote-port <p> --token <t>] [--json]\n"
+        << "  radium-cli list [--db <path>] [--remote-port <p> --token <t>] [--json]\n"
         << "  radium-cli status <task_id> [--db <path>] [--json]\n"
         << "  radium-cli pause <task_id> [--db <path>] [--json]\n"
         << "  radium-cli resume <task_id> [--db <path>] [--json]\n"
@@ -66,6 +168,8 @@ int main(int argc, char* argv[]) {
     std::string custom_file_name;
     bool idm_silent = false;
     bool idm_queue_only = false;
+    uint16_t remote_port = 0;
+    std::string remote_token;
 
     // IDM-compatible Windows switch normalization: /d <url> [/p <dir>] [/f <name>] [/n] [/a] [/s] [/q]
     auto is_idm_switch = [](const std::string& s) {
@@ -103,6 +207,13 @@ int main(int argc, char* argv[]) {
             }
             else if (a == "--sha256" && i + 1 < argc) expected_sha256 = argv[++i];
             else if (a == "--crc32" && i + 1 < argc) expected_crc32 = argv[++i];
+            else if (a == "--remote-port" && i + 1 < argc) {
+                try {
+                    const auto p = std::stoul(argv[++i]);
+                    if (p > 0 && p <= 65535) remote_port = static_cast<uint16_t>(p);
+                } catch (...) {}
+            }
+            else if (a == "--token" && i + 1 < argc) remote_token = argv[++i];
             else if (a == "--json") json_out = true;
             else if (target.empty() && !a.empty() && a[0] != '-') target = a;
         }
@@ -154,6 +265,10 @@ int main(int argc, char* argv[]) {
             std::cout << "Extracted to: " << radium::PathSanitizer::PathToUtf8(*res.value) << "\n";
         }
         return 0;
+    }
+
+    if (remote_port > 0) {
+        return RunLoopbackRemoteCommand(cmd, target, out_dir, remote_port, remote_token);
     }
 
     radium::ControllerConfig cfg;
