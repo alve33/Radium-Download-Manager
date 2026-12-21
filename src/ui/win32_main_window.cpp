@@ -1058,6 +1058,7 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             AppendMenuW(hToolsSub, MF_STRING, IDM_CTX_TASK_DETAILS, L"Task Details && Segments...");
             AppendMenuW(hToolsSub, is_completed ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_FILE_INTEGRITY, L"File Integrity (SHA-256)...");
             AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_VERIFY_REPAIR, L"Verify && Repair Damaged Ranges...");
+            AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_EXTRACT_7ZIP, L"Extract Archive (7-Zip)...");
             AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_ANTIVIRUS, L"Scan with Antivirus...");
             std::string lower_name = ToLower(sel_task->file_name);
             bool is_zip = (lower_name.size() >= 4 && lower_name.compare(lower_name.size() - 4, 4, ".zip") == 0);

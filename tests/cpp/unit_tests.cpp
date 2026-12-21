@@ -42,6 +42,7 @@
 #include "core/download_controller.hpp"
 #include "core/features/feature_modules.hpp"
 #include "packs/specialized_packs.hpp"
+#include "remote/aria2_notify.hpp"
 #include "remote/remote_control.hpp"
 #include "platform/windows_integrations.hpp"
 #include "ui/views/uia_provider.hpp"
@@ -12764,6 +12765,23 @@ int main(int argc, char** argv) {
         auto r2 = radium::torrent::TorrentEngine::SetFirstLastPiecePriority("nonexistent-torrent-id", true);
         return !r1.ok() && r1.error && r1.error->code == "ERR_TASK_NOT_FOUND" &&
                !r2.ok() && r2.error && r2.error->code == "ERR_TASK_NOT_FOUND";
+    });
+
+    run(125, "TestAria2ListNotificationsAndGetNotifications", []() -> bool {
+        radium::remote::Aria2SeenState before;
+        radium::remote::Aria2Snapshot snap;
+        snap.rows.push_back({"gid-1", "active", false});
+        snap.rows.push_back({"gid-2", "complete", false});
+        auto notes = radium::remote::DiffAria2Notifications(before, snap);
+        bool saw_start = false, saw_complete = false;
+        for (const auto& n : notes) {
+            if (n.method == "aria2.onDownloadStart" && n.gid == "gid-1") saw_start = true;
+            if (n.method == "aria2.onDownloadComplete" && n.gid == "gid-2") saw_complete = true;
+        }
+        if (!saw_start || !saw_complete) return false;
+        const std::string frame = radium::remote::FormatAria2NotificationJson(notes.front());
+        return frame.find("\"jsonrpc\":\"2.0\"") != std::string::npos &&
+               frame.find("\"method\":\"aria2.on") != std::string::npos;
     });
 
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";

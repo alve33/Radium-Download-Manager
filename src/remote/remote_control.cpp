@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "remote/aria2_notify.hpp"
 #include "remote/lan_send_to.hpp"
 #include "remote/remote_control.hpp"
 #include "common/crypto_utils.hpp"
@@ -1186,14 +1187,66 @@ std::string Aria2RpcServer::HandleJsonRpc(const std::string& json_body) {
                  "aria2.changeGlobalOption", "aria2.getGlobalStat",
                  "aria2.purgeDownloadResult", "aria2.removeDownloadResult",
                  "aria2.getVersion", "aria2.getSessionInfo", "aria2.saveSession",
+                 "aria2.getNotifications",
                  "system.multicall", "system.listMethods", "system.listNotifications"}) {
             methods.push_back(json::Value(std::string(m)));
         }
         return MakeRpcResult(id, json::Value(std::move(methods)));
     }
 
+    if (method == "aria2.getNotifications") {
+        static std::mutex s_notify_mu;
+        static Aria2SeenState s_seen;
+        Aria2Snapshot snap;
+        for (const auto& t : m_controller.ListTasks()) {
+            Aria2RowState row;
+            row.gid = t.task_id;
+            switch (t.state) {
+                case TaskState::kDownloading:
+                case TaskState::kProbing:
+                case TaskState::kMuxing:
+                case TaskState::kVerifying:
+                case TaskState::kFinalizing:
+                    row.status = "active";
+                    break;
+                case TaskState::kPaused:
+                    row.status = "paused";
+                    break;
+                case TaskState::kCompleted:
+                    row.status = "complete";
+                    break;
+                case TaskState::kFailed:
+                case TaskState::kCanceled:
+                    row.status = "error";
+                    break;
+                default:
+                    row.status = "waiting";
+                    break;
+            }
+            snap.rows.push_back(std::move(row));
+        }
+        std::vector<Aria2Notification> notes;
+        {
+            std::lock_guard<std::mutex> lk(s_notify_mu);
+            notes = DiffAria2Notifications(s_seen, snap);
+            s_seen = Aria2SeenState::FromSnapshot(snap);
+        }
+        json::Array arr;
+        for (const auto& n : notes) {
+            arr.push_back(json::Value(FormatAria2NotificationJson(n)));
+        }
+        return MakeRpcResult(id, json::Value(std::move(arr)));
+    }
+
     if (method == "system.listNotifications") {
-        return MakeRpcResult(id, json::Value(json::Array{}));
+        json::Array notes;
+        for (const char* n : {
+                 "aria2.onDownloadStart", "aria2.onDownloadPause",
+                 "aria2.onDownloadStop", "aria2.onDownloadComplete",
+                 "aria2.onDownloadError", "aria2.onBtDownloadComplete"}) {
+            notes.push_back(json::Value(std::string(n)));
+        }
+        return MakeRpcResult(id, json::Value(std::move(notes)));
     }
 
     if (method == "system.multicall") {

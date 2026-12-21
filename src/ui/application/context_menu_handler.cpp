@@ -20,6 +20,7 @@
 #include "core/extension_installer.hpp"
 #include "core/update_manager.hpp"
 #include "platform/windows_integrations.hpp"
+#include "archive/external_archive_extractor.hpp"
 #include "storage/import_export.hpp"
 
 #include <algorithm>
@@ -1356,6 +1357,28 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                             << Utf8ToW(sel_task->error_message) << L"\n";
                     }
                     MessageBoxW(hwnd, wss.str().c_str(), L"Task Details", MB_OK | MB_ICONINFORMATION);
+                }
+            } else if (cmd == IDM_CTX_EXTRACT_7ZIP) {
+                if (has_sel) {
+                    const std::filesystem::path archive_path = std::filesystem::path(Utf8ToW(sel_task->save_dir)) / Utf8ToW(sel_task->file_name);
+                    auto tool = radium::archive::Find7ZipBinary();
+                    if (!tool) {
+                        MessageBoxW(hwnd, L"7-Zip (7z.exe / NanaZip / PeaZip) was not found on this system.", L"Extract Archive", MB_OK | MB_ICONINFORMATION);
+                    } else if (!std::filesystem::exists(archive_path)) {
+                        MessageBoxW(hwnd, L"Archive file does not exist on disk.", L"Extract Archive", MB_OK | MB_ICONWARNING);
+                    } else {
+                        std::atomic<bool> cancel_flag{false};
+                        std::filesystem::path out_dir;
+                        const std::vector<std::string> saved_pw;
+                        auto res = radium::archive::RunInPlace7ZipExtract(
+                            *tool, archive_path, saved_pw, /*delete_archive_on_success=*/false, cancel_flag, &out_dir);
+                        if (res.ok()) {
+                            ctx->view->SetFeedbackMessage("Extracted " + std::to_string(res.value->extracted_files) + " file(s) safely.");
+                        } else {
+                            const std::string err_str = res.error ? res.error->message : "Extraction failed.";
+                            MessageBoxW(hwnd, Utf8ToW(err_str).c_str(), L"Extract Archive", MB_OK | MB_ICONERROR);
+                        }
+                    }
                 }
             } else if (cmd == IDM_CTX_TORRENT_FIRST_LAST) {
                 if (has_sel) {

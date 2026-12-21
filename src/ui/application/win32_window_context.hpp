@@ -155,6 +155,7 @@ constexpr int IDM_CTX_TORRENT_SEED_LIMIT  = 3054;
 constexpr int IDM_CTX_MINI_MODE           = 3055;
 constexpr int IDM_CTX_TORRENT_LIMITS      = 3056;
 constexpr int IDM_CTX_TORRENT_FIRST_LAST  = 3057;
+constexpr int IDM_CTX_EXTRACT_7ZIP        = 3058;
 constexpr int IDHOT_SHOW_RADIUM           = 9001;
 
 struct Win32WindowContext {
