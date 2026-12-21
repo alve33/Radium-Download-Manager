@@ -3,10 +3,14 @@
 #include "storage/import_export.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include <sqlite3.h>
 
 #include "common/json_mini.hpp"
 #include "common/logger.hpp"
@@ -460,6 +464,109 @@ Result<std::vector<TaskModel>> TaskImportExport::ImportFromEf2(std::string_view 
     }
     if (in_block) finalize_block();
     return Result<std::vector<TaskModel>>::Ok(std::move(out));
+}
+
+bool TaskImportExport::ExportSanitizedHostPolicyDb(
+    const std::filesystem::path& state_db_path,
+    const std::filesystem::path& out_db_path) {
+    auto hash_host_label = [](const std::string& raw) {
+        std::uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : raw) {
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+        std::ostringstream oss;
+        oss << "redacted-host-" << std::hex << std::setw(8) << std::setfill('0')
+            << static_cast<std::uint32_t>(h & 0xFFFFFFFFULL);
+        return oss.str();
+    };
+
+    const auto standalone = state_db_path.parent_path() / "host_policy.db";
+    std::error_code ec;
+    const std::filesystem::path src_db =
+        std::filesystem::is_regular_file(standalone, ec) ? standalone : state_db_path;
+    if (!std::filesystem::is_regular_file(src_db, ec)) {
+        return false;
+    }
+
+    sqlite3* in_db = nullptr;
+    if (sqlite3_open_v2(src_db.string().c_str(), &in_db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+        if (in_db) sqlite3_close(in_db);
+        return false;
+    }
+
+    sqlite3_stmt* chk = nullptr;
+    bool has_table = false;
+    if (sqlite3_prepare_v2(
+            in_db,
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='host_policy';",
+            -1, &chk, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(chk) == SQLITE_ROW) {
+            has_table = true;
+        }
+        sqlite3_finalize(chk);
+    }
+
+    sqlite3* out_db = nullptr;
+    if (sqlite3_open_v2(
+            out_db_path.string().c_str(),
+            &out_db,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+            nullptr) != SQLITE_OK) {
+        if (out_db) sqlite3_close(out_db);
+        sqlite3_close(in_db);
+        return false;
+    }
+
+    const char* kCreateSchema =
+        "CREATE TABLE IF NOT EXISTS host_policy ("
+        "  host TEXT PRIMARY KEY,"
+        "  ceiling INTEGER NOT NULL,"
+        "  peak_active INTEGER NOT NULL,"
+        "  refusal_count INTEGER NOT NULL,"
+        "  success_count INTEGER NOT NULL,"
+        "  h2_ok INTEGER NOT NULL,"
+        "  range_ok INTEGER NOT NULL,"
+        "  updated_at_ms INTEGER NOT NULL"
+        ");";
+    char* err = nullptr;
+    sqlite3_exec(out_db, kCreateSchema, nullptr, nullptr, &err);
+    if (err) sqlite3_free(err);
+
+    if (has_table) {
+        sqlite3_stmt* sel = nullptr;
+        sqlite3_stmt* ins = nullptr;
+        const char* kSelectSql =
+            "SELECT host, ceiling, peak_active, refusal_count, success_count, "
+            "h2_ok, range_ok, updated_at_ms FROM host_policy ORDER BY updated_at_ms DESC LIMIT 1024;";
+        const char* kInsertSql =
+            "INSERT OR REPLACE INTO host_policy "
+            "(host, ceiling, peak_active, refusal_count, success_count, h2_ok, range_ok, updated_at_ms) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?);";
+
+        if (sqlite3_prepare_v2(in_db, kSelectSql, -1, &sel, nullptr) == SQLITE_OK &&
+            sqlite3_prepare_v2(out_db, kInsertSql, -1, &ins, nullptr) == SQLITE_OK) {
+            sqlite3_exec(out_db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr);
+            while (sqlite3_step(sel) == SQLITE_ROW) {
+                const unsigned char* raw_host = sqlite3_column_text(sel, 0);
+                const std::string redacted = hash_host_label(
+                    raw_host ? reinterpret_cast<const char*>(raw_host) : "");
+                sqlite3_reset(ins);
+                sqlite3_bind_text(ins, 1, redacted.c_str(), -1, SQLITE_TRANSIENT);
+                for (int col = 1; col <= 7; ++col) {
+                    sqlite3_bind_int64(ins, col + 1, sqlite3_column_int64(sel, col));
+                }
+                sqlite3_step(ins);
+            }
+            sqlite3_exec(out_db, "COMMIT;", nullptr, nullptr, nullptr);
+        }
+        if (sel) sqlite3_finalize(sel);
+        if (ins) sqlite3_finalize(ins);
+    }
+
+    sqlite3_close(out_db);
+    sqlite3_close(in_db);
+    return true;
 }
 
 } // namespace radium::storage

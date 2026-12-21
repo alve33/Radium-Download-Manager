@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 # Radium Download Manager — Developer Convenience Wrapper
 # Authoritative build orchestration is managed via CMake (CMakeLists.txt & CMakePresets.json).
 

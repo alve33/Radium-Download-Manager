@@ -101,6 +101,29 @@ int main() {
         }
     }
 
+    // 3d. Control surfaces (IPC, Remote, CLI) must never directly include SQLite or storage impl headers
+    const std::vector<std::string> surface_forbidden = {
+        "sqlite3.h", "storage/sqlite_store.hpp"
+    };
+    for (const auto& dir_name : {"ipc", "remote"}) {
+        for (const auto& entry : fs::recursive_directory_iterator(src_root / dir_name)) {
+            if (!entry.is_regular_file()) continue;
+            std::string hit;
+            if (ContainsForbiddenInclude(entry.path(), surface_forbidden, hit)) {
+                std::cerr << "ARCH VIOLATION [" << dir_name << "]: " << entry.path().string() << " includes " << hit << "\n";
+                ++failures;
+            }
+        }
+    }
+    {
+        std::string hit;
+        const fs::path cli_main = src_root / "app" / "cli_main.cpp";
+        if (fs::exists(cli_main) && ContainsForbiddenInclude(cli_main, surface_forbidden, hit)) {
+            std::cerr << "ARCH VIOLATION [cli]: " << cli_main.string() << " includes " << hit << "\n";
+            ++failures;
+        }
+    }
+
     // 4. Verify pure domain rules execute without Win32 or SQLite
     if (!radium::domain::IsValidTimeFormat("14:30") || radium::domain::IsValidTimeFormat("25:99")) {
         std::cerr << "DOMAIN RULE FAILURE: IsValidTimeFormat\n";

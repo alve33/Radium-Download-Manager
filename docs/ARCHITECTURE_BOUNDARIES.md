@@ -35,7 +35,8 @@ domain  (pure C++20, zero Win32 / SQLite / UI)
 | Surface | Path | Uses Controller? | Direct SQLite? | Notes |
 | :--- | :--- | :---: | :---: | :--- |
 | Desktop UI Actions | `src/ui/views/desktop_actions_controller.cpp` | Yes | **No** | Calls controller for pause/resume/cancel/delete/settings |
-| Desktop Context Menu | `src/ui/application/context_menu_handler.cpp` | Yes | **No** | **Gap:** has 4 direct engine/utility includes (`http_client.hpp`, `single_use_url.hpp`, `zip_preview.hpp`, `video_core_helpers.hpp`) |
+| Desktop Context Menu | `src/ui/application/context_menu_handler.cpp` | Yes | **No** | Unused `archive/zip_preview.hpp` removed; 3 engine helpers remain (`http_client.hpp`, `single_use_url.hpp`, `video_core_helpers.hpp`) |
+| Diagnostics Bundle | `src/ui/diagnostics_bundle.cpp` | No (read-only export) | **No** | DB export moved to `radium::storage::TaskImportExport::ExportSanitizedHostPolicyDb`; passes `radium_architecture_tests.exe` |
 | Desktop Main Window | `src/ui/win32_main_window.cpp` | Yes | **No** | Calls controller for lifecycle and settings |
 | CLI | `src/app/cli_main.cpp` | Yes | **No** | Includes `download_controller.hpp` |
 | Named Pipe IPC | `src/ipc/ipc_server.cpp` | Yes (via ptr) | **No** | Thin adapter over controller |

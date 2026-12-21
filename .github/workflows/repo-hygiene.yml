@@ -50,6 +50,9 @@ jobs:
       - name: Run blocking translation parity gate
         run: python3 scripts/check_translations.py
 
+      - name: Run blocking documentation claim checker
+        run: python3 scripts/check_docs_claims.py
+
       - name: Verify docs/INDEX.md links resolve
         run: |
           python3 - <<'EOF'

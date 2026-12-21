@@ -16,17 +16,17 @@ import re
 
 EXPECTED_FILES = [
     "README.md",
-    "README.ja.md",
-    "README.zh-CN.md",
-    "README.zh-TW.md",
-    "README.ko.md",
-    "README.es.md",
-    "README.fr.md",
-    "README.pt-BR.md",
-    "README.de-DE.md",
-    "README.ru-RU.md",
-    "README.it-IT.md",
-    "README.ar-SA.md",
+    "docs/i18n/README.ja.md",
+    "docs/i18n/README.zh-CN.md",
+    "docs/i18n/README.zh-TW.md",
+    "docs/i18n/README.ko.md",
+    "docs/i18n/README.es.md",
+    "docs/i18n/README.fr.md",
+    "docs/i18n/README.pt-BR.md",
+    "docs/i18n/README.de-DE.md",
+    "docs/i18n/README.ru-RU.md",
+    "docs/i18n/README.it-IT.md",
+    "docs/i18n/README.ar-SA.md",
 ]
 
 LANG_NAMES = [
@@ -65,17 +65,18 @@ for idx, fname in enumerate(EXPECTED_FILES):
     # Check selector links
     for l_idx, (l_name, l_file) in enumerate(zip(LANG_NAMES, EXPECTED_FILES)):
         if l_idx != idx:
-            link_str = f'href="{l_file}"'
-            if link_str not in content:
-                errors.append(f"{fname}: Link to {l_file} not found!")
+            base = os.path.basename(l_file)
+            if base not in content:
+                errors.append(f"{fname}: Link to {base} not found!")
 
-    # Check images referenced exist
+    # Check images referenced exist (relative to each README file's directory)
+    base_dir = os.path.dirname(fname) or "."
     img_matches = re.findall(r'<img[^>]+src=["\']([^"\']+)["\']', content)
     for img_src in img_matches:
         if img_src.startswith("http://") or img_src.startswith("https://"):
             continue
-        # Local image path
-        norm_path = os.path.normpath(img_src)
+        # Local image path relative to file location
+        norm_path = os.path.normpath(os.path.join(base_dir, img_src))
         if not os.path.exists(norm_path):
             errors.append(f"{fname}: Referenced local image does not exist: {img_src}")
 

@@ -46,6 +46,11 @@ public:
 
     // Imports tasks from an IDM .ef2 file (< url / referer: / cookie: / User-Agent: >)
     static Result<std::vector<TaskModel>> ImportFromEf2(std::string_view ef2_str);
+
+    // Exports a sanitized copy of host_policy rows with FNV-1a hashed host labels
+    static bool ExportSanitizedHostPolicyDb(
+        const std::filesystem::path& state_db_path,
+        const std::filesystem::path& out_db_path);
 };
 
 } // namespace radium::storage

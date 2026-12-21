@@ -1,0 +1,42 @@
+# AGENTS.md — Radium Download Manager
+
+Guidance for AI coding assistants and automated contributors working in this repository.
+
+## Prime Rules
+
+1. **Follow repo truth:** Before claiming a feature is shipped or modifying docs, check [`docs/REPO_TRUTH.md`](docs/REPO_TRUTH.md) and [`docs/SCOPE_LEDGER.md`](docs/SCOPE_LEDGER.md).
+2. **One canonical control plane:** All task state transitions (`add`, `pause`, `resume`, `cancel`, `delete`, `refresh URL`, `settings`) must route through `DownloadController` (`src/core/download_controller.hpp`). See [`docs/ARCHITECTURE_BOUNDARIES.md`](docs/ARCHITECTURE_BOUNDARIES.md).
+3. **No direct SQLite outside storage:** UI, IPC, CLI, Remote, and feature modules must never include `sqlite3.h` or `storage/sqlite_store.hpp`.
+4. **No secret leaks:** Never log cookies, `Authorization` headers, API keys, or credentials. Keep tokens out of process command lines.
+5. **Version authority:** `VERSION` is the single source of truth. Run `python scripts/generate_config.py --check` when touching versioned files.
+
+## Required Checks Before Opening a PR
+
+```powershell
+python scripts/check_wiring.py
+python scripts/check_translations.py
+python scripts/check_docs_claims.py
+```
+
+When changing C++ code on Windows:
+
+```powershell
+cmake --preset windows-x64-release
+cmake --build --preset windows-x64-release
+ctest --test-dir build/radium-x64 -C Release --output-on-failure
+```
+
+When changing browser extension code:
+
+```powershell
+node tests/test_extension_detection.js
+```
+
+## Key Documents
+
+- [`docs/INDEX.md`](docs/INDEX.md) — Documentation index (checked by CI)
+- [`docs/REPO_TRUTH.md`](docs/REPO_TRUTH.md) — Verified root tree, build systems, and feature truth ledger
+- [`docs/SCOPE_LEDGER.md`](docs/SCOPE_LEDGER.md) — Shipped vs. wired vs. planned vs. borrowed vs. unsupported
+- [`docs/ARCHITECTURE_BOUNDARIES.md`](docs/ARCHITECTURE_BOUNDARIES.md) — Layer rules and canonical controller policy
+- [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) — Authoritative benchmark results
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Contribution guidelines
