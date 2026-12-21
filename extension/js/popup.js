@@ -663,8 +663,23 @@ function initPopupUI() {
     });
   }
 
-  // Site capture toggle
+  // Site capture toggle (synced with RadiumSitePause in background)
   if (siteToggle) {
+    if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
+      chrome.runtime.sendMessage({ action: "flushOfflineQueue" }, () => {
+        if (typeof chrome !== "undefined" && chrome.runtime) void chrome.runtime.lastError;
+      });
+      chrome.runtime.sendMessage({ action: "getPausedSites" }, (resp) => {
+        if (typeof chrome !== "undefined" && chrome.runtime) void chrome.runtime.lastError;
+        if (resp && resp.success && Array.isArray(resp.sites) && currentTabUrl) {
+          try {
+            const host = new URL(currentTabUrl).hostname.toLowerCase();
+            const isPaused = resp.sites.some(p => host === p || host.endsWith("." + p));
+            if (isPaused) siteToggle.checked = false;
+          } catch (_) {}
+        }
+      });
+    }
     siteToggle.addEventListener("change", (ev) => {
       if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
         chrome.runtime.sendMessage({

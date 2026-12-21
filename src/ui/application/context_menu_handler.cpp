@@ -1357,6 +1357,40 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                     }
                     MessageBoxW(hwnd, wss.str().c_str(), L"Task Details", MB_OK | MB_ICONINFORMATION);
                 }
+            } else if (cmd == IDM_CTX_TORRENT_FIRST_LAST) {
+                if (has_sel) {
+                    auto res = radium::torrent::TorrentEngine::SetFirstLastPiecePriority(sel_task->task_id, true);
+                    if (res.ok()) {
+                        ctx->view->SetFeedbackMessage("Prioritized first & last pieces for streaming preview.");
+                    } else {
+                        ctx->view->SetFeedbackMessage(res.error ? res.error->message : "Failed to prioritize pieces.");
+                    }
+                }
+            } else if (cmd == IDM_CTX_TORRENT_LIMITS) {
+                if (has_sel) {
+                    std::wstring val_w;
+                    if (ShowSimpleInputDialogWin32(hwnd, L"Per-Torrent Peer & Rate Limits",
+                            L"Format: max_peers,down_kib_s,up_kib_s (0 = unlimited):", L"64,0,0", val_w)) {
+                        try {
+                            const std::string s = WToUtf8(val_w);
+                            const size_t c1 = s.find(',');
+                            const size_t c2 = (c1 == std::string::npos) ? std::string::npos : s.find(',', c1 + 1);
+                            const int peers = std::max(0, std::stoi(s.substr(0, c1)));
+                            const int dl_kib = (c1 != std::string::npos) ? std::max(0, std::stoi(s.substr(c1 + 1, c2 - c1 - 1))) : 0;
+                            const int ul_kib = (c2 != std::string::npos) ? std::max(0, std::stoi(s.substr(c2 + 1))) : 0;
+                            auto res = radium::torrent::TorrentEngine::SetTaskLimits(
+                                sel_task->task_id, peers, ul_kib * 1024, dl_kib * 1024);
+                            if (res.ok()) {
+                                ctx->view->SetFeedbackMessage("Applied per-torrent limits: peers=" + std::to_string(peers) +
+                                    " dl=" + std::to_string(dl_kib) + "KiB/s ul=" + std::to_string(ul_kib) + "KiB/s");
+                            } else {
+                                ctx->view->SetFeedbackMessage(res.error ? res.error->message : "Failed to apply limits.");
+                            }
+                        } catch (...) {
+                            MessageBoxW(hwnd, L"Invalid format. Use: max_peers,down_kib_s,up_kib_s", L"Torrent Limits", MB_OK | MB_ICONWARNING);
+                        }
+                    }
+                }
             } else if (cmd == IDM_CTX_TORRENT_SEED_LIMIT) {
                 if (has_sel) {
                     std::wstring ratio_w;

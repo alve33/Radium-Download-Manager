@@ -1005,6 +1005,39 @@ Result<void> TorrentEngine::SetSequentialMode(const std::string& task_id, bool e
     return Result<void>::Ok();
 }
 
+Result<void> TorrentEngine::SetTaskLimits(
+    const std::string& task_id,
+    int max_connections,
+    int upload_limit_bps,
+    int download_limit_bps) {
+    auto handle = LibtorrentSessionManager::Instance().FindHandle(task_id);
+    if (!handle.is_valid()) {
+        return Result<void>::Err("ERR_TASK_NOT_FOUND", "Torrent task not found in active session registry");
+    }
+    handle.set_max_connections(max_connections > 0 ? max_connections : -1);
+    handle.set_upload_limit(upload_limit_bps > 0 ? upload_limit_bps : -1);
+    handle.set_download_limit(download_limit_bps > 0 ? download_limit_bps : -1);
+    return Result<void>::Ok();
+}
+
+Result<void> TorrentEngine::SetFirstLastPiecePriority(const std::string& task_id, bool high_priority) {
+    auto handle = LibtorrentSessionManager::Instance().FindHandle(task_id);
+    if (!handle.is_valid()) {
+        return Result<void>::Err("ERR_TASK_NOT_FOUND", "Torrent task not found in active session registry");
+    }
+    auto ti = handle.torrent_file();
+    if (!ti || ti->num_pieces() <= 0) {
+        return Result<void>::Err("ERR_NO_METADATA", "Torrent metadata is not yet available");
+    }
+    const lt::download_priority_t prio = high_priority ? lt::top_priority : lt::default_priority;
+    const int n = ti->num_pieces();
+    handle.piece_priority(lt::piece_index_t{0}, prio);
+    if (n > 1) {
+        handle.piece_priority(lt::piece_index_t{n - 1}, prio);
+    }
+    return Result<void>::Ok();
+}
+
 void TorrentEngine::Shutdown() {
     LibtorrentSessionManager::Instance().Shutdown();
 }

@@ -101,6 +101,12 @@ public:
     static Result<void> AddWebSeedsToTask(const std::string& task_id, const std::vector<std::string>& web_seeds);
     static Result<TorrentSwarmDetails> GetSwarmDetails(const std::string& task_id);
     static Result<void> SetSequentialMode(const std::string& task_id, bool enable);
+    static Result<void> SetTaskLimits(
+        const std::string& task_id,
+        int max_connections,
+        int upload_limit_bps,
+        int download_limit_bps);
+    static Result<void> SetFirstLastPiecePriority(const std::string& task_id, bool high_priority);
     static void SetGlobalUploadLimitBps(int64_t bps);
     static void RefreshIpFilter();
     static void Shutdown();

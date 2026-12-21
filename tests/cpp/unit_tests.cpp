@@ -12759,6 +12759,13 @@ int main(int argc, char** argv) {
         }
     });
 
+    run(124, "TestTorrentT2TaskLimitsAndFirstLastPriority", []() -> bool {
+        auto r1 = radium::torrent::TorrentEngine::SetTaskLimits("nonexistent-torrent-id", 64, 512000, 1024000);
+        auto r2 = radium::torrent::TorrentEngine::SetFirstLastPiecePriority("nonexistent-torrent-id", true);
+        return !r1.ok() && r1.error && r1.error->code == "ERR_TASK_NOT_FOUND" &&
+               !r2.ok() && r2.error && r2.error->code == "ERR_TASK_NOT_FOUND";
+    });
+
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;
 }
