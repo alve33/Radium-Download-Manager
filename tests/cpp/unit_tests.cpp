@@ -12644,6 +12644,36 @@ int main(int argc, char** argv) {
         return true;
     });
 
+    run(121, "TestR3CrashConsistencyAndA5ManifestRedaction", []() -> bool {
+        // 1. R3: Metadata ahead of disk data / truncated manifest fails closed without crashing
+        {
+            using namespace radium::brisk::handoff;
+            const std::string truncated = "{\"schemaVersion\":1,\"url\":\"https://example.com/file.bin\",\"completedRanges\":[{\"start\":0,\"end\":102";
+            if (DeserializeManifest(truncated).has_value()) return false;
+            if (DeserializeManifest("{not json").has_value()) return false;
+            if (DeserializeManifest("[]").has_value()) return false;
+
+            // Valid schema with negative totalBytes rejected
+            const std::string neg = "{\"schemaVersion\":1,\"url\":\"https://example.com/file.bin\",\"totalBytes\":-5}";
+            if (DeserializeManifest(neg).has_value()) return false;
+        }
+        // 2. A5: SerializeManifest redacts userinfo, fragment, and signed query parameters
+        {
+            using namespace radium::brisk::handoff;
+            PortablePartManifest m;
+            m.schema_version = kRadPartSchemaVersion;
+            m.url = "https://alice:hunter2@cdn.example.com/release.iso?token=TOK123&X-Amz-Signature=SIG456&apikey=KEY789#fragsecret";
+            m.file_name = "release.iso";
+            m.total_bytes = 1048576;
+            const std::string out = SerializeManifest(m);
+            for (const char* secret : {"alice", "hunter2", "TOK123", "SIG456", "KEY789", "fragsecret"}) {
+                if (out.find(secret) != std::string::npos) return false;
+            }
+            if (out.find("https://cdn.example.com/release.iso") == std::string::npos) return false;
+        }
+        return true;
+    });
+
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;
 }
