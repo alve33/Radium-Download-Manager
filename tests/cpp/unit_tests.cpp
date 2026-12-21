@@ -29,6 +29,7 @@
 #include "archive/hatch_inplace.hpp"
 #include "remote/lan_send_to.hpp"
 #include "ui/design/theme_presets.hpp"
+#include "ui/design/win32_theme_helpers.hpp"
 #include "brisk_engine/http_download_engine.hpp"
 #include "brisk_engine/segment_planner.hpp"
 #include "brisk_engine/segment_scheduler.hpp"
@@ -60,6 +61,7 @@
 #include "engine_stream/video_core_helpers.hpp"
 #include "engine_stream/video_extractor.hpp"
 #include "ui/design/theme_presets.hpp"
+#include "ui/design/win32_theme_helpers.hpp"
 #include "archive/zip_preview.hpp"
 #include "crawler/site_grabber.hpp"
 #include "engine_ftp/ftp_client.hpp"
@@ -12969,6 +12971,34 @@ int main(int argc, char** argv) {
 
         std::filesystem::remove_all(tmp_dir, ec);
         return ok_hls && reject_json && reject_ssrf && rsp_ok && meta_ok;
+    });
+
+    run(130, "TestCustomThemeJsonLoader", []() -> bool {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_theme_json_suite130";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+
+        const auto good = tmp_dir / "custom.json";
+        {
+            std::ofstream ofs(good);
+            ofs << R"({"isDark":true,"windowBg":"#112233","accent":"#FF5566","textPrimary":"not-hex"})";
+        }
+        auto r_good = radium::ui::LoadThemePaletteFromJson(good);
+        const bool good_ok = r_good.ok() && r_good.value &&
+            r_good.value->app_background.r == 0x11 && r_good.value->app_background.g == 0x22 && r_good.value->app_background.b == 0x33 &&
+            r_good.value->accent_primary.r == 0xFF && r_good.value->accent_primary.g == 0x55 && r_good.value->accent_primary.b == 0x66;
+
+        const auto bad = tmp_dir / "bad.json";
+        {
+            std::ofstream ofs(bad);
+            ofs << "{broken json";
+        }
+        auto r_bad = radium::ui::LoadThemePaletteFromJson(bad);
+        const bool bad_rejected = !r_bad.ok() && r_bad.error && r_bad.error->code == "ERR_THEME_PARSE";
+
+        std::filesystem::remove_all(tmp_dir, ec);
+        return good_ok && bad_rejected;
     });
 
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
 
@@ -28,6 +29,7 @@ void ApplyNativeEditTheme(HWND hwnd, bool use_dark);
 void ApplyNativeWindowTheme(HWND hwnd, const ThemePalette& palette);
 void ApplyThemePresetById(HWND hwnd, std::string_view preset_id);
 ThemePalette BuildPaletteFromThemePreset(std::string_view preset_id);
+Result<ThemePalette> LoadThemePaletteFromJson(const std::filesystem::path& json_path);
 #else
 bool IsWindowsAppThemeLight();
 #endif

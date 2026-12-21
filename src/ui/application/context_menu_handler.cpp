@@ -1386,6 +1386,26 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                     }
                     MessageBoxW(hwnd, wss.str().c_str(), L"Task Details", MB_OK | MB_ICONINFORMATION);
                 }
+            } else if (cmd == IDM_CTX_LOAD_THEME_JSON) {
+                wchar_t file_buf[MAX_PATH] = {};
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = hwnd;
+                ofn.lpstrFilter = L"Theme JSON (*.json)\0*.json\0All Files (*.*)\0*.*\0";
+                ofn.lpstrFile = file_buf;
+                ofn.nMaxFile = MAX_PATH;
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                if (GetOpenFileNameW(&ofn)) {
+                    auto res = LoadThemePaletteFromJson(file_buf);
+                    if (res.ok() && res.value) {
+                        ApplyNativeWindowTheme(hwnd, *res.value);
+                        ctx->view->SetFeedbackMessage("Loaded custom theme JSON.");
+                        InvalidateRect(hwnd, nullptr, TRUE);
+                    } else {
+                        const std::string err = res.error ? res.error->message : "Failed to load theme JSON.";
+                        MessageBoxW(hwnd, Utf8ToW(err).c_str(), L"Custom Theme", MB_OK | MB_ICONWARNING);
+                    }
+                }
             } else if (cmd >= IDM_CTX_THEME_PICKER_BASE && cmd <= IDM_CTX_THEME_PICKER_END) {
                 const size_t idx = static_cast<size_t>(cmd - IDM_CTX_THEME_PICKER_BASE);
                 if (idx < radium::ui::themes::kThemePresets.size()) {

@@ -1069,6 +1069,8 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     AppendMenuW(hThemeSub, flags, IDM_CTX_THEME_PICKER_BASE + static_cast<int>(i),
                                 Utf8ToW(p.display_name).c_str());
                 }
+                AppendMenuW(hThemeSub, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(hThemeSub, MF_STRING, IDM_CTX_LOAD_THEME_JSON, L"Load Custom Theme JSON...");
                 AppendMenuW(hToolsSub, MF_POPUP, reinterpret_cast<UINT_PTR>(hThemeSub), L"Theme Preset");
             }
             AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_ANTIVIRUS, L"Scan with Antivirus...");

@@ -2,10 +2,12 @@
 #include "ui/design/win32_theme_helpers.hpp"
 #include "ui/design/theme_presets.hpp"
 #include "ui/localization.hpp"
+#include "common/json_mini.hpp"
 #include "common/path_sanitizer.hpp"
 
 #include <cctype>
 #include <ctime>
+#include <fstream>
 #include <iomanip>
 #include <iterator>
 #include <sstream>
@@ -355,6 +357,65 @@ void ApplyThemePresetById(HWND hwnd, std::string_view preset_id) {
         }
         InvalidateRect(hwnd, nullptr, TRUE);
     }
+}
+
+namespace {
+bool ParseHexColorRgba(std::string_view raw, ColorRgba& out) {
+    if (raw.size() == 7 && raw[0] == '#') raw.remove_prefix(1);
+    if (raw.size() != 6) return false;
+    auto hex_val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    int v[6];
+    for (int i = 0; i < 6; ++i) {
+        v[i] = hex_val(raw[i]);
+        if (v[i] < 0) return false;
+    }
+    out = ColorRgba{
+        static_cast<uint8_t>((v[0] << 4) | v[1]),
+        static_cast<uint8_t>((v[2] << 4) | v[3]),
+        static_cast<uint8_t>((v[4] << 4) | v[5]),
+        255};
+    return true;
+}
+} // namespace
+
+Result<ThemePalette> LoadThemePaletteFromJson(const std::filesystem::path& json_path) {
+    std::ifstream ifs(json_path);
+    if (!ifs) {
+        return Result<ThemePalette>::Err("ERR_THEME_OPEN", "Could not open theme JSON file.");
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    json::Value val;
+    try {
+        val = json::Parse(oss.str());
+    } catch (const std::exception& e) {
+        return Result<ThemePalette>::Err("ERR_THEME_PARSE", std::string("Invalid theme JSON: ") + e.what());
+    }
+    if (!val.is_object()) {
+        return Result<ThemePalette>::Err("ERR_THEME_PARSE", "Theme JSON root must be an object.");
+    }
+    const bool is_dark = val["isDark"].as_bool(true);
+    ThemePalette pal = BuildPaletteFromThemePreset(is_dark ? "dark" : "light");
+    auto apply_hex = [&](const char* key, ColorRgba& dst) {
+        if (val.contains(key) && val[key].is_string()) {
+            ColorRgba parsed{};
+            if (ParseHexColorRgba(val[key].as_string(), parsed)) dst = parsed;
+        }
+    };
+    apply_hex("windowBg", pal.app_background);
+    apply_hex("surfaceBg", pal.surface_primary);
+    apply_hex("surfaceBg", pal.surface_elevated);
+    apply_hex("border", pal.border_subtle);
+    apply_hex("textPrimary", pal.text_primary);
+    apply_hex("textMuted", pal.text_muted);
+    apply_hex("accent", pal.accent_primary);
+    apply_hex("accent", pal.border_focus);
+    return Result<ThemePalette>::Ok(std::move(pal));
 }
 #endif
 
