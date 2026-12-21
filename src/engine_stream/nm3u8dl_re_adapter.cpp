@@ -664,21 +664,22 @@ static bool VerifyToolWithOptionalSidecarSha256(const std::filesystem::path& bin
         return false;
     }
     std::string expected_sha256;
-    std::filesystem::path sidecar = bin_path;
-    sidecar += ".sha256";
-    std::error_code ec;
-    if (std::filesystem::exists(sidecar, ec)) {
-        std::ifstream ifs(sidecar, std::ios::binary);
-        if (ifs) {
-            std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            expected_sha256 = engine_stream::managed_tools::ParseSingleChecksum(txt);
-        }
+    // Repo-pinned SHA-256 ALWAYS takes precedence over any writable local .sha256 sidecar.
+    const std::string stem = bin_path.stem().string();
+    if (const auto* pinned = engine_stream::pinned_tools::FindPinnedTool(stem);
+        pinned && pinned->sha256_hex && pinned->sha256_hex[0] != '\0') {
+        expected_sha256 = pinned->sha256_hex;
     }
     if (expected_sha256.empty()) {
-        const std::string stem = bin_path.stem().string();
-        if (const auto* pinned = engine_stream::pinned_tools::FindPinnedTool(stem);
-            pinned && pinned->sha256_hex && pinned->sha256_hex[0] != '\0') {
-            expected_sha256 = pinned->sha256_hex;
+        std::filesystem::path sidecar = bin_path;
+        sidecar += ".sha256";
+        std::error_code ec;
+        if (std::filesystem::exists(sidecar, ec)) {
+            std::ifstream ifs(sidecar, std::ios::binary);
+            if (ifs) {
+                std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                expected_sha256 = engine_stream::managed_tools::ParseSingleChecksum(txt);
+            }
         }
     }
     auto vr = engine_stream::video_core::VerifyPinnedToolBinary(

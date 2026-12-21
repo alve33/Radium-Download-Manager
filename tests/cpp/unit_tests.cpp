@@ -13001,6 +13001,46 @@ int main(int argc, char** argv) {
         return good_ok && bad_rejected;
     });
 
+    run(131, "TestAuditFixesAria2ChangeOptionAndCliRoutes", []() -> bool {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_audit_batch1_suite131";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        bool ok = false;
+        {
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir / "downloads";
+            cfg.temp_root_dir = tmp_dir / "temp";
+            radium::DownloadController ctrl(cfg);
+            if (!ctrl.Initialize().ok()) { std::filesystem::remove_all(tmp_dir, ec); return false; }
+
+            // 1. aria2.changeGlobalOption actually updates controller settings
+            radium::remote::Aria2RpcServer rpc(ctrl, "tok131");
+            const std::string chg = rpc.HandleJsonRpc(
+                R"({"jsonrpc":"2.0","id":"1","method":"aria2.changeGlobalOption","params":["token:tok131",{"max-concurrent-downloads":"7","split":"12","max-overall-download-limit":"524288"}]})");
+            const auto s = ctrl.GetSettings();
+            const bool aria2_ok = chg.find("\"result\":\"OK\"") != std::string::npos &&
+                s.max_concurrent_tasks == 7 &&
+                s.default_connections_per_task == 12 &&
+                s.speed_limit_bps == 524288ULL;
+
+            // 2. RemoteControlServer matches CLI --remote-port routes
+            radium::remote::RemoteControlServer srv(ctrl);
+            srv.SetStaticToken("cli-tok");
+            int status = 0; std::string ctype;
+            srv.HandleHttpRequest("POST", "/api/add", "Bearer cli-tok", R"({"url":"https://example.test/a.bin"})", status, ctype);
+            const bool add_ok = (status == 200);
+            const std::string tasks_body = srv.HandleHttpRequest("GET", "/api/tasks", "Bearer cli-tok", "", status, ctype);
+            const bool list_ok = (status == 200 && tasks_body.find("example.test/a.bin") != std::string::npos);
+
+            ok = aria2_ok && add_ok && list_ok;
+            ctrl.Shutdown();
+        }
+        std::filesystem::remove_all(tmp_dir, ec);
+        return ok;
+    });
+
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;
 }

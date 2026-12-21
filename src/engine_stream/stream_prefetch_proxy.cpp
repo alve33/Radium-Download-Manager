@@ -527,6 +527,14 @@ void StreamPrefetchHttpServer::Stop() {
     if (was_running && accept_thread_.joinable()) {
         accept_thread_.join();
     }
+    std::vector<std::thread> to_join;
+    {
+        std::lock_guard<std::mutex> lk(clients_mutex_);
+        to_join.swap(client_threads_);
+    }
+    for (auto& t : to_join) {
+        if (t.joinable()) t.join();
+    }
     if (was_running) {
         WSACleanup();
     }
@@ -546,7 +554,14 @@ void StreamPrefetchHttpServer::AcceptLoop() {
             if (!running_.load()) break;
             continue;
         }
-        std::thread(&StreamPrefetchHttpServer::HandleClient, this, static_cast<uintptr_t>(cs)).detach();
+        std::lock_guard<std::mutex> lk(clients_mutex_);
+        client_threads_.emplace_back(&StreamPrefetchHttpServer::HandleClient, this, static_cast<uintptr_t>(cs));
+        if (client_threads_.size() >= 64) {
+            for (auto& t : client_threads_) {
+                if (t.joinable()) t.join();
+            }
+            client_threads_.clear();
+        }
     }
 #endif
 }

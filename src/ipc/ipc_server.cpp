@@ -204,11 +204,16 @@ Result<void> IpcServer::Start() {
                     m_require_session_token.store(true);
                 } else {
                     RADIUM_LOG_ERROR("IpcServer", "Failed to write complete IPC session token file: " + m_token_file_path.string());
-                    m_require_session_token.store(false);
+                    m_require_session_token.store(true);
+                    if (pSD) LocalFree(pSD);
+                    return Result<void>::Err("ERR_IPC_TOKEN_WRITE", "Failed to write complete IPC session token file: " + m_token_file_path.string());
                 }
             } else {
-                RADIUM_LOG_ERROR("IpcServer", "Failed to create IPC session token file (error=" + std::to_string(GetLastError()) + "): " + m_token_file_path.string());
-                m_require_session_token.store(false);
+                const DWORD err = GetLastError();
+                RADIUM_LOG_ERROR("IpcServer", "Failed to create IPC session token file (error=" + std::to_string(err) + "): " + m_token_file_path.string());
+                m_require_session_token.store(true);
+                if (pSD) LocalFree(pSD);
+                return Result<void>::Err("ERR_IPC_TOKEN_WRITE", "Failed to create IPC session token file (error=" + std::to_string(err) + ")");
             }
         }
     }

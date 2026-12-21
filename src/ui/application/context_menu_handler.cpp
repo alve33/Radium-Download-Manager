@@ -1428,7 +1428,7 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                     auto res = LoadThemePaletteFromJson(file_buf);
                     if (res.ok() && res.value) {
                         ApplyNativeWindowTheme(hwnd, *res.value);
-                        ctx->view->SetFeedbackMessage("Loaded custom theme JSON.");
+                        ctx->view->SetFeedbackMessage("Applied custom theme native chrome (full palette persistence pending).");
                         InvalidateRect(hwnd, nullptr, TRUE);
                     } else {
                         const std::string err = res.error ? res.error->message : "Failed to load theme JSON.";

@@ -32,6 +32,7 @@ int RunLoopbackRemoteCommand(
     const std::filesystem::path& out_dir,
     uint16_t port,
     const std::string& token) {
+    (void)out_dir;
 #ifdef _WIN32
     if (token.empty()) {
         std::cerr << "Error: --remote-port requires --token <bearer_token>.\n";
@@ -49,10 +50,9 @@ int RunLoopbackRemoteCommand(
             return 2;
         }
         method = "POST";
-        path = "/api/tasks";
+        path = "/api/add";
         radium::json::Object req;
         req["url"] = target;
-        req["save_dir"] = radium::PathSanitizer::PathToUtf8(out_dir);
         body = radium::json::Value(std::move(req)).dump();
     } else if (cmd == "pause" || cmd == "resume" || cmd == "remove") {
         if (target.empty()) {
@@ -60,7 +60,10 @@ int RunLoopbackRemoteCommand(
             return 2;
         }
         method = "POST";
-        path = "/api/tasks/" + target + "/" + cmd;
+        path = "/api/" + cmd;
+        radium::json::Object req;
+        req["id"] = target;
+        body = radium::json::Value(std::move(req)).dump();
     } else {
         std::cerr << "Unsupported command in --remote-port mode: " << cmd << "\n";
         return 2;

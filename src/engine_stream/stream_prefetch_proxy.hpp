@@ -165,6 +165,8 @@ private:
     uint16_t port_{0};
     uintptr_t listen_sock_{static_cast<uintptr_t>(-1)};
     std::thread accept_thread_;
+    std::mutex clients_mutex_;
+    std::vector<std::thread> client_threads_;
     std::atomic<uint64_t> bytes_downloaded_{0};
     std::atomic<uint64_t> bytes_served_{0};
     std::atomic<uint64_t> cache_hits_{0};

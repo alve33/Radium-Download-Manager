@@ -1162,6 +1162,39 @@ std::string Aria2RpcServer::HandleJsonRpc(const std::string& json_body) {
     }
 
     if (method == "aria2.changeGlobalOption" || method == "aria2.changeOption") {
+        // For aria2.changeOption(gid, options), options is index 1; for changeGlobalOption(options), index 0.
+        const json::Value opts = (method == "aria2.changeOption") ? get_param(1) : get_param(0);
+        if (!opts.is_object()) {
+            return MakeRpcError(id, -32602, "Options parameter must be an object");
+        }
+        auto s = m_controller.GetSettings();
+        bool changed = false;
+        if (opts["dir"].is_string() && !opts["dir"].as_string().empty()) {
+            s.default_download_dir = opts["dir"].as_string();
+            changed = true;
+        }
+        if (opts["max-concurrent-downloads"].is_string()) {
+            try {
+                s.max_concurrent_tasks = static_cast<uint32_t>(std::clamp(std::stoi(opts["max-concurrent-downloads"].as_string()), 1, 32));
+                changed = true;
+            } catch (...) {}
+        }
+        if (opts["max-overall-download-limit"].is_string()) {
+            try {
+                s.speed_limit_bps = static_cast<uint64_t>(std::max<int64_t>(0, std::stoll(opts["max-overall-download-limit"].as_string())));
+                changed = true;
+            } catch (...) {}
+        }
+        if (opts["split"].is_string()) {
+            try {
+                s.default_connections_per_task = static_cast<uint32_t>(std::clamp(std::stoi(opts["split"].as_string()), 1, 128));
+                changed = true;
+            } catch (...) {}
+        }
+        if (changed) {
+            auto ur = m_controller.UpdateSettings(s);
+            if (!ur.ok()) return MakeRpcError(id, 1, ur.error ? ur.error->message : "Failed to apply options");
+        }
         return MakeRpcResult(id, json::Value("OK"));
     }
 
