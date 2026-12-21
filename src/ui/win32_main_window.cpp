@@ -7,6 +7,7 @@
 #include "ui/render_cache.hpp"
 #include "ui/startup_log_dialog.hpp"
 #include "ui/extension_setup_dialog.hpp"
+#include "ui/diagnostics_bundle.hpp"
 #include "security/admin_check.hpp"
 #include "common/startup_diagnostic.hpp"
 #include "brisk_engine/http_client.hpp"
@@ -576,6 +577,15 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         hit.task_id == "admin_startup_log") {
                         ShowStartupLogDialogWin32(hwnd, *ctx->controller, ctx->view->GetPalette());
                         InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                    if (clicked_itm && clicked_itm->control_type == SettingControlType::kActionButton &&
+                        hit.task_id == "report_bug_diagnostics") {
+                        const auto ab = ctx->view->GetAboutDialogView();
+                        radium::ui::RunReportBugWithDiagnosticsFlow(
+                            hwnd,
+                            ctx->controller->GetConfig().state_db_path,
+                            ab.version);
                         return 0;
                     }
                     if (clicked_itm && clicked_itm->control_type == SettingControlType::kActionButton &&

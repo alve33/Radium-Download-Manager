@@ -185,6 +185,7 @@ target_link_libraries(radium_ipc PUBLIC radium_application)
 add_library(radium_ui STATIC
     src/ui/startup_log_dialog.cpp
     src/ui/extension_setup_dialog.cpp
+    src/ui/diagnostics_bundle.cpp
     src/ui/localization.cpp
     src/ui/design/win32_theme_helpers.cpp
     src/ui/layout/desktop_layout_engine.cpp

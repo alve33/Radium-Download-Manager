@@ -17,7 +17,7 @@
 <p align="center">
   <b>Native C++20 Windows 10 / 11 download manager built to outperform legacy and bloated alternatives.</b><br>
   128-connection adaptive HTTP/HTTPS engine · libtorrent v1/v2 BitTorrent · native HLS/DASH &amp; YouTube video pipeline · MV3 zero-localhost browser capture · built-in DoH, Defender scan, LAN handoff, CLI &amp; MCP server.<br>
-  Zero Electron bloat. 57.21 MB avg peak RAM (isolated 2 GiB bench) / 60.18 MB alternating; 387.59 MB/s clean SSD throughput; 46.8% avg CPU.
+  Zero Electron bloat. <b>129.86 MB</b> avg peak RAM / <b>134.12 MB/s</b> median speed (10-round 8-conn NTFS-flushed loopback bench; see <a href="#performance-benchmarks">full stats</a>). <sub><i>Isolated Engine Bench (128-conn, no disk flush): 57.21 MB peak RAM, 387.59 MB/s.</i></sub>
 </p>
 
 <p align="center">
@@ -56,6 +56,22 @@
 
 <br>
 
+## Status & Scope Overview
+
+All claims below map directly to [`docs/SCOPE_LEDGER.md`](docs/SCOPE_LEDGER.md) and [`docs/REPO_TRUTH.md`](docs/REPO_TRUTH.md) (enforced by `scripts/check_docs_claims.py`).
+
+- **Shipped core engine features:** 128-connection HTTP/HTTPS engine (`16 KiB` tail splitting, two-tier NTFS write budgeting, portable `.radpart.json` resume), DoH (RFC 8484), Defender scan (`MpCmdRun.exe`), standalone CLI (`radium-cli.exe`), selective ZIP & external archive extraction, scheduler & dual token-bucket rate limiter, 10 WCAG-AA themes, and 24 offline UI locales.
+- **Shipped browser capture features:** Chromium MV3 extension (Chrome, Brave, Edge) communicating over ACL-restricted Windows Named Pipes (`radium-nmh.exe`, zero localhost ports). *(Firefox temporary add-on support is wired via `manifest.firefox.json` — see [`docs/FIREFOX_PARITY.md`](docs/FIREFOX_PARITY.md).)*
+- **Shipped torrent features:** BitTorrent v1 and v2/hybrid (`btmh` / BEP 52) via `libtorrent-rasterbar` 2.1.3 with BEP 9 magnets, BEP 19 WebSeeds, uTP, MSE/PE, PEX/LSD, share-ratio/seed-time limits, and IP blocklist.
+- **Shipped stream features:** Native C++20 HLS/DASH worker (`BYTERANGE`, `DISCONTINUITY`, `VodProof` resume, clamped live cursor, fail-closed AES-128).
+- **Roadmap features (planned / not shipped yet):** Hedged racing (policy tested in `tail_policy.hpp`, disabled in production), full per-site UI rules editor (backend header filtering exists in `site_rule_engine.hpp`), `GalleryDownloader` production dispatch, and aria2 WebSocket push notifications.
+- **Borrowed subsystems:** `libtorrent-rasterbar`, `yt-dlp`, `FFmpeg`, `gallery-dl`, and `N_m3u8DL-RE` (see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`NOTICE`](NOTICE)).
+- **Unsupported:** DRM decryption, TeraBox, telemetry/cloud accounts, and aria2 `addTorrent`/`addMetalink`/`shutdown`/`forceShutdown`/`changePosition`/`changeUri`.
+
+> Additional capabilities such as LAN handoff, MCP server (`--mcp`), aria2 RPC, remote web UI, torrent WebUI, preview proxy/menu wiring, MEGA engine, Debrid integrations, link grabber, and site grabber are **wired** in the codebase and undergoing broader field validation (see [`docs/SCOPE_LEDGER.md`](docs/SCOPE_LEDGER.md#2-wired-but-not-fully-proven)).
+
+<br>
+
 ## Quick Overview
 
 Radium is a lightweight, high-speed Windows 10 / 11 download manager designed to replace bulky, ad-filled alternatives. It combines high-speed multi-connection file downloads with one-click browser video fetching and stream muxing.
@@ -64,7 +80,7 @@ Radium is a lightweight, high-speed Windows 10 / 11 download manager designed to
   <tr>
     <td width="25%" valign="top">
       <h3>⚡ Native Speed</h3>
-      Zero Electron bloat. Written purely in C++20 with Win32 and Direct2D/GDI. Starts in milliseconds and maintains a minimal memory footprint (57.21 MB avg peak RAM isolated / 60.18 MB alternating during 2 GiB transfers, see benchmarks/RESULTS.md).
+      Zero Electron bloat. Written purely in C++20 with Win32 and Direct2D/GDI. Starts in milliseconds and maintains a bounded memory footprint (129.50 MB median peak RAM in 10-round 8-conn NTFS-flushed loopback transfers; 57.21 MB in Isolated Engine Bench, 128-conn, no disk flush). See <a href="benchmarks/RESULTS.md">benchmarks/RESULTS.md</a>.
     </td>
     <td width="25%" valign="top">
       <h3>🔀 Adaptive 128-Worker Engine</h3>
@@ -85,39 +101,42 @@ Radium is a lightweight, high-speed Windows 10 / 11 download manager designed to
 
 ## Downloads & Installation
 
-The latest published release is **[v2.2.1](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.1)**. These packages are available for Windows 10 and Windows 11:
+The latest published release is **[v2.2.1](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.1)**.
+
+<p align="center">
+  <a href="https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-Setup-x64-2.2.1.exe">
+    <img alt="Download for Windows 10/11 (x64)" src="https://img.shields.io/badge/Download%20for%20Windows%2010%2F11%20(x64)-v2.2.1%20Standard%20Installer-0078D4?style=for-the-badge&logo=windows11&logoColor=white" height="46">
+  </a>
+</p>
+
+<p align="center">
+  <sub>Recommended installer for Windows 10 / 11 x64 — bundles Radium, stream workers (N_m3u8DL-RE &amp; FFmpeg), Native Messaging Host, and MV3 browser extension assets.</sub>
+</p>
+
+<details>
+<summary><b>Advanced / Portable Packages</b> (ARM64, Portable ZIPs, Core, MSIX, Checksums)</summary>
 
 | Package | Architecture | Format | Description |
 | :--- | :---: | :---: | :--- |
-| **Radium Installer (Standard)** | x64 | [Setup (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-Setup-x64-2.2.1.exe) | Recommended installer for Windows 11 / 10 x64 |
-| **Radium Portable Full** | x64 | [ZIP Archive](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-v2.2.1-Windows-x64-Full.zip) | Portable package bundling N_m3u8DL-RE & FFmpeg stream workers |
+| **Radium Portable Full** | x64 | [ZIP Archive](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-v2.2.1-Windows-x64-Full.zip) | Portable package bundling N_m3u8DL-RE &amp; FFmpeg stream workers |
 | **Radium Portable Core** | x64 | [ZIP Archive](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-v2.2.1-Windows-x64-Core.zip) | Core package; stream tools must be available separately |
 | **Radium Core Installer** | x64 | [Setup (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-Setup-x64-Core-2.2.1.exe) | Lightweight installer without bundled stream binaries |
 | **Radium Installer (ARM64)** | ARM64 | [Setup (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-Setup-ARM64-2.2.1.exe) | Native installer for Windows 10 / 11 on ARM |
 | **Radium Portable Full (ARM64)** | ARM64 | [ZIP Archive](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-v2.2.1-Windows-ARM64-Full.zip) | Portable package with ARM64 stream tools |
 | **Radium MSIX (x64 / ARM64 / Bundle)** | x64 / ARM64 | [MSIX (.msix / .msixbundle)](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.1) | Unsigned Store-ready MSIX packages (requires trusted cert or Store) |
-| **Browser Extension** | Cross-browser | [radium-extension.zip](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/radium-extension.zip) | Manifest V3 extension for Chrome, Brave, Edge & Firefox |
+| **Browser Extension (Manual ZIP)** | Cross-browser | [radium-extension.zip](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/radium-extension.zip) | Standalone Manifest V3 extension for Chrome, Brave, Edge &amp; Firefox |
 
-Cryptographic checksums for published release binaries are available in [SHA256SUMS.txt](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/SHA256SUMS.txt).
+Cryptographic checksums for all published release binaries are available in [SHA256SUMS.txt](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/SHA256SUMS.txt).
 
-> [!IMPORTANT]
-> ### 🧩 Browser Extension Setup (Required Manual Step)
-> **The browser extension is not bundled inside the installer.** You must download the extension files manually from this GitHub repository and load them into your browser.
+</details>
+
+> [!NOTE]
+> ### 🧩 Browser Extension Registration
+> The Windows installer automatically deploys the MV3 extension assets to `%LOCALAPPDATA%\Radium\extension\`, registers the Native Messaging Host manifests (`com.radium.nmh.json` &amp; browser-specific aliases for Chrome, Edge, Brave, and Firefox), and writes the Chromium external-extension registry keys (`HKCU\Software\Google\Chrome\Extensions\<ID>` and Edge/Brave equivalents).
 >
-> 1. **Download the Extension Folder:**
->    - Download or clone the [`extension/`](extension/) directory from this GitHub repository to your computer (e.g. download the repository ZIP via **Code → Download ZIP** and extract the `extension` folder).
-> 2. **Install & Run Radium:**
->    - Run the Radium Installer or start Radium so that the Native Messaging Host is registered in your Windows registry.
-> 3. **Load into Chromium Browsers (Chrome, Brave, Edge):**
->    - Open your browser's extensions management page: `chrome://extensions`, `brave://extensions`, or `edge://extensions`.
->    - Turn on the **Developer mode** toggle (top right).
->    - Click the **Load unpacked** button (top left).
->    - Select the downloaded **`extension`** folder.
-> 4. **Load into Firefox:**
->    - Open `about:debugging#/runtime/this-firefox`.
->    - Click **Load Temporary Add-on...**.
->    - Select the `manifest.firefox.json` file inside the downloaded `extension` folder.
-> 5. **If using the Portable version:** Run `scripts\register-native-messaging.ps1` from the portable folder to register the native messaging host before loading the extension.
+> **Portable builds:** Run `scripts\register-native-messaging.ps1` once from the portable folder to register the Native Messaging Host.
+>
+> *Browser policy note:* Modern Chrome/Edge builds on Windows restrict unpacked external-extension registry paths outside the Chrome Web Store / Edge Add-ons or Enterprise policy. If your browser does not auto-enable the extension after restart, load `%LOCALAPPDATA%\Radium\extension\` once via `chrome://extensions` → **Developer mode** → **Load unpacked** (or `about:debugging#/runtime/this-firefox` → `manifest.firefox.json` for Firefox).
 
 <br>
 
@@ -179,7 +198,7 @@ Cryptographic checksums for published release binaries are available in [SHA256S
 - **Expired-Link Recovery &amp; Mirrors:** If a download link expires, re-capture it from your browser and Radium resumes the same task from the fresh link after verifying it is the same file. Additional mirror URLs are verified by content sampling before use.
 - **Native MEGA Engine:** Native MEGA file and folder downloads with resume — no browser tab or third-party tool required.
 - **Privacy (No Telemetry):** Radium has no telemetry, no analytics, and no account. It contacts only the hosts you download from, your chosen DNS resolver, and update/tool servers when requested.
-- **Roadmap Note:** SponsorBlock pass-through, link grabber dialog, theme preset picker, LAN pairing, and Debrid UX are wired in the desktop UI. Desktop UI menu wiring for preview-while-downloading (`DownloadController::GetPreviewUrl`, already exposed via Remote API `POST /api/preview`) and `GalleryDownloader` dispatch remain tracked in [`docs/MAINTAINABILITY_AUDIT.md`](docs/MAINTAINABILITY_AUDIT.md). TeraBox is not currently supported.
+- **Roadmap Note:** SponsorBlock pass-through, link grabber dialog, theme preset picker, LAN pairing, Debrid UX, and desktop preview menu wiring (`IDM_CTX_PREVIEW_DOWNLOAD` → `DownloadController::GetPreviewUrl`) are wired in the codebase. Hedged racing (policy tested, disabled in production), full per-site UI rules, and `GalleryDownloader` dispatch remain planned/partial in [`docs/SCOPE_LEDGER.md`](docs/SCOPE_LEDGER.md). TeraBox is not supported.
 
 <br>
 
@@ -246,27 +265,30 @@ Radium is built from the ground up for a global user base. Internationalization 
 
 Radium is evaluated against **Internet Download Manager (IDM)** across **10 alternating paired rounds** using a controlled local HTTP 206 loopback server (`http://127.0.0.1:8080/test_2gb.bin`, virtual **2 GiB / 2,147,483,648 bytes** file, **8 concurrent connections**, zero ISP bottleneck). Metrics are sampled every 250 ms via `psutil`.
 
-| Round | Radium MB/s | IDM MB/s | Radium Time (s) | IDM Time (s) | Radium Merge (s) | IDM Merge (s) | Radium Peak RAM (MB) | IDM Peak RAM (MB) | Radium Avg CPU % | IDM Avg CPU % |
-| :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 315.27 | 233.66 | 6.50 | 8.81 | 0.82 | 13.85 | 130.86 | 44.81 | 96.6 | 54.7 |
-| 2 | 124.87 | 250.43 | 16.66 | 8.22 | 0.46 | 2.62 | 128.63 | 45.02 | 38.7 | 99.1 |
-| 3 | 106.43 | 251.34 | 19.38 | 8.19 | 0.43 | 4.37 | 129.30 | 45.68 | 38.0 | 85.5 |
-| 4 | 128.30 | 261.73 | 16.09 | 7.86 | 0.36 | 3.44 | 128.35 | 48.16 | 40.0 | 93.6 |
-| 5 | 107.76 | 270.82 | 19.08 | 7.59 | 0.43 | 2.69 | 131.38 | 47.62 | 41.2 | 99.7 |
-| 6 | 139.95 | 272.01 | 14.64 | 7.56 | 0.28 | 2.52 | 127.83 | 48.67 | 54.5 | 99.8 |
-| 7 | 119.33 | 272.38 | 17.19 | 7.56 | 0.63 | 4.75 | 129.12 | 49.82 | 39.6 | 82.5 |
-| 8 | 175.79 | 280.95 | 11.66 | 7.33 | 0.31 | 9.84 | 129.71 | 50.63 | 50.8 | 60.8 |
-| 9 | 158.08 | 273.86 | 13.00 | 7.52 | 0.24 | 6.06 | 131.21 | 51.62 | 63.7 | 77.2 |
-| 10 | 225.31 | 277.85 | 9.09 | 7.41 | 0.42 | 2.41 | 132.25 | 53.07 | 60.5 | 100.9 |
-| **AVG** | **160.11** | **264.50** | **14.33** | **7.80** | **0.44** | **5.26** | **129.86** | **48.51** | **52.4** | **85.4** |
+| Round | Radium MB/s | IDM MB/s | Radium Time (s) | IDM Time (s) | Radium Merge (s) | IDM Merge (s) | Radium Peak RAM (MB) | IDM Peak RAM (MB) | Radium Avg CPU % | IDM Avg CPU % | Radium CPU-s | IDM CPU-s |
+| :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 315.27 | 233.66 | 6.50 | 8.81 | 0.82 | 13.85 | 130.86 | 44.81 | 96.6 | 54.7 | 6.28 | 4.82 |
+| 2 | 124.87 | 250.43 | 16.66 | 8.22 | 0.46 | 2.62 | 128.63 | 45.02 | 38.7 | 99.1 | 6.45 | 8.15 |
+| 3 | 106.43 | 251.34 | 19.38 | 8.19 | 0.43 | 4.37 | 129.30 | 45.68 | 38.0 | 85.5 | 7.36 | 7.00 |
+| 4 | 128.30 | 261.73 | 16.09 | 7.86 | 0.36 | 3.44 | 128.35 | 48.16 | 40.0 | 93.6 | 6.44 | 7.36 |
+| 5 | 107.76 | 270.82 | 19.08 | 7.59 | 0.43 | 2.69 | 131.38 | 47.62 | 41.2 | 99.7 | 7.86 | 7.57 |
+| 6 | 139.95 | 272.01 | 14.64 | 7.56 | 0.28 | 2.52 | 127.83 | 48.67 | 54.5 | 99.8 | 7.98 | 7.54 |
+| 7 | 119.33 | 272.38 | 17.19 | 7.56 | 0.63 | 4.75 | 129.12 | 49.82 | 39.6 | 82.5 | 6.81 | 6.24 |
+| 8 | 175.79 | 280.95 | 11.66 | 7.33 | 0.31 | 9.84 | 129.71 | 50.63 | 50.8 | 60.8 | 5.92 | 4.46 |
+| 9 | 158.08 | 273.86 | 13.00 | 7.52 | 0.24 | 6.06 | 131.21 | 51.62 | 63.7 | 77.2 | 8.28 | 5.81 |
+| 10 | 225.31 | 277.85 | 9.09 | 7.41 | 0.42 | 2.41 | 132.25 | 53.07 | 60.5 | 100.9 | 5.50 | 7.48 |
+| **Mean** | **160.11** | **264.50** | **14.33** | **7.80** | **0.44** | **5.26** | **129.86** | **48.51** | **52.4** | **85.4** | **6.89** | **6.64** |
+| **Median** | **134.12** | **271.41** | **15.37** | **7.57** | **0.42** | **3.91** | **129.50** | **48.41** | **46.0** | **89.6** | **6.63** | **7.18** |
+| **Std Dev** | **65.42** | **15.00** | **4.25** | **0.47** | **0.17** | **3.79** | **1.48** | **2.82** | **18.2** | **16.8** | **0.94** | **1.26** |
+| **IQR** | **50.65** | **19.55** | **5.06** | **0.58** | **0.13** | **3.09** | **2.37** | **4.26** | **19.3** | **21.0** | **1.42** | **1.61** |
 
-- **Merge Time (Radium wins 10/10):** **0.44 s** avg vs IDM's **5.26 s** avg (**11.95× faster**).
-- **Average CPU:** **52.4%** (Radium) vs **85.4%** (IDM) — **38.6% lower**.
-- **Peak Speed:** **315.27 MB/s** (Radium) vs **280.95 MB/s** (IDM).
-- **Raw Avg Speed:** **160.11 MB/s** (Radium) vs **264.50 MB/s** (IDM).
-- **Peak RAM:** **129.86 MB** (Radium) vs **48.51 MB** (IDM).
+- **Merge Time (Radium wins 10/10):** **0.42 s** median (**0.44 s** mean) vs IDM's **3.91 s** median (**5.26 s** mean) — **9.3× faster median / 11.95× faster mean**.
+- **Total CPU-Seconds (`Avg CPU % × Time`):** **6.89 CPU·s** mean / **6.63 CPU·s** median (Radium) vs **6.64 CPU·s** mean / **7.18 CPU·s** median (IDM) — effectively tied on total CPU work.
+- **Peak Speed:** **315.27 MB/s** (Radium, Round 1 cold cache) vs **280.95 MB/s** (IDM).
+- **Throughput (8-conn loopback):** **134.12 MB/s** median / **160.11 MB/s** mean (Radium) vs **271.41 MB/s** median / **264.50 MB/s** mean (IDM).
+- **Peak RAM:** **129.50 MB** median / **129.86 MB** mean (Radium) vs **48.41 MB** median / **48.51 MB** mean (IDM).
 
-See [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) for the full report and reproduction scripts.
+See [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) for the variance analysis (Round 1 outlier vs Rounds 2–10, NTFS flush budgeting, AV scanning) and [`benchmarks/bench_realworld.py`](benchmarks/bench_realworld.py) to run real-world HTTPS (TLS 1.3) benchmarks comparing **8 vs 128 connections**.
 
 <br>
 
@@ -294,7 +316,7 @@ Radium implements an in-process, concurrent segmented HTTP/HTTPS download engine
 5. **Rejection Rollback &amp; Portable `.radpart.json` Handoff:** Invalid sub-range responses (`200 OK` / `416`) roll back cleanly with zero corruption. Completed ranges can be resumed across folders or PCs from `<file>.part.radpart.json` sidecar manifests.
 6. **Atomic Commit:** Download segments write into an isolated `*.part` file using sparse NTFS storage (`FSCTL_SET_SPARSE`). When all segments reach 100%, the file is atomically renamed to its final target path.
 
-See [`docs/DOWNLOAD_ENGINE_DESIGN.md`](docs/DOWNLOAD_ENGINE_DESIGN.md) for full algorithmic details.
+See [`docs/REPO_TRUTH.md`](docs/REPO_TRUTH.md) and [`docs/SCOPE_LEDGER.md`](docs/SCOPE_LEDGER.md) for current implementation and verification status.
 
 <br>
 
@@ -310,7 +332,7 @@ Radium includes a dedicated, hardened **libtorrent-rasterbar (`2.1.3`)** BitTorr
 - **Hardened Lightweight Binary:** Compiled with ASLR, HighEntropyVA, DEP, OS-enforced Control Flow Guard (`/guard:cf`), and **Intel CET Hardware Shadow Stack (`/CETCOMPAT`)** in a **16.54 MB** native Win32 executable (0 PE exports, no shipped PDB).
 - **Crash Recovery:** Fast-resume data, persistent DHT state, and verified piece bitfields are saved cleanly for instant restart recovery.
 
-See [`docs/FEATURE_MATRIX.md`](docs/FEATURE_MATRIX.md) and [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md).
+See [`docs/REPO_TRUTH.md`](docs/REPO_TRUTH.md) and [`docs/SCOPE_LEDGER.md`](docs/SCOPE_LEDGER.md).
 
 <br>
 
@@ -325,7 +347,7 @@ For media hosted via HLS, DASH, YouTube, or image galleries, Radium combines a *
 - **Job Object Sandboxing &amp; Zero Credential Leaks:** Out-of-process workers run inside Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) with temporary ACL-restricted credential files cleaned up on exit.
 - **Image Galleries:** Supervised `gallery-dl` adapter with strict `http`/`https` allowlisting and `--` flag-injection termination.
 
-See [`docs/STREAM_DOWNLOAD_PIPELINE.md`](docs/STREAM_DOWNLOAD_PIPELINE.md) for the complete pipeline specification.
+See [`docs/SCOPE_LEDGER.md`](docs/SCOPE_LEDGER.md) and [`docs/REPO_TRUTH.md`](docs/REPO_TRUTH.md) for current stream pipeline scope.
 
 DRM-protected streams are unsupported; Radium rejects recognized DRM signaling rather than attempting decryption.
 
@@ -360,7 +382,7 @@ Radium includes a clean, lightweight Manifest V3 extension compatible with Googl
 - **Zero Localhost Exposure:** Communicates exclusively via Native Messaging bridged to a per-user ACL-restricted Windows Named Pipe (`\\.\pipe\Radium_IPC_<UserSID>`).
 - **Service-Worker Restart Resilience:** Awaits `chrome.storage.session` restore before intercepting downloads and cleans up finished records via `chrome.downloads.onChanged`.
 
-See [`docs/BROWSER_EXTENSION.md`](docs/BROWSER_EXTENSION.md) and [`docs/NATIVE_MESSAGING_AND_IPC.md`](docs/NATIVE_MESSAGING_AND_IPC.md).
+See [`docs/BROWSER_CAPTURE_PARITY.md`](docs/BROWSER_CAPTURE_PARITY.md) and [`docs/FIREFOX_PARITY.md`](docs/FIREFOX_PARITY.md).
 
 <br>
 
@@ -394,7 +416,7 @@ flowchart TD
 - **Zero Hallucination State:** Download progress, byte offsets, and active segment partitions are tracked in real-time in SQLite. If power is lost, Radium recovers segment maps upon restart.
 - **Single-Instance Win32 IPC:** Launching `radium.exe` while an existing instance is active automatically restores and brings the existing window to the foreground.
 
-See [`docs/SYSTEM_ARCHITECTURE.md`](docs/SYSTEM_ARCHITECTURE.md) and [`docs/DATA_MODEL_AND_STORAGE.md`](docs/DATA_MODEL_AND_STORAGE.md).
+See [`docs/ARCHITECTURE_BOUNDARIES.md`](docs/ARCHITECTURE_BOUNDARIES.md) and [`docs/REPO_TRUTH.md`](docs/REPO_TRUTH.md).
 
 <br>
 
@@ -410,7 +432,7 @@ cmake --preset windows-x64-release
 cmake --build --preset windows-x64-release
 ```
 
-The compiled binaries will be output to `build/win-x64/Release/`. See [`docs/DEVELOPMENT_SETUP.md`](docs/DEVELOPMENT_SETUP.md) and [`docs/WINDOWS_BUILD_AND_PACKAGING.md`](docs/WINDOWS_BUILD_AND_PACKAGING.md).
+The compiled binaries will be output to `build/radium-x64/Release/`. See [`CMakePresets.json`](CMakePresets.json) and [`docs/REPO_TRUTH.md`](docs/REPO_TRUTH.md#2-build-systems-inventory).
 
 <br>
 
@@ -422,10 +444,11 @@ Radium is backed by automated C++20 unit, core, adversarial, fuzz, and JS browse
 | :--- | :--- |
 | `radium_unit_tests.exe` (incl. adversarial, parity &amp; Phase 0/1 suites #97–#103) | **103 / 103 suites PASSED** |
 | `radium_core_tests.exe` (scheduler, SQLite WAL, layout perf, speculative handoff) | **32 / 32 suites PASSED** |
-| `node tests/test_extension_detection.js` | **19 / 19 suites (28 / 28 edge scenarios) PASSED** |
-| libFuzzer targets (`.github/workflows/fuzz.yml`) | **13 targets** |
-| `scripts/check_wiring.py` dead-code &amp; call-site gate (in CI) | **191 files scanned (blocking in CI; 6 strict allowlist entries)** |
+| `node tests/test_extension_detection.js` | **20 / 20 suites (29 / 29 edge scenarios) PASSED** |
+| libFuzzer targets (`.github/workflows/fuzz.yml`) | **14 targets** |
+| `scripts/check_wiring.py` dead-code &amp; call-site gate (in CI) | **189 files scanned (blocking in CI; 0 allowlist entries)** |
 | `scripts/check_translations.py` translation parity gate (in CI) | **24 locales × 40 keys (0 missing, 0 extra, 0 placeholder mismatches)** |
+| `scripts/check_docs_claims.py` documentation claim gate (in CI) | **Verified against `docs/REPO_TRUTH.md` &amp; `benchmarks/RESULTS.md`** |
 
 ```powershell
 .\build\Release\radium_unit_tests.exe
@@ -433,9 +456,10 @@ Radium is backed by automated C++20 unit, core, adversarial, fuzz, and JS browse
 node tests/test_extension_detection.js
 ```
 
-The repository includes C++ regression, browser extension, and integration suites. See the test matrix for coverage and recorded verification:
-- [Feature matrix](docs/FEATURE_MATRIX.md)
-- [Test matrix](docs/TEST_MATRIX.md)
+The repository includes C++ regression, browser extension, and integration suites. See the audit and verification docs:
+- [Repository truth audit](docs/REPO_TRUTH.md)
+- [Scope ledger](docs/SCOPE_LEDGER.md)
+- [Documentation index](docs/INDEX.md)
 - [Windows release workflow](https://github.com/alve33/Radium-Download-Manager/actions/workflows/windows-release.yml)
 
 <br>
@@ -443,6 +467,22 @@ The repository includes C++ regression, browser extension, and integration suite
 ## HTTP Server Compatibility
 
 Radium uses segmented downloads only after the server confirms valid `206 Partial Content` range responses. When range support is unavailable, it uses a single connection. If a later range request returns `200 OK` or invalid range data, Radium rejects that response before writing it and returns unstarted work for safe continuation. Resumes use saved progress and remote validators when available; changed resources may need to restart. Support depends on the server and resource.
+
+## Join the Beta
+
+Radium ships with **zero telemetry** — we rely on real-world feedback from beta testers to harden edge cases across ISPs, CDNs, and browsers.
+
+- **Discuss & share benchmarks:** [GitHub Discussions](https://github.com/alve33/Radium-Download-Manager/discussions)
+- **File a bug with diagnostics:** In Radium, open **Help → Report Bug with Diagnostics** to generate a redacted diagnostics `.zip` (last 5,000 log lines, sanitized `host_policy.db`, and system specs) and launch a pre-filled [Bug Report](https://github.com/alve33/Radium-Download-Manager/issues/new?template=bug_report.yml).
+
+### What we need tested right now
+1. Run the real-world HTTPS (TLS 1.3) benchmark comparing **8 vs 128 connections** on your connection:
+   ```powershell
+   python benchmarks/bench_realworld.py --rounds 3 --connections 8 128 --md-out realworld_report.md
+   ```
+2. Report host-specific `tail_policy` straggler splits, `STALL_GAPS` false recoveries, or connection-cap regressions with your CDN/host name and generated diagnostics bundle.
+
+<br>
 
 ## Contributing
 

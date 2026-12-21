@@ -6,6 +6,7 @@
 #include "ui/render_cache.hpp"
 #include "ui/startup_log_dialog.hpp"
 #include "ui/extension_setup_dialog.hpp"
+#include "ui/diagnostics_bundle.hpp"
 #include "security/admin_check.hpp"
 #include "common/startup_diagnostic.hpp"
 #include "brisk_engine/http_client.hpp"
@@ -49,7 +50,6 @@
 #include <winreg.h>
 #include <uiautomation.h>
 
-#include "archive/zip_preview.hpp"
 #include "engine_stream/video_core_helpers.hpp"
 #include "engine_torrent/torrent_engine.hpp"
 #include "engine_torrent/torrent_rss_filter.hpp"
@@ -847,6 +847,12 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                 } else {
                     MessageBoxW(hwnd, report.c_str(), L"Managed Helper Tools Status", MB_OK | MB_ICONINFORMATION);
                 }
+            } else if (cmd == IDM_CTX_REPORT_BUG_DIAG) {
+                const auto ab = ctx->view->GetAboutDialogView();
+                radium::ui::RunReportBugWithDiagnosticsFlow(
+                    hwnd,
+                    ctx->controller->GetConfig().state_db_path,
+                    ab.version);
             } else if (cmd == IDM_CTX_LINK_GRABBER) {
                 struct GrabberDlgState {
                     DownloadController* controller{nullptr};
@@ -1667,6 +1673,7 @@ void ShowGlobalToolsMenuWin32(HWND hwnd, Win32WindowContext* ctx, POINT screen_p
     if (security::IsCurrentUserLocalAdmin()) {
         AppendMenuW(hDiag, MF_STRING, IDM_CTX_STARTUP_LOG, L"Download Startup Log (Admin)...");
     }
+    AppendMenuW(hDiag, MF_STRING, IDM_CTX_REPORT_BUG_DIAG, L"Report Bug with Diagnostics...");
     AppendMenuW(hDiag, MF_STRING, IDM_CTX_ABOUT, L"About Radium Download Manager...");
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hDiag), L"Diagnostics && Logs");
 

@@ -19,6 +19,7 @@
 #define MyAppURL "https://github.com/alve33/Radium-Download-Manager"
 #define MyAppExeName "radium.exe"
 #define MyAppNmhName "radium-nmh.exe"
+#define MyExtensionId "mdgmlcnpodoehidlplplfegngnjnilap"
 
 ; Resolve executable source directory dynamically across build configurations
 #ifndef TargetArch
@@ -165,7 +166,7 @@ Source: "..\tools\win-x64\yt-dlp.exe"; DestDir: "{app}\{#ToolsDirName}"; Compone
 #endif
 
 ; Browser extension, manifests, and documentation (excludes development/test files)
-Source: "..\extension\*"; DestDir: "{app}\extension"; Components: core; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.ts,*.map,*.log,.git*,.github*,node_modules*,package*.json,tsconfig*.json,tests*,scratch*"
+Source: "..\extension\*"; DestDir: "{localappdata}\Radium\extension"; Components: core; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.ts,*.map,*.log,.git*,.github*,node_modules*,package*.json,tsconfig*.json,tests*,scratch*"
 Source: "..\README.md"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Components: core; Flags: ignoreversion
@@ -181,7 +182,9 @@ Source: "manifests\org.openidm.native.firefox.json"; DestDir: "{app}\manifests";
 Name: "{app}\tools\win-x64"; Components: stream_workers; Flags: uninsalwaysuninstall
 Name: "{app}\manifests"; Components: core; Flags: uninsalwaysuninstall
 Name: "{app}\scripts"; Components: core; Flags: uninsalwaysuninstall
-Name: "{app}\extension"; Components: core; Flags: uninsalwaysuninstall
+Name: "{localappdata}\Radium\extension"; Components: core; Flags: uninsalwaysuninstall
+Name: "{userappdata}\Mozilla\NativeMessagingHosts"; Components: core
+Name: "{localappdata}\Radium\manifests"; Components: core; Flags: uninsalwaysuninstall
 
 [InstallDelete]
 ; Clean up legacy duplicate worker binaries from older installations that installed into {app}\tools
@@ -196,11 +199,27 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
+; Automated MV3 Browser Extension Registration (HKCU per-user)
+; NOTE: Chrome/Edge on Windows restrict unpacked external-extension registry paths
+; outside the Chrome Web Store / Edge Add-ons or Enterprise policy; we still register
+; the ID, path, and version keys pointing to %LOCALAPPDATA%\Radium\extension\ for
+; policy/store/unpacked readiness.
+Root: HKCU; Subkey: "Software\Google\Chrome\Extensions\{#MyExtensionId}"; ValueType: string; ValueName: "path"; ValueData: "{localappdata}\Radium\extension"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Google\Chrome\Extensions\{#MyExtensionId}"; ValueType: string; ValueName: "version"; ValueData: "{#MyAppVersion}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Microsoft\Edge\Extensions\{#MyExtensionId}"; ValueType: string; ValueName: "path"; ValueData: "{localappdata}\Radium\extension"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Microsoft\Edge\Extensions\{#MyExtensionId}"; ValueType: string; ValueName: "version"; ValueData: "{#MyAppVersion}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\Extensions\{#MyExtensionId}"; ValueType: string; ValueName: "path"; ValueData: "{localappdata}\Radium\extension"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\Extensions\{#MyExtensionId}"; ValueType: string; ValueName: "version"; ValueData: "{#MyAppVersion}"; Flags: uninsdeletekey
+
 ; Primary Radium Native Messaging Host Registrations (HKCU per-user, non-admin)
 Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\com.radium.downloadmanager"; ValueType: string; ValueName: ""; ValueData: "{app}\manifests\com.radium.downloadmanager.chromium.json"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.radium.downloadmanager"; ValueType: string; ValueName: ""; ValueData: "{app}\manifests\com.radium.downloadmanager.chromium.json"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.radium.downloadmanager"; ValueType: string; ValueName: ""; ValueData: "{app}\manifests\com.radium.downloadmanager.chromium.json"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Mozilla\NativeMessagingHosts\com.radium.downloadmanager"; ValueType: string; ValueName: ""; ValueData: "{app}\manifests\com.radium.downloadmanager.firefox.json"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\com.radium.nmh"; ValueType: string; ValueName: ""; ValueData: "{localappdata}\Radium\manifests\com.radium.nmh.json"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.radium.nmh"; ValueType: string; ValueName: ""; ValueData: "{localappdata}\Radium\manifests\com.radium.nmh.json"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.radium.nmh"; ValueType: string; ValueName: ""; ValueData: "{localappdata}\Radium\manifests\com.radium.nmh.json"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Mozilla\NativeMessagingHosts\com.radium.nmh"; ValueType: string; ValueName: ""; ValueData: "{userappdata}\Mozilla\NativeMessagingHosts\com.radium.nmh.json"; Flags: uninsdeletekey
 
 ; Compatibility Flux Native Messaging Host Registrations (HKCU per-user, non-admin)
 Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\com.flux.downloadmanager"; ValueType: string; ValueName: ""; ValueData: "{app}\manifests\com.flux.downloadmanager.chromium.json"; Flags: uninsdeletekey
@@ -226,8 +245,12 @@ procedure WriteNativeMessagingManifests();
 var
   NmhPathEscaped: String;
   ManifestDir: String;
+  UserManifestDir: String;
+  MozillaNmhDir: String;
   RadiumChromiumJson: String;
   RadiumFirefoxJson: String;
+  RadiumNmhChromiumJson: String;
+  RadiumNmhFirefoxJson: String;
   FluxChromiumJson: String;
   FluxFirefoxJson: String;
   LegacyChromiumJson: String;
@@ -236,7 +259,11 @@ begin
   NmhPathEscaped := ExpandConstant('{app}\{#MyAppNmhName}');
   StringChangeEx(NmhPathEscaped, '\', '\\', True);
   ManifestDir := ExpandConstant('{app}\manifests');
+  UserManifestDir := ExpandConstant('{localappdata}\Radium\manifests');
+  MozillaNmhDir := ExpandConstant('{userappdata}\Mozilla\NativeMessagingHosts');
   ForceDirectories(ManifestDir);
+  ForceDirectories(UserManifestDir);
+  ForceDirectories(MozillaNmhDir);
 
   RadiumChromiumJson :=
     '{' + #13#10 +
@@ -315,6 +342,34 @@ begin
     '  ]' + #13#10 +
     '}' + #13#10;
   SaveStringToFile(ManifestDir + '\org.openidm.native.firefox.json', LegacyFirefoxJson, False);
+
+  // Drop canonical com.radium.nmh.json manifests into Chrome/Chromium & Mozilla user host dirs
+  RadiumNmhChromiumJson :=
+    '{' + #13#10 +
+    '  "name": "com.radium.nmh",' + #13#10 +
+    '  "description": "Radium Download Manager Native Messaging Host",' + #13#10 +
+    '  "path": "' + NmhPathEscaped + '",' + #13#10 +
+    '  "type": "stdio",' + #13#10 +
+    '  "allowed_origins": [' + #13#10 +
+    '    "chrome-extension://{#MyExtensionId}/",' + #13#10 +
+    '    "chrome-extension://chbojfoombcanhhpoclailollapkglma/"' + #13#10 +
+    '  ]' + #13#10 +
+    '}' + #13#10;
+  SaveStringToFile(UserManifestDir + '\com.radium.nmh.json', RadiumNmhChromiumJson, False);
+  SaveStringToFile(ManifestDir + '\com.radium.nmh.json', RadiumNmhChromiumJson, False);
+
+  RadiumNmhFirefoxJson :=
+    '{' + #13#10 +
+    '  "name": "com.radium.nmh",' + #13#10 +
+    '  "description": "Radium Download Manager Native Messaging Host",' + #13#10 +
+    '  "path": "' + NmhPathEscaped + '",' + #13#10 +
+    '  "type": "stdio",' + #13#10 +
+    '  "allowed_extensions": [' + #13#10 +
+    '    "radium-extension@radiumdownloadmanager.org"' + #13#10 +
+    '  ]' + #13#10 +
+    '}' + #13#10;
+  SaveStringToFile(MozillaNmhDir + '\com.radium.nmh.json', RadiumNmhFirefoxJson, False);
+  SaveStringToFile(MozillaNmhDir + '\com.radium.downloadmanager.json', RadiumFirefoxJson, False);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

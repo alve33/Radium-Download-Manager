@@ -1038,6 +1038,12 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
             "Open Log", "", false, false);
     }
     add_item(
+        "report_bug_diagnostics", SettingsCategory::kAboutAndDiagnostics, "Beta Feedback (Zero Telemetry)",
+        "Report Bug with Diagnostics",
+        "Bundles last 5,000 redacted debug.log lines, sanitized host_policy.db (schema & limits only), and system specs into a .zip and opens a pre-filled GitHub Issue.",
+        SettingControlType::kActionButton,
+        "Create Bundle", "", false, false);
+    add_item(
         "diag_storage", SettingsCategory::kAboutAndDiagnostics, "System & License",
         "Queue Database",
         "SQLite WAL active at: " + m_controller.GetConfig().state_db_path.string(),
