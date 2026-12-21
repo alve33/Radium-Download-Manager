@@ -637,6 +637,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
             int retries = 0;
             uint64_t last_progress_offset = seg->current_offset.load();
             const uint64_t my_owner_gen = seg->owner_generation.load(std::memory_order_acquire);
+            bool need_overlap_verify = true;
             while (!fatal_abort.load() && !pause_requested.load() && !cancel_requested.load()) {
                 if (seg->owner_generation.load(std::memory_order_acquire) != my_owner_gen) {
                     // Preempted by another worker due to slow TTFB
@@ -657,7 +658,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                 // Before the first speed measurement settles (cur_task_bps == 0), start at 16 MiB
                 // so initial equipartitioned requests are not fragmented into 4 MiB chunks.
                 constexpr uint64_t kMinWindowBytes = 4ULL * 1024ULL * 1024ULL;
-                constexpr uint64_t kMaxWindowBytes = 64ULL * 1024ULL * 1024ULL; // MDM SEQ_CHUNK_MAX = 64 MiB
+                constexpr uint64_t kMaxWindowBytes = 256ULL * 1024ULL * 1024ULL;
                 const uint64_t cur_task_bps = speed_meter.Current();
                 uint64_t window_bytes = kMaxWindowBytes;
                 if (cur_task_bps > 0) {
@@ -673,9 +674,11 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                 }
                 seg->SetRequestEndHint(req_end);
 
-                // Byte-level overlap verification on resumed/stolen segments with >= 64 written bytes
-                const uint64_t worker_overlap_bytes =
-                    integrity::ComputeResumeOverlapWindow(curr, seg->start_offset);
+                // Byte-level overlap verification on resumed/stolen/retried segments with >= 64 written bytes.
+                // Skip redundant disk flush + readback on clean, unbroken window continuations on the same segment.
+                const uint64_t worker_overlap_bytes = need_overlap_verify
+                    ? integrity::ComputeResumeOverlapWindow(curr, seg->start_offset)
+                    : 0ULL;
                 uint64_t worker_overlap_rem = worker_overlap_bytes;
                 std::vector<uint8_t> worker_overlap_rx;
                 const uint64_t req_range_start = curr - worker_overlap_bytes;
@@ -1097,9 +1100,11 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
 
                 if (cancel_reason == "trickle_recycle") {
                     // Immediately reconnect on a fresh TCP socket without penalty
+                    need_overlap_verify = true;
                     continue;
                 }
                 if (cancel_reason == "range_split") {
+                    need_overlap_verify = true;
                     if (seg->current_offset.load() <= seg->end_offset.load()) {
                         continue;
                     }
@@ -1110,6 +1115,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                 }
 
                 if (!res.ok()) {
+                    need_overlap_verify = true;
                     if (mirror_idx.has_value()) {
                         mirror_pool->RecordFailure(*mirror_idx, res.error->code, response_status);
                         continue;
@@ -1219,6 +1225,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                         mirror_pool->RecordSuccess(*mirror_idx, client_bytes_received);
                     }
                     scheduler->ResetConsecutiveFailures();
+                    need_overlap_verify = false;
                 }
             }
         }

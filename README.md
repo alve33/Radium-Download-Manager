@@ -17,7 +17,7 @@
 <p align="center">
   <b>Native C++20 Windows 10 / 11 download manager built to outperform legacy and bloated alternatives.</b><br>
   128-connection adaptive HTTP/HTTPS engine · libtorrent v1/v2 BitTorrent · native HLS/DASH &amp; YouTube video pipeline · MV3 zero-localhost browser capture · built-in DoH, Defender scan, LAN handoff, CLI &amp; MCP server.<br>
-  Zero Electron bloat. <b>129.86 MB</b> avg peak RAM / <b>134.12 MB/s</b> median speed (10-round 8-conn NTFS-flushed loopback bench; see <a href="#performance-benchmarks">full stats</a>). <sub><i>Isolated Engine Bench (128-conn, no disk flush): 57.21 MB peak RAM, 387.59 MB/s.</i></sub>
+  Zero Electron bloat. <b>41.59 MB</b> avg peak RAM / <b>595.06 MB/s</b> median speed (10-round 8-conn NTFS-flushed loopback bench; 4/10 rounds saw transient stalls; see <a href="#performance-benchmarks">full stats</a>). <sub><i>Isolated Engine Bench (128-conn, no disk flush): 57.21 MB peak RAM, 387.59 MB/s.</i></sub>
 </p>
 
 <p align="center">
@@ -80,7 +80,7 @@ Radium is a lightweight, high-speed Windows 10 / 11 download manager designed to
   <tr>
     <td width="25%" valign="top">
       <h3>⚡ Native Speed</h3>
-      Zero Electron bloat. Written purely in C++20 with Win32 and Direct2D/GDI. Starts in milliseconds and maintains a bounded memory footprint (129.50 MB median peak RAM in 10-round 8-conn NTFS-flushed loopback transfers; 57.21 MB in Isolated Engine Bench, 128-conn, no disk flush). See <a href="benchmarks/RESULTS.md">benchmarks/RESULTS.md</a>.
+      Zero Electron bloat. Written purely in C++20 with Win32 and Direct2D/GDI. Starts in milliseconds and maintains a bounded memory footprint (41.70 MB median peak RAM in 10-round 8-conn NTFS-flushed loopback transfers; 57.21 MB in Isolated Engine Bench, 128-conn, no disk flush). See <a href="benchmarks/RESULTS.md">benchmarks/RESULTS.md</a>.
     </td>
     <td width="25%" valign="top">
       <h3>🔀 Adaptive 128-Worker Engine</h3>
@@ -263,32 +263,36 @@ Radium is built from the ground up for a global user base. Internationalization 
 
 ## Performance Benchmarks
 
-Radium is evaluated against **Internet Download Manager (IDM)** across **10 alternating paired rounds** using a controlled local HTTP 206 loopback server (`http://127.0.0.1:8080/test_2gb.bin`, virtual **2 GiB / 2,147,483,648 bytes** file, **8 concurrent connections**, zero ISP bottleneck). Metrics are sampled every 250 ms via `psutil`.
+Radium (**Experiment D** candidate) is evaluated against **Internet Download Manager (IDM)** across **10 alternating paired rounds** using a controlled local HTTP 206 loopback server (`http://127.0.0.1:8080/test_2gb.bin`, virtual **2 GiB / 2,147,483,648 bytes** file, **8 concurrent connections**, zero ISP bottleneck) with storage/Defender cooldown before each round. Metrics are sampled every 250 ms via `psutil`; exact CPU-seconds come from `user + system` `cpu_times()`.
 
-| Round | Radium MB/s | IDM MB/s | Radium Time (s) | IDM Time (s) | Radium Merge (s) | IDM Merge (s) | Radium Peak RAM (MB) | IDM Peak RAM (MB) | Radium Avg CPU % | IDM Avg CPU % | Radium CPU-s | IDM CPU-s |
-| :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 315.27 | 233.66 | 6.50 | 8.81 | 0.82 | 13.85 | 130.86 | 44.81 | 96.6 | 54.7 | 6.28 | 4.82 |
-| 2 | 124.87 | 250.43 | 16.66 | 8.22 | 0.46 | 2.62 | 128.63 | 45.02 | 38.7 | 99.1 | 6.45 | 8.15 |
-| 3 | 106.43 | 251.34 | 19.38 | 8.19 | 0.43 | 4.37 | 129.30 | 45.68 | 38.0 | 85.5 | 7.36 | 7.00 |
-| 4 | 128.30 | 261.73 | 16.09 | 7.86 | 0.36 | 3.44 | 128.35 | 48.16 | 40.0 | 93.6 | 6.44 | 7.36 |
-| 5 | 107.76 | 270.82 | 19.08 | 7.59 | 0.43 | 2.69 | 131.38 | 47.62 | 41.2 | 99.7 | 7.86 | 7.57 |
-| 6 | 139.95 | 272.01 | 14.64 | 7.56 | 0.28 | 2.52 | 127.83 | 48.67 | 54.5 | 99.8 | 7.98 | 7.54 |
-| 7 | 119.33 | 272.38 | 17.19 | 7.56 | 0.63 | 4.75 | 129.12 | 49.82 | 39.6 | 82.5 | 6.81 | 6.24 |
-| 8 | 175.79 | 280.95 | 11.66 | 7.33 | 0.31 | 9.84 | 129.71 | 50.63 | 50.8 | 60.8 | 5.92 | 4.46 |
-| 9 | 158.08 | 273.86 | 13.00 | 7.52 | 0.24 | 6.06 | 131.21 | 51.62 | 63.7 | 77.2 | 8.28 | 5.81 |
-| 10 | 225.31 | 277.85 | 9.09 | 7.41 | 0.42 | 2.41 | 132.25 | 53.07 | 60.5 | 100.9 | 5.50 | 7.48 |
-| **Mean** | **160.11** | **264.50** | **14.33** | **7.80** | **0.44** | **5.26** | **129.86** | **48.51** | **52.4** | **85.4** | **6.89** | **6.64** |
-| **Median** | **134.12** | **271.41** | **15.37** | **7.57** | **0.42** | **3.91** | **129.50** | **48.41** | **46.0** | **89.6** | **6.63** | **7.18** |
-| **Std Dev** | **65.42** | **15.00** | **4.25** | **0.47** | **0.17** | **3.79** | **1.48** | **2.82** | **18.2** | **16.8** | **0.94** | **1.26** |
-| **IQR** | **50.65** | **19.55** | **5.06** | **0.58** | **0.13** | **3.09** | **2.37** | **4.26** | **19.3** | **21.0** | **1.42** | **1.61** |
+| Round | Radium MB/s | IDM MB/s | Radium Transfer (s) | IDM Transfer (s) | Radium Merge (s) | IDM Merge (s) | Radium Wall (s) | IDM Wall (s) | Radium Peak RAM (MB) | IDM Peak RAM (MB) | Radium CPU-s | IDM CPU-s | Radium Conns | IDM Conns |
+| :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 666.25 | 237.25 | 3.08 | 8.67 | 0.19 | 2.49 | 3.27 | 11.17 | 40.79 | 45.01 | 6.56 | 12.64 | 13 | 13 |
+| 2 | 266.79 | 256.01 | 7.69 | 8.05 | 0.09 | 2.54 | 7.78 | 10.59 | 42.21 | 45.40 | 7.22 | 11.00 | 12 | 15 |
+| 3 | 390.85 | 253.28 | 5.25 | 8.12 | 0.21 | 2.36 | 5.46 | 10.48 | 41.65 | 46.00 | 6.05 | 11.17 | 18 | 13 |
+| 4 | 329.16 | 250.32 | 6.23 | 8.22 | 0.21 | 2.34 | 6.45 | 10.55 | 42.12 | 45.45 | 5.73 | 11.92 | 11 | 15 |
+| 5 | 642.80 | 249.45 | 3.19 | 8.25 | 0.06 | 4.10 | 3.24 | 12.34 | 41.08 | 45.35 | 6.22 | 10.91 | 9 | 14 |
+| 6 | 593.54 | 256.85 | 3.45 | 8.02 | 0.10 | 4.84 | 3.56 | 12.86 | 41.76 | 46.09 | 7.00 | 11.09 | 10 | 16 |
+| 7 | 687.34 | 250.44 | 2.98 | 8.22 | 0.26 | 2.39 | 3.24 | 10.60 | 41.42 | 44.92 | 5.72 | 12.17 | 15 | 13 |
+| 8 | 596.57 | 253.81 | 3.44 | 8.11 | 0.29 | 6.08 | 3.73 | 14.17 | 41.84 | 45.12 | 6.12 | 11.02 | 8 | 11 |
+| 9 | 625.41 | 252.23 | 3.28 | 8.17 | 0.25 | 2.37 | 3.53 | 10.55 | 41.11 | 46.12 | 6.27 | 10.78 | 13 | 17 |
+| 10 | 324.25 | 249.84 | 6.33 | 8.23 | 0.23 | 2.48 | 6.56 | 10.72 | 41.95 | 45.39 | 5.59 | 12.31 | 15 | 12 |
+| **Mean** | **512.30** | **250.95** | **4.49** | **8.21** | **0.19** | **3.20** | **4.68** | **11.40** | **41.59** | **45.48** | **6.25** | **11.50** | **12.40** | **13.90** |
+| **Median** | **595.06** | **251.33** | **3.45** | **8.20** | **0.21** | **2.48** | **3.64** | **10.66** | **41.70** | **45.39** | **6.17** | **11.13** | **12.50** | **13.50** |
+| **Std Dev** | **163.91** | **5.45** | **1.73** | **0.18** | **0.08** | **1.33** | **1.72** | **1.28** | **0.48** | **0.44** | **0.54** | **0.68** | **3.06** | **1.85** |
+| **IQR** | **293.87** | **3.72** | **2.78** | **0.12** | **0.13** | **1.33** | **2.87** | **1.48** | **0.73** | **0.69** | **0.68** | **1.11** | **4.25** | **2.00** |
 
-- **Merge Time (Radium wins 10/10):** **0.42 s** median (**0.44 s** mean) vs IDM's **3.91 s** median (**5.26 s** mean) — **9.3× faster median / 11.95× faster mean**.
-- **Total CPU-Seconds (`Avg CPU % × Time`):** **6.89 CPU·s** mean / **6.63 CPU·s** median (Radium) vs **6.64 CPU·s** mean / **7.18 CPU·s** median (IDM) — effectively tied on total CPU work.
-- **Peak Speed:** **315.27 MB/s** (Radium, Round 1 cold cache) vs **280.95 MB/s** (IDM).
-- **Throughput (8-conn loopback):** **134.12 MB/s** median / **160.11 MB/s** mean (Radium) vs **271.41 MB/s** median / **264.50 MB/s** mean (IDM).
-- **Peak RAM:** **129.50 MB** median / **129.86 MB** mean (Radium) vs **48.41 MB** median / **48.51 MB** mean (IDM).
+- **10/10 Round Wins & Byte Verification (loopback):** Radium beat IDM in all 10 paired rounds on throughput, transfer time, merge time, total wall-clock completion time, Peak RAM, and exact CPU-seconds, with **10/10 byte verification** for both apps.
+- **Throughput:** **595.06 MB/s** median (**512.30 MB/s** mean) vs IDM's **251.33 MB/s** median (**250.95 MB/s** mean).
+- **Completion Time (wall):** **3.64 s** median (**4.68 s** mean) vs IDM's **10.66 s** median (**11.40 s** mean).
+- **Merge Time:** **0.21 s** median (**0.19 s** mean) vs IDM's **2.48 s** median (**3.20 s** mean).
+- **Peak RAM:** **41.70 MB** median (**41.59 MB** mean) vs IDM's **45.39 MB** median (**45.48 MB** mean).
+- **Exact CPU-Seconds (`user + system`):** **6.17 CPU·s** median (**6.25 CPU·s** mean) vs IDM's **11.13 CPU·s** median (**11.50 CPU·s** mean).
+- **Connections Opened (max concurrent 8):** **12.50** median (**12.40** mean) vs IDM's **13.50** median (**13.90** mean).
+- **Remaining Throughput Instability (4/10 rounds stalled):** Radium's throughput SD (`163.91 MB/s`) and IQR (`293.87 MB/s`) remain higher than IDM's (`5.45` / `3.72 MB/s`) because Rounds 2, 3, 4, and 10 experienced transient `<50 MB/s` stalls (`8–13` ticks). Even on its slowest stalled round (`266.79 MB/s`, `7.78 s` wall), Radium still finished ahead of every IDM round in this test.
+- **Simulated WAN & Public HTTPS:** On a **200 Mbps aggregate** simulated WAN (`--rate-limit-mbps 25` **per connection** × 8 conns = `23.84 MiB/s`, 40 ms latency), Radium measured **23.95 MiB/s (100.5%)**. Public HTTPS HTTP 206 **GitHub Releases** (`62,954,096` bytes) **passed** (`18.12 s`, `3.31 MB/s`). Hetzner, OVH, simultaneous public HTTPS downloads, and public HTTPS pause/resume remain **unverified** due to host/network failures in the test environment.
 
-See [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) for the variance analysis (Round 1 outlier vs Rounds 2–10, NTFS flush budgeting, AV scanning) and [`benchmarks/bench_realworld.py`](benchmarks/bench_realworld.py) to run real-world HTTPS (TLS 1.3) benchmarks comparing **8 vs 128 connections**.
+These results apply only to the tested setup and do not claim universal superiority over IDM across all networks or workloads. See [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) for the full stall breakdown and [`benchmarks/bench_realworld.py`](benchmarks/bench_realworld.py) to run real-world HTTPS (TLS 1.3) benchmarks comparing **8 vs 128 connections**.
 
 <br>
 

@@ -23,8 +23,8 @@ GlobalWriteBudget::GlobalWriteBudget(uint64_t capacity_bytes)
     : m_capacity(std::max<uint64_t>(65536ULL, capacity_bytes)) {}
 
 uint64_t GlobalWriteBudget::ComputeSystemCappedCapacity() noexcept {
-    constexpr uint64_t kMaxCap = 32ULL * 1024ULL * 1024ULL;
-    constexpr uint64_t kMinCap = 24ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMaxCap = 8ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMinCap = 8ULL * 1024ULL * 1024ULL;
 #ifdef _WIN32
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
@@ -106,7 +106,7 @@ uint64_t GlobalWriteBudget::AvailableBytes() const noexcept {
 AsyncPartWriter::AsyncPartWriter(AsyncPartWriterConfig cfg)
     : m_cfg(std::move(cfg)),
       m_budget(m_cfg.budget ? m_cfg.budget : GlobalWriteBudget::Shared()),
-      m_task_budget(std::make_unique<GlobalWriteBudget>(32ULL * 1024ULL * 1024ULL)) {
+      m_task_budget(std::make_unique<GlobalWriteBudget>(8ULL * 1024ULL * 1024ULL)) {
     if (m_cfg.coalesce_bytes == 0) {
         m_cfg.coalesce_bytes = 1048576;
     }
@@ -223,7 +223,7 @@ std::vector<uint8_t> AsyncPartWriter::AcquirePoolBuffer(size_t min_capacity) {
 }
 
 void AsyncPartWriter::RecyclePoolBuffer(std::vector<uint8_t>&& buf) {
-    if (buf.capacity() > 1024ULL * 1024ULL) {
+    if (buf.capacity() > 512ULL * 1024ULL) {
         return;
     }
     std::lock_guard<std::mutex> lock(m_pool_mu);
@@ -512,9 +512,9 @@ void AsyncPartWriter::WriterLoop() {
     // True QD=8 non-blocking overlapped WriteFile pipeline on Windows NTFS.
     // Uses a secondary FILE_FLAG_NO_BUFFERING handle with 4 KiB-aligned VirtualAlloc slabs
     // to bypass Windows Cache Manager dirty-page throttling (CcCanIWrite) after heavy bursts.
-    constexpr size_t kMaxInFlight = 4;
+    constexpr size_t kMaxInFlight = 6;
     constexpr size_t kDirectAlign = 4096;
-    constexpr size_t kDirectSlabBytes = 4ULL * 1024ULL * 1024ULL; // 4 MiB max per direct slab
+    constexpr size_t kDirectSlabBytes = 2ULL * 1024ULL * 1024ULL; // 2 MiB max per direct slab
 
     HANDLE h_direct = CreateFileW(
         m_path.wstring().c_str(),

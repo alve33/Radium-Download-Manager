@@ -19,10 +19,10 @@ namespace radium::brisk {
 
 class GlobalWriteBudget {
 public:
-    static constexpr uint64_t kDefaultCapacityBytes = 24ULL * 1024ULL * 1024ULL; // 24 MiB
-    // Two-tier dynamic budget: matches 8×2 MiB pending + 4×2 MiB inflight = 24 MiB with 8 MiB headroom.
-    static constexpr uint64_t kHoldSteadyBytes = 24ULL * 1024ULL * 1024ULL;
-    static constexpr uint64_t kHoldMaxBytes = 32ULL * 1024ULL * 1024ULL;
+    static constexpr uint64_t kDefaultCapacityBytes = 8ULL * 1024ULL * 1024ULL; // 8 MiB
+    // Two-tier dynamic budget: bounds queued backlog for low RSS while keeping QD=6 NTFS writes saturated.
+    static constexpr uint64_t kHoldSteadyBytes = 8ULL * 1024ULL * 1024ULL;
+    static constexpr uint64_t kHoldMaxBytes = 10ULL * 1024ULL * 1024ULL;
 
     explicit GlobalWriteBudget(uint64_t capacity_bytes = kDefaultCapacityBytes);
 
@@ -71,7 +71,7 @@ struct AsyncPartWriterStats {
 };
 
 struct AsyncPartWriterConfig {
-    size_t coalesce_bytes{2ULL * 1024ULL * 1024ULL};         // 2 MiB per segment (halves NTFS sparse alloc locks)
+    size_t coalesce_bytes{1048576};                          // 1 MiB per segment (optimal NTFS extent-lock throughput)
     std::chrono::milliseconds idle_flush_interval{200};
     std::shared_ptr<GlobalWriteBudget> budget;
     std::function<void(int segment_id, uint64_t offset, uint64_t length)> on_written;
@@ -190,7 +190,7 @@ private:
     uint64_t m_covered_bytes_last_sync{0};
 
     static constexpr size_t kPoolBlockBytes = 262144;
-    static constexpr size_t kMaxSpareBlocks = 8;
+    static constexpr size_t kMaxSpareBlocks = 4;
     mutable std::mutex m_pool_mu;
     std::vector<std::vector<uint8_t>> m_spare_buffers;
 
