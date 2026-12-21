@@ -13055,6 +13055,32 @@ int main(int argc, char** argv) {
         return spoof1 && spoof2 && good1 && good2 && mag_ok;
     });
 
+    run(133, "TestAuditBatch3ConnCap128AndThemePresetsPreserved", []() -> bool {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_audit_batch3_suite133";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        bool ok = false;
+        {
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir / "downloads";
+            cfg.temp_root_dir = tmp_dir / "temp";
+            radium::DownloadController ctrl(cfg);
+            if (!ctrl.Initialize().ok()) { std::filesystem::remove_all(tmp_dir, ec); return false; }
+            auto s = ctrl.GetSettings();
+            s.default_connections_per_task = 128;
+            s.theme = "nord";
+            s.theme_preset = "nord";
+            ctrl.UpdateSettings(s);
+            const auto after = ctrl.GetSettings();
+            ok = (after.default_connections_per_task == 128) && (after.theme == "nord") && (after.theme_preset == "nord");
+            ctrl.Shutdown();
+        }
+        std::filesystem::remove_all(tmp_dir, ec);
+        return ok;
+    });
+
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;
 }

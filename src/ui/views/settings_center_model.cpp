@@ -113,8 +113,8 @@ Result<void> DesktopView::ValidateSettingsInput(const AppSettings& candidate) co
     if (candidate.max_concurrent_tasks < 1 || candidate.max_concurrent_tasks > 16) {
         return Result<void>::Err("ERR_SETTINGS_CONCURRENT_RANGE", "Simultaneous downloads must be between 1 and 16.");
     }
-    if (candidate.default_connections_per_task < 1 || candidate.default_connections_per_task > 32) {
-        return Result<void>::Err("ERR_SETTINGS_CONNECTIONS_RANGE", "Default connections per task must be between 1 and 32.");
+    if (candidate.default_connections_per_task < 1 || candidate.default_connections_per_task > 128) {
+        return Result<void>::Err("ERR_SETTINGS_CONNECTIONS_RANGE", "Default connections per task must be between 1 and 128.");
     }
     if (candidate.default_download_dir.empty()) {
         return Result<void>::Err("ERR_SETTINGS_EMPTY_SAVE_DIR", "Default download directory cannot be empty.");

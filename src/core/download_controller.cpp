@@ -1739,13 +1739,17 @@ Result<void> DownloadController::UpdateSettings(const AppSettings& settings) {
             m_settings.last_download_dir = settings.default_download_dir;
         }
         m_settings.max_concurrent_tasks = std::clamp(m_settings.max_concurrent_tasks, 1u, 16u);
-        m_settings.default_connections_per_task = std::clamp(m_settings.default_connections_per_task, 1u, 32u);
+        m_settings.default_connections_per_task = std::clamp(m_settings.default_connections_per_task, 1u, 128u);
         m_settings.stall_timeout_ms = std::clamp(m_settings.stall_timeout_ms, 500, 60000);
         m_settings.min_split_bytes = std::clamp<uint64_t>(m_settings.min_split_bytes, 65536ULL, 10485760ULL);
         m_settings.min_capture_size_bytes = std::clamp<uint64_t>(m_settings.min_capture_size_bytes, 0ULL, 10737418240ULL);
         m_settings.max_auto_retries = std::clamp<uint32_t>(m_settings.max_auto_retries, 0u, 50u);
         m_settings.retry_interval_sec = std::clamp<uint32_t>(m_settings.retry_interval_sec, 1u, 3600u);
-        if (m_settings.theme != "coral_dark" && m_settings.theme != "dark" && m_settings.theme != "light" && m_settings.theme != "system" && m_settings.theme != "classic_blue") {
+        if (m_settings.theme != "coral_dark" && m_settings.theme != "dark" && m_settings.theme != "light" &&
+            m_settings.theme != "system" && m_settings.theme != "classic_blue" && m_settings.theme != "classic" &&
+            m_settings.theme != "high_contrast" && m_settings.theme != "metro" && m_settings.theme != "fluent_slate" &&
+            m_settings.theme != "emerald" && m_settings.theme != "aero" && m_settings.theme != "nord" &&
+            m_settings.theme != "solarized") {
             m_settings.theme = "coral_dark";
         }
         static const std::set<std::string> supported_languages{

@@ -1119,7 +1119,7 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
                     session_guard = std::shared_ptr<void>(raw_sess, [](void* h) {
                         if (h) WinHttpCloseHandle(static_cast<HINTERNET>(h));
                     });
-                    DWORD max_conns = 64;
+                    DWORD max_conns = 128;
                     WinHttpSetOption(raw_sess, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &max_conns, sizeof(max_conns));
                     WinHttpSetOption(raw_sess, WINHTTP_OPTION_MAX_CONNS_PER_1_0_SERVER, &max_conns, sizeof(max_conns));
 #if defined(WINHTTP_OPTION_TCP_FAST_OPEN)

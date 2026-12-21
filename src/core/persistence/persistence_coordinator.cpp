@@ -232,7 +232,16 @@ void DownloadController::FlushDirtyProgressOnce() {
         m_dirty_progress_ids.clear();
     }
     if (!batch.empty()) {
-        m_store.UpdateProgressBatch(batch);
+        auto res = m_store.UpdateProgressBatch(batch);
+        if (!res.ok()) {
+            RADIUM_LOG_ERROR("PersistenceCoordinator",
+                "UpdateProgressBatch failed (re-queuing " + std::to_string(batch.size()) +
+                " tasks): " + (res.error ? res.error->message : "unknown"));
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (const auto& rec : batch) {
+                m_dirty_progress_ids.insert(rec.task_id);
+            }
+        }
     }
 }
 
