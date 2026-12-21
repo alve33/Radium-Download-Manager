@@ -13081,6 +13081,21 @@ int main(int argc, char** argv) {
         return ok;
     });
 
+    run(134, "TestAuditBatch4CloudUrlHostParsing", []() -> bool {
+        using radium::packs::SpecializedUrlPacks;
+        const bool spoof_path = !SpecializedUrlPacks::IsSupportedCloudHostUrl(
+            "https://evil.example/https://drive.google.com/file/d/abc1234567890");
+        const bool spoof_sub = !SpecializedUrlPacks::IsSupportedCloudHostUrl(
+            "https://evil-mediafire.com/file/abc123/test.zip");
+        const bool good_gd = SpecializedUrlPacks::IsSupportedCloudHostUrl(
+            "https://drive.google.com/file/d/abc1234567890/view");
+        const bool good_mf = SpecializedUrlPacks::IsSupportedCloudHostUrl(
+            "https://www.mediafire.com/file/abc123/test.zip");
+        const bool good_go = SpecializedUrlPacks::IsSupportedCloudHostUrl(
+            "https://gofile.io/d/xyz999");
+        return spoof_path && spoof_sub && good_gd && good_mf && good_go;
+    });
+
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;
 }

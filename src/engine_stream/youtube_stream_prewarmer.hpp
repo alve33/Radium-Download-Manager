@@ -25,6 +25,7 @@
 #include "common/process_utils.hpp"
 #include "engine_stream/nm3u8dl_re_adapter.hpp"
 #include "engine_stream/video_extractor.hpp"
+#include "security/binary_verifier.hpp"
 
 namespace radium::stream {
 
@@ -385,6 +386,13 @@ private:
         std::filesystem::path ytdlp = PathSanitizer::FindWorkerBinary("yt-dlp", PathSanitizer::GetExecutableDir());
         if (ytdlp.empty() || !std::filesystem::exists(ytdlp, ec)) {
             RADIUM_LOG_ERROR("Prewarmer", "yt-dlp binary not found in tools or PATH");
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_cache[vid].is_fetching = false;
+            m_cv.notify_all();
+            return;
+        }
+        if (!radium::security::BinaryVerifier::VerifyBeforeLaunch(ytdlp, PathSanitizer::GetExecutableDir()).ok()) {
+            RADIUM_LOG_ERROR("Prewarmer", "BinaryVerifier refused unverified yt-dlp launch: " + ytdlp.string());
             std::lock_guard<std::mutex> lock(m_mutex);
             m_cache[vid].is_fetching = false;
             m_cv.notify_all();

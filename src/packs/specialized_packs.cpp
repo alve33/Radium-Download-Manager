@@ -748,15 +748,25 @@ Result<Ed2kLinkInfo> SpecializedUrlPacks::ParseEd2kLink(const std::string& ed2k_
 }
 
 bool SpecializedUrlPacks::IsSupportedCloudHostUrl(std::string_view url) {
-    std::string lower = ToLowerStr(std::string(url));
-    return lower.find("drive.google.com/file/d/") != std::string::npos ||
-           lower.find("drive.google.com/open?id=") != std::string::npos ||
-           lower.find("archive.org/details/") != std::string::npos ||
-           lower.find("mediafire.com/file/") != std::string::npos ||
-           lower.find("gofile.io/d/") != std::string::npos ||
-           lower.find("wetransfer.com/downloads/") != std::string::npos ||
-           lower.find("we.tl/") != std::string::npos ||
-           lower.find("rapidgator.net/file/") != std::string::npos;
+    auto pu = brisk::HttpClient::ParseUrl(url);
+    if (!pu.ok() || !pu.value) return false;
+    const std::string host = ToLowerStr(pu.value->host);
+    const std::string target = ToLowerStr(pu.value->path_and_query);
+    auto is_host = [&](std::string_view d) {
+        return host == d ||
+               (host.size() > d.size() &&
+                host.compare(host.size() - d.size(), d.size(), d) == 0 &&
+                host[host.size() - d.size() - 1] == '.');
+    };
+    if (is_host("drive.google.com") &&
+        (target.rfind("/file/d/", 0) == 0 || target.rfind("/open?id=", 0) == 0)) return true;
+    if (is_host("archive.org") && target.rfind("/details/", 0) == 0) return true;
+    if (is_host("mediafire.com") && target.rfind("/file/", 0) == 0) return true;
+    if (is_host("gofile.io") && target.rfind("/d/", 0) == 0) return true;
+    if (is_host("wetransfer.com") && target.rfind("/downloads/", 0) == 0) return true;
+    if (is_host("we.tl") && target.size() > 1) return true;
+    if (is_host("rapidgator.net") && target.rfind("/file/", 0) == 0) return true;
+    return false;
 }
 
 bool SpecializedUrlPacks::IsBrowserOnlyHostPage(std::string_view url) {
