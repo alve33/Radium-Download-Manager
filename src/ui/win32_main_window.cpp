@@ -1095,6 +1095,8 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_TORRENT_SWARM, L"Torrent Swarm && Trackers...");
                 AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_TORRENT_ADD_TRACKER, L"Add Torrent Tracker...");
                 AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_TORRENT_SEQUENTIAL, L"Toggle Sequential Torrent Mode");
+                AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_TORRENT_SEED_LIMIT, L"Set Per-Torrent Seed Limit...");
+                AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_PREVIEW_DOWNLOAD, L"Preview Torrent Video While Downloading...");
                 AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hTorrentSub), L"Torrent");
             }
 

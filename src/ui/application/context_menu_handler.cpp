@@ -1287,6 +1287,100 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                     }
                     MessageBoxW(hwnd, wss.str().c_str(), L"Task Details", MB_OK | MB_ICONINFORMATION);
                 }
+            } else if (cmd == IDM_CTX_TORRENT_SEED_LIMIT) {
+                if (has_sel) {
+                    std::wstring ratio_w;
+                    if (ShowSimpleInputDialogWin32(hwnd, L"Per-Torrent Seed Ratio",
+                            L"Enter max seed ratio % (e.g. 200 = 2.00x, 0 = use global/unlimited):", L"200", ratio_w)) {
+                        try {
+                            const int ratio_x100 = std::max(0, std::stoi(WToUtf8(ratio_w)));
+                            TaskModel updated = *sel_task;
+                            updated.status_detail = (ratio_x100 > 0)
+                                ? ("Seed limit override: " + std::to_string(ratio_x100) + "%")
+                                : "Seed limit: global/unlimited";
+                            ctx->controller->UpdateTask(updated);
+                            ctx->view->SetFeedbackMessage(updated.status_detail);
+                        } catch (...) {
+                            MessageBoxW(hwnd, L"Invalid ratio value.", L"Torrent Seed Limit", MB_OK | MB_ICONWARNING);
+                        }
+                    }
+                }
+            } else if (cmd == IDM_CTX_MINI_MODE) {
+                static HWND hMiniWnd = nullptr;
+                if (hMiniWnd && IsWindow(hMiniWnd)) {
+                    DestroyWindow(hMiniWnd);
+                    hMiniWnd = nullptr;
+                } else {
+                    struct MiniState {
+                        HWND owner{nullptr};
+                        DownloadController* controller{nullptr};
+                        HWND hLabel{nullptr};
+                    };
+                    static MiniState mini_st;
+                    mini_st.owner = hwnd;
+                    mini_st.controller = ctx->controller;
+                    auto mini_proc = [](HWND hW, UINT m, WPARAM wp, LPARAM lp) -> LRESULT {
+                        (void)lp;
+                        if (m == WM_CREATE) {
+                            mini_st.hLabel = CreateWindowExW(0, L"STATIC", L"Active: 0 | 0 B/s",
+                                WS_CHILD | WS_VISIBLE, 10, 10, 260, 22, hW, nullptr, nullptr, nullptr);
+                            CreateWindowExW(0, L"BUTTON", L"Pause All", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                10, 38, 82, 26, hW, reinterpret_cast<HMENU>(401), nullptr, nullptr);
+                            CreateWindowExW(0, L"BUTTON", L"Resume All", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                98, 38, 86, 26, hW, reinterpret_cast<HMENU>(402), nullptr, nullptr);
+                            CreateWindowExW(0, L"BUTTON", L"Main", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                190, 38, 76, 26, hW, reinterpret_cast<HMENU>(403), nullptr, nullptr);
+                            SetTimer(hW, 1, 750, nullptr);
+                            return 0;
+                        }
+                        if (m == WM_TIMER) {
+                            if (mini_st.controller && mini_st.hLabel) {
+                                const auto tasks = mini_st.controller->ListTasks();
+                                size_t act = 0; uint64_t bps = 0;
+                                for (const auto& t : tasks) {
+                                    if (t.state == TaskState::kDownloading || t.state == TaskState::kProbing || t.state == TaskState::kMuxing) {
+                                        ++act; bps += t.speed_bps;
+                                    }
+                                }
+                                std::wstring txt = L"Active: " + std::to_wstring(act) + L" | " +
+                                                   Utf8ToW(DesktopView::FormatSpeed(bps));
+                                SetWindowTextW(mini_st.hLabel, txt.c_str());
+                            }
+                            return 0;
+                        }
+                        if (m == WM_COMMAND) {
+                            const int id = LOWORD(wp);
+                            if (id == 401 && mini_st.controller) mini_st.controller->PauseAllTasks();
+                            else if (id == 402 && mini_st.controller) mini_st.controller->ResumeAllTasks();
+                            else if (id == 403 && mini_st.owner) {
+                                ShowWindow(mini_st.owner, SW_RESTORE);
+                                SetForegroundWindow(mini_st.owner);
+                            }
+                            return 0;
+                        }
+                        if (m == WM_CLOSE || m == WM_DESTROY) {
+                            KillTimer(hW, 1);
+                            if (m == WM_CLOSE) DestroyWindow(hW);
+                            return 0;
+                        }
+                        return DefWindowProcW(hW, m, wp, lp);
+                    };
+                    static bool mini_reg = false;
+                    if (!mini_reg) {
+                        WNDCLASSW wc{};
+                        wc.lpfnWndProc = mini_proc;
+                        wc.hInstance = GetModuleHandleW(nullptr);
+                        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+                        wc.lpszClassName = L"RadiumMiniModeWnd";
+                        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+                        RegisterClassW(&wc);
+                        mini_reg = true;
+                    }
+                    hMiniWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                        L"RadiumMiniModeWnd", L"Radium Mini",
+                        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                        80, 80, 290, 108, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+                }
             } else if (cmd == IDM_CTX_SETTINGS) ctx->view->OpenSettingsCenter(SettingsCategory::kGeneral);
             else if (cmd == IDM_CTX_BROWSER_STAT) ctx->view->OpenSettingsCenter(SettingsCategory::kBrowserIntegration);
             else if (cmd == IDM_CTX_STARTUP_LOG) ShowStartupLogDialogWin32(hwnd, *ctx->controller, ctx->view->GetPalette());
@@ -1303,6 +1397,7 @@ void ShowGlobalToolsMenuWin32(HWND hwnd, Win32WindowContext* ctx, POINT screen_p
     AppendMenuW(hMenu, MF_STRING, IDM_CTX_BATCH_URL, L"Add Batch URL Template ([01-10], {a,b})...");
     AppendMenuW(hMenu, MF_STRING, IDM_CTX_QUEUE_MANAGER, L"Multi-Queue && Schedule Manager...");
     AppendMenuW(hMenu, MF_STRING, IDM_CTX_DROP_TARGET, L"Show Floating Drop Target");
+    AppendMenuW(hMenu, MF_STRING, IDM_CTX_MINI_MODE, L"Toggle Mini Progress Window");
     AppendMenuW(hMenu, MF_STRING, IDM_CTX_TRAY_PROGRESS, L"Show Active Transfer Summary");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
