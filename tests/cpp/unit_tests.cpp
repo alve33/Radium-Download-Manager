@@ -12922,6 +12922,55 @@ int main(int argc, char** argv) {
         return ok;
     });
 
+    run(129, "TestHlsManifestSafetyAndMetaJsonFixture", []() -> bool {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_hls_fixture_suite129";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+
+        radium::stream::StreamAdapterConfig cfg;
+        cfg.temp_root_dir = tmp_dir;
+        cfg.allow_loopback_manifests = false;
+        radium::stream::Nm3u8dlReAdapter adapter(cfg);
+
+        // 1. Valid HLS master manifest passes
+        const std::string hls = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=800000\n720p.m3u8\n";
+        const bool ok_hls = adapter.ValidateManifestSafety("https://cdn.example.test/master.m3u8", hls).ok();
+
+        // 2. Arbitrary JSON masquerading as manifest is rejected
+        const bool reject_json = !adapter.ValidateManifestSafety(
+            "https://cdn.example.test/master.m3u8", R"({"error":"not a manifest"})").ok();
+
+        // 3. Loopback SSRF URL rejected when allow_loopback_manifests=false
+        const bool reject_ssrf = !adapter.ValidateManifestSafety("http://127.0.0.1/secret.m3u8", hls).ok();
+
+        // 4. Restricted response file creation
+        auto rsp = radium::stream::Nm3u8dlReAdapter::WriteRestrictedResponseFile(
+            tmp_dir, "job.rsp", {"--header", "Cookie: sid=abc"});
+        const bool rsp_ok = rsp.ok() && std::filesystem::exists(*rsp.value);
+
+        // 5. Synthetic meta.json DRM rejection & clean multi-track parse
+        const auto drm_meta_path = tmp_dir / "meta_drm.json";
+        {
+            std::ofstream ofs(drm_meta_path);
+            ofs << R"({"url":"https://cdn.example.test/master.m3u8","isLive":false,"drmProtected":true,"drmSystem":"CENC","tracks":[{"id":"v1","mediaType":"VIDEO","resolution":"1920x1080","bandwidth":1500000}]})";
+        }
+        auto drm_meta = radium::stream::Nm3u8dlReAdapter::ParseMetaJson(drm_meta_path);
+        const bool drm_rejected = !drm_meta.ok() && drm_meta.error && drm_meta.error->code == "ERR_STREAM_DRM_PROTECTED";
+
+        const auto clean_meta_path = tmp_dir / "meta_clean.json";
+        {
+            std::ofstream ofs(clean_meta_path);
+            ofs << R"({"url":"https://cdn.example.test/master.m3u8","isLive":false,"drmProtected":false,"tracks":[{"id":"v1","mediaType":"VIDEO","resolution":"1920x1080","bandwidth":1500000}]})";
+        }
+        auto clean_meta = radium::stream::Nm3u8dlReAdapter::ParseMetaJson(clean_meta_path);
+        const bool meta_ok = drm_rejected && clean_meta.ok() && clean_meta.value &&
+            clean_meta.value->tracks.size() == 1 && clean_meta.value->tracks[0].resolution == "1920x1080";
+
+        std::filesystem::remove_all(tmp_dir, ec);
+        return ok_hls && reject_json && reject_ssrf && rsp_ok && meta_ok;
+    });
+
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;
 }
