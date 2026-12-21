@@ -1059,6 +1059,17 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             AppendMenuW(hToolsSub, is_completed ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_FILE_INTEGRITY, L"File Integrity (SHA-256)...");
             AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_VERIFY_REPAIR, L"Verify && Repair Damaged Ranges...");
             AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_EXTRACT_7ZIP, L"Extract Archive (7-Zip)...");
+            {
+                HMENU hThemeSub = CreatePopupMenu();
+                const std::string cur_preset = ctx->controller->GetSettings().theme_preset;
+                for (size_t i = 0; i < radium::ui::themes::kThemePresets.size(); ++i) {
+                    const auto& p = radium::ui::themes::kThemePresets[i];
+                    const UINT flags = MF_STRING | (cur_preset == p.id ? MF_CHECKED : MF_UNCHECKED);
+                    AppendMenuW(hThemeSub, flags, IDM_CTX_THEME_PICKER_BASE + static_cast<int>(i),
+                                Utf8ToW(p.display_name).c_str());
+                }
+                AppendMenuW(hToolsSub, MF_POPUP, reinterpret_cast<UINT_PTR>(hThemeSub), L"Theme Preset");
+            }
             AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_ANTIVIRUS, L"Scan with Antivirus...");
             std::string lower_name = ToLower(sel_task->file_name);
             bool is_zip = (lower_name.size() >= 4 && lower_name.compare(lower_name.size() - 4, 4, ".zip") == 0);

@@ -1358,6 +1358,19 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                     }
                     MessageBoxW(hwnd, wss.str().c_str(), L"Task Details", MB_OK | MB_ICONINFORMATION);
                 }
+            } else if (cmd >= IDM_CTX_THEME_PICKER_BASE && cmd <= IDM_CTX_THEME_PICKER_END) {
+                const size_t idx = static_cast<size_t>(cmd - IDM_CTX_THEME_PICKER_BASE);
+                if (idx < radium::ui::themes::kThemePresets.size()) {
+                    const auto& preset = radium::ui::themes::kThemePresets[idx];
+                    auto s = ctx->controller->GetSettings();
+                    s.theme_preset = preset.id;
+                    s.theme = preset.id;
+                    ctx->controller->UpdateSettings(s);
+                    ApplyThemePresetById(hwnd, preset.id);
+                    ctx->view->SetTheme(preset.id);
+                    ctx->view->SetFeedbackMessage(std::string("Theme applied: ") + preset.display_name);
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                }
             } else if (cmd == IDM_CTX_EXTRACT_7ZIP) {
                 if (has_sel) {
                     const std::filesystem::path archive_path = std::filesystem::path(Utf8ToW(sel_task->save_dir)) / Utf8ToW(sel_task->file_name);

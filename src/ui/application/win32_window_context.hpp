@@ -156,6 +156,8 @@ constexpr int IDM_CTX_MINI_MODE           = 3055;
 constexpr int IDM_CTX_TORRENT_LIMITS      = 3056;
 constexpr int IDM_CTX_TORRENT_FIRST_LAST  = 3057;
 constexpr int IDM_CTX_EXTRACT_7ZIP        = 3058;
+constexpr int IDM_CTX_THEME_PICKER_BASE   = 3060; // 3060..3069 (10 curated presets)
+constexpr int IDM_CTX_THEME_PICKER_END    = 3069;
 constexpr int IDHOT_SHOW_RADIUM           = 9001;
 
 struct Win32WindowContext {
