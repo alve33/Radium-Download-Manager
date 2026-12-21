@@ -12084,7 +12084,7 @@ int main(int argc, char** argv) {
             if (FormatSubtitleSidecarName("clip", "ja", "srt", true) != "clip.ja.auto.srt") {
                 std::filesystem::remove_all(tmp_dir, ec); return false;
             }
-            std::vector<SubtitleTrack> tracks{
+            std::vector<radium::engine_stream::SubtitleTrack> tracks{
                 {"es", "Spanish", "u1", "vtt", false},
                 {"en", "English", "u2", "vtt", true},
                 {"en", "English", "u3", "vtt", false},
@@ -12782,6 +12782,50 @@ int main(int argc, char** argv) {
         const std::string frame = radium::remote::FormatAria2NotificationJson(notes.front());
         return frame.find("\"jsonrpc\":\"2.0\"") != std::string::npos &&
                frame.find("\"method\":\"aria2.on") != std::string::npos;
+    });
+
+    run(126, "TestVideoErrorMatrixSubtitlesAndSiteRules", []() -> bool {
+        using namespace radium::engine_stream::video_core;
+        using namespace radium::brisk;
+
+        const auto bot = ClassifyYtDlpError("ERROR: Sign in to confirm you're not a bot");
+        const auto rl = ClassifyYtDlpError("HTTP Error 429: Too Many Requests");
+        const auto drm = ClassifyYtDlpError("This video is DRM protected (Widevine)");
+        const auto geo = ClassifyYtDlpError("Video is not available in your country");
+        const auto priv = ClassifyYtDlpError("Private video");
+        const auto age = ClassifyYtDlpError("Sign in to confirm your age");
+        const auto auth = ClassifyYtDlpError("HTTP Error 403: Forbidden");
+        const auto js = ClassifyYtDlpError("Signature extraction failed: missing JS runtime");
+        if (bot.kind != YtDlpErrorKind::kBotCheck || !bot.retryable_with_backoff || !bot.needs_browser_cookies) return false;
+        if (rl.kind != YtDlpErrorKind::kRateLimited || !rl.retryable_with_backoff) return false;
+        if (drm.kind != YtDlpErrorKind::kDrmProtected || drm.retryable_with_backoff) return false;
+        if (geo.kind != YtDlpErrorKind::kGeoBlocked || priv.kind != YtDlpErrorKind::kPrivateOrRemoved) return false;
+        if (age.kind != YtDlpErrorKind::kAgeRestricted || !age.needs_browser_cookies) return false;
+        if (auth.kind != YtDlpErrorKind::kAuthExpired || js.kind != YtDlpErrorKind::kJsRuntimeMissing) return false;
+
+        std::vector<radium::engine_stream::SubtitleTrack> tracks{
+            {"es", "Spanish", "https://example.test/es.vtt", "vtt", false},
+            {"en", "English Auto", "https://example.test/en-auto.vtt", "vtt", true},
+            {"en-US", "English (US)", "https://example.test/en-us.srt", "srt", false},
+        };
+        auto filtered = FilterAndOrderSubtitles(tracks, {"en", "es"}, /*include_auto_generated=*/false);
+        if (filtered.size() != 2 || filtered[0].language_code != "en-US" || filtered[1].language_code != "es") return false;
+        const std::string sidecar = FormatSubtitleSidecarName("movie", "en-US", "srt", false);
+        if (sidecar != "movie.en-us.srt") return false;
+
+        SiteRule wild;
+        wild.pattern = "*.example.com";
+        wild.headers["Cookie"] = "session=secret";
+        wild.headers["Authorization"] = "Bearer xyz";
+        wild.headers["Accept-Language"] = "en-US";
+        wild = SanitizeSiteRuleHeaders(wild);
+        if (wild.headers.count("Cookie") || wild.headers.count("Authorization") || !wild.headers.count("Accept-Language")) return false;
+
+        SiteRule exact;
+        exact.pattern = "cdn.example.com";
+        const size_t s_wild = ScoreSiteRuleMatch(wild, "https://cdn.example.com/file.zip");
+        const size_t s_exact = ScoreSiteRuleMatch(exact, "https://cdn.example.com/file.zip");
+        return s_wild > 0 && s_exact > s_wild;
     });
 
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";

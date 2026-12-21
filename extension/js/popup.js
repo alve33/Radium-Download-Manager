@@ -183,6 +183,10 @@ function renderDetectedMediaList(candidates, options = {}) {
       qualityDropdownHtml = `<span class="meta-mono" style="margin-right:6px;" title="Detected quality">${singleLbl}</span>`;
     }
 
+    const subsBtnHtml = isStream
+      ? `<button class="btn-secondary dl-subs-btn" data-url="${escapeHtml(item.url)}" data-id="${escapeHtml(item.candidateId)}" title="Download subtitles only" aria-label="Download subtitles only: ${safeName}">Subs</button>`
+      : "";
+
     return `<div class="media-item" data-id="${escapeHtml(item.candidateId)}" data-stream="${isStream}">
       <div class="media-meta">
         <div class="media-title-row">
@@ -198,6 +202,7 @@ function renderDetectedMediaList(candidates, options = {}) {
       </div>
       <div class="media-actions">
         ${qualityDropdownHtml}
+        ${subsBtnHtml}
         <button class="${btnClass}" data-url="${escapeHtml(item.url)}" data-id="${escapeHtml(item.candidateId)}" aria-label="${escapeHtml(actionLabel)}: ${safeName}">${actionLabel}</button>
       </div>
     </div>`;
@@ -436,6 +441,40 @@ function initPopupUI() {
               const errMsg = lastErr || (resp && resp.error) || "Failed";
               targetBtn.textContent = "Failed";
               targetBtn.title = errMsg;
+              targetBtn.disabled = false;
+            }
+          });
+        }
+      });
+    });
+
+    const subsBtns = mediaListEl.querySelectorAll(".dl-subs-btn");
+    subsBtns.forEach(btn => {
+      btn.addEventListener("click", (ev) => {
+        const targetBtn = ev.currentTarget || ev.target;
+        const candidateId = targetBtn.getAttribute("data-id");
+        const url = targetBtn.getAttribute("data-url");
+        targetBtn.textContent = "...";
+        targetBtn.disabled = true;
+        if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
+          chrome.runtime.sendMessage({
+            action: "downloadMedia",
+            candidateId,
+            qualityId: "subtitles",
+            resolution: "subtitles",
+            videoFilter: "subtitles",
+            url,
+            autoStart: false,
+            clickTime: Date.now(),
+            tabId: currentTabId,
+            tabUrl: currentTabUrl
+          }, (resp) => {
+            const lastErr = chrome.runtime.lastError ? chrome.runtime.lastError.message : null;
+            if (!lastErr && resp && resp.success) {
+              targetBtn.textContent = "Queued";
+            } else {
+              targetBtn.textContent = "Fail";
+              targetBtn.title = lastErr || (resp && resp.error) || "Subtitles download failed";
               targetBtn.disabled = false;
             }
           });
