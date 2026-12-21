@@ -12508,6 +12508,77 @@ int main(int argc, char** argv) {
         return true;
     });
 
+    run(118, "TestGoalFinalRollbackSettingsSearchAndRedaction", []() -> bool {
+        // 1. D1: RollbackToolBinary restores previous verified backup (.old-1) over tampered binary
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_goal_final_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        {
+            using namespace radium::engine_stream::video_core;
+            using radium::engine_stream::managed_tools::ComputeFileSha256Hex;
+
+            const auto bin = tmp_dir / "tool.exe";
+            const auto bak = tmp_dir / "tool.exe.old-1";
+            {
+                std::ofstream ofs(bin, std::ios::binary | std::ios::trunc);
+                ofs << "TAMPERED_BAD_BINARY";
+            }
+            {
+                std::ofstream ofs(bak, std::ios::binary | std::ios::trunc);
+                ofs << "VERIFIED_GOOD_BINARY_V1";
+            }
+            const std::string good_hash = ComputeFileSha256Hex(bak);
+            std::string err;
+            if (!RollbackToolBinary(bin, err)) {
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+            auto vr = VerifyPinnedToolBinary(bin, good_hash, false);
+            if (!vr.allowed_to_run || vr.status != ToolVerifyStatus::kVerified) {
+                std::filesystem::remove_all(tmp_dir, ec);
+                return false;
+            }
+        }
+
+        // 2. F2: Settings search filters real settings items from BuildSettingsCenterView()
+        {
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir / "downloads";
+            cfg.temp_root_dir = tmp_dir / "temp";
+            radium::DownloadController ctrl(cfg);
+            if (!ctrl.Initialize().ok()) { std::filesystem::remove_all(tmp_dir, ec); return false; }
+            radium::ui::DesktopView view(ctrl);
+            view.OpenSettingsCenter(radium::ui::SettingsCategory::kGeneral);
+            view.SetSettingsSearchQuery("sponsorblock");
+            const auto sc = view.BuildSettingsCenterView();
+            bool found_sb = false;
+            for (const auto& it : sc.visible_items) {
+                if (it.key == "sponsorblock_mode") found_sb = true;
+            }
+            view.SetSettingsSearchQuery("");
+            ctrl.Shutdown();
+            if (!found_sb) { std::filesystem::remove_all(tmp_dir, ec); return false; }
+        }
+
+        // 3. G4: Logger redaction scrubs cookies, Authorization, apikey, api_key, token, X-Amz-Signature
+        {
+            const std::string raw =
+                "GET https://cdn.example/f.bin?apikey=SECRET1&api_key=SECRET2&token=SECRET3&X-Amz-Signature=SIG4 "
+                "Authorization: Bearer BEARER5 Cookie: sid=COOKIE6";
+            const std::string red = radium::Logger::RedactSensitiveData(raw);
+            for (const char* leak : {"SECRET1", "SECRET2", "SECRET3", "SIG4", "BEARER5", "COOKIE6"}) {
+                if (red.find(leak) != std::string::npos) {
+                    std::filesystem::remove_all(tmp_dir, ec);
+                    return false;
+                }
+            }
+        }
+        std::filesystem::remove_all(tmp_dir, ec);
+        return true;
+    });
+
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;
 }

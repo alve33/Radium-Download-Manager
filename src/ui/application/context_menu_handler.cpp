@@ -727,11 +727,31 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                     return s + L"\n  Path: " + st.resolved_path.wstring() + L"\n";
                 };
                 std::wstring report;
+                std::filesystem::path tampered_tool;
                 for (const char* tool : {"yt-dlp", "ffmpeg", "gallery-dl"}) {
                     const auto path = PathSanitizer::FindWorkerBinary(tool, exe_dir);
-                    report += fmt_status(engine_stream::video_core::InspectManagedTool(tool, path, true)) + L"\n";
+                    const auto st = engine_stream::video_core::InspectManagedTool(tool, path, true);
+                    if (st.verify_status == engine_stream::video_core::ToolVerifyStatus::kHashMismatch && tampered_tool.empty()) {
+                        tampered_tool = path;
+                    }
+                    report += fmt_status(st) + L"\n";
                 }
-                MessageBoxW(hwnd, report.c_str(), L"Managed Helper Tools Status", MB_OK | MB_ICONINFORMATION);
+                if (!tampered_tool.empty()) {
+                    report += L"A hash mismatch was detected. Roll back to previous verified backup (.old-1)?";
+                    if (MessageBoxW(hwnd, report.c_str(), L"Managed Helper Tools — Verification Failed",
+                                    MB_YESNO | MB_ICONWARNING) == IDYES) {
+                        std::string rb_err;
+                        if (engine_stream::video_core::RollbackToolBinary(tampered_tool, rb_err)) {
+                            MessageBoxW(hwnd, L"Rolled back to previous verified backup successfully.",
+                                        L"Rollback Complete", MB_OK | MB_ICONINFORMATION);
+                        } else {
+                            MessageBoxW(hwnd, Utf8ToW(rb_err).c_str(),
+                                        L"Rollback Unavailable", MB_OK | MB_ICONWARNING);
+                        }
+                    }
+                } else {
+                    MessageBoxW(hwnd, report.c_str(), L"Managed Helper Tools Status", MB_OK | MB_ICONINFORMATION);
+                }
             } else if (cmd == IDM_CTX_LINK_GRABBER) {
                 struct GrabberDlgState {
                     DownloadController* controller{nullptr};
@@ -1207,6 +1227,66 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                         MessageBoxW(hwnd, summary.c_str(), L"Torrent RSS Feed", MB_OK | MB_ICONINFORMATION);
                     }
                 }
+            } else if (cmd == IDM_CTX_STATISTICS) {
+                const auto tasks = ctx->controller->ListTasks();
+                if (tasks.empty()) {
+                    MessageBoxW(hwnd, L"No downloads recorded yet.", L"Download Statistics", MB_OK | MB_ICONINFORMATION);
+                } else {
+                    size_t completed = 0, failed = 0, active = 0, paused = 0, queued = 0;
+                    uint64_t total_dl = 0;
+                    std::map<std::string, uint64_t> host_bytes;
+                    for (const auto& t : tasks) {
+                        if (t.state == TaskState::kCompleted) ++completed;
+                        else if (t.state == TaskState::kFailed) ++failed;
+                        else if (t.state == TaskState::kPaused) ++paused;
+                        else if (t.state == TaskState::kQueued) ++queued;
+                        else ++active;
+                        total_dl += t.downloaded_bytes;
+                        const std::string host = DownloadController::ExtractRegistrableDomain(t.url);
+                        if (!host.empty()) host_bytes[host] += t.downloaded_bytes;
+                    }
+                    std::vector<std::pair<std::string, uint64_t>> top_hosts(host_bytes.begin(), host_bytes.end());
+                    std::sort(top_hosts.begin(), top_hosts.end(),
+                              [](const auto& a, const auto& b) { return a.second > b.second; });
+                    std::wostringstream wss;
+                    wss << L"Total Tasks: " << tasks.size() << L"\n"
+                        << L"  Completed: " << completed << L"\n"
+                        << L"  Active: " << active << L"\n"
+                        << L"  Paused: " << paused << L"\n"
+                        << L"  Queued: " << queued << L"\n"
+                        << L"  Failed: " << failed << L"\n"
+                        << L"Total Downloaded: " << Utf8ToW(DesktopView::FormatBytes(total_dl)) << L"\n";
+                    if (!top_hosts.empty()) {
+                        wss << L"\nTop Hosts:\n";
+                        const size_t n = std::min<size_t>(5, top_hosts.size());
+                        for (size_t i = 0; i < n; ++i) {
+                            wss << L"  " << Utf8ToW(top_hosts[i].first) << L": "
+                                << Utf8ToW(DesktopView::FormatBytes(top_hosts[i].second)) << L"\n";
+                        }
+                    }
+                    MessageBoxW(hwnd, wss.str().c_str(), L"Download Statistics", MB_OK | MB_ICONINFORMATION);
+                }
+            } else if (cmd == IDM_CTX_TASK_DETAILS) {
+                if (has_sel) {
+                    const std::string safe_url = Logger::RedactSensitiveData(sel_task->url);
+                    std::wostringstream wss;
+                    wss << L"File: " << Utf8ToW(sel_task->file_name) << L"\n"
+                        << L"Folder: " << Utf8ToW(sel_task->save_dir) << L"\n"
+                        << L"URL: " << Utf8ToW(safe_url) << L"\n"
+                        << L"Host: " << Utf8ToW(DownloadController::ExtractRegistrableDomain(sel_task->url)) << L"\n"
+                        << L"Progress: " << Utf8ToW(DesktopView::FormatBytes(sel_task->downloaded_bytes))
+                        << L" / " << Utf8ToW(DesktopView::FormatBytes(sel_task->total_bytes)) << L"\n"
+                        << L"Speed: " << Utf8ToW(DesktopView::FormatSpeed(sel_task->speed_bps)) << L"\n"
+                        << L"Max Connections: " << sel_task->max_connections << L"\n"
+                        << L"Segments: " << sel_task->segments.size() << L"\n"
+                        << L"Status: " << Utf8ToW(sel_task->status_detail) << L"\n"
+                        << L"Waiting for Refreshed URL: " << (sel_task->waits_for_address ? L"Yes" : L"No") << L"\n";
+                    if (!sel_task->error_code.empty()) {
+                        wss << L"Error: " << Utf8ToW(sel_task->error_code) << L" — "
+                            << Utf8ToW(sel_task->error_message) << L"\n";
+                    }
+                    MessageBoxW(hwnd, wss.str().c_str(), L"Task Details", MB_OK | MB_ICONINFORMATION);
+                }
             } else if (cmd == IDM_CTX_SETTINGS) ctx->view->OpenSettingsCenter(SettingsCategory::kGeneral);
             else if (cmd == IDM_CTX_BROWSER_STAT) ctx->view->OpenSettingsCenter(SettingsCategory::kBrowserIntegration);
             else if (cmd == IDM_CTX_STARTUP_LOG) ShowStartupLogDialogWin32(hwnd, *ctx->controller, ctx->view->GetPalette());
@@ -1241,6 +1321,7 @@ void ShowGlobalToolsMenuWin32(HWND hwnd, Win32WindowContext* ctx, POINT screen_p
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hTorrentTools), L"Torrent Tools");
 
     HMENU hDiag = CreatePopupMenu();
+    AppendMenuW(hDiag, MF_STRING, IDM_CTX_STATISTICS, L"Download Statistics...");
     AppendMenuW(hDiag, MF_STRING, IDM_CTX_MANAGE_DEVICES, L"Manage Paired Remote Devices...");
     AppendMenuW(hDiag, MF_STRING, IDM_CTX_HELPER_TOOLS, L"Managed Helper Tools Status (yt-dlp / ffmpeg)...");
     AppendMenuW(hDiag, MF_STRING, IDM_CTX_BROWSER_STAT, L"Browser Integration Diagnostics...");

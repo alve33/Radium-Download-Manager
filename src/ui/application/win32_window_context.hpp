@@ -149,6 +149,8 @@ constexpr int IDM_CTX_MEGA_FOLDER_PICKER  = 3047;
 constexpr int IDM_CTX_MANAGE_DEVICES      = 3048;
 constexpr int IDM_CTX_TORRENT_BLOCKLIST   = 3049;
 constexpr int IDM_CTX_TORRENT_RSS         = 3050;
+constexpr int IDM_CTX_STATISTICS          = 3052;
+constexpr int IDM_CTX_TASK_DETAILS        = 3053;
 constexpr int IDHOT_SHOW_RADIUM           = 9001;
 
 struct Win32WindowContext {
