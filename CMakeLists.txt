@@ -46,9 +46,17 @@ set(CMAKE_C_STANDARD 11)
 
 if(MSVC)
     enable_language(RC)
-    add_compile_options(/W4 /WX /permissive- /utf-8 /EHsc /wd4996 /D_CRT_SECURE_NO_WARNINGS /MP /Gw /Gy)
+    add_compile_options(/W4 /WX /permissive- /utf-8 /EHsc /wd4996 /D_CRT_SECURE_NO_WARNINGS /MP /Gw /Gy /guard:cf)
     add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
-    add_link_options("$<$<CONFIG:Release>:/OPT:REF>" "$<$<CONFIG:Release>:/OPT:ICF>")
+    add_link_options(
+        /DYNAMICBASE
+        /HIGHENTROPYVA
+        /NXCOMPAT
+        /guard:cf
+        /CETCOMPAT
+        "$<$<CONFIG:Release>:/OPT:REF>"
+        "$<$<CONFIG:Release>:/OPT:ICF>"
+    )
 else()
     add_compile_options(-Wall -Wextra -Werror -pthread)
 endif()

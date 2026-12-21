@@ -258,7 +258,7 @@ public:
 
             lt::settings_pack& sp = params.settings;
             sp.set_str(lt::settings_pack::user_agent,
-                       std::string("Radium/2.2.1 libtorrent/") + LIBTORRENT_VERSION);
+                       std::string("Radium/") + RADIUM_VERSION_STRING + " libtorrent/" + LIBTORRENT_VERSION);
             sp.set_str(lt::settings_pack::listen_interfaces, "0.0.0.0:6881,[::]:6881");
             sp.set_str(lt::settings_pack::dht_bootstrap_nodes,
                        "router.bittorrent.com:6881,router.utorrent.com:6881,dht.transmissionbt.com:6881,dht.libtorrent.org:25401");
@@ -268,10 +268,18 @@ public:
             sp.set_bool(lt::settings_pack::enable_natpmp, true);
             sp.set_bool(lt::settings_pack::enable_incoming_utp, true);
             sp.set_bool(lt::settings_pack::enable_outgoing_utp, true);
+            // Modern libtorrent 2.x security & privacy hardening
+            sp.set_bool(lt::settings_pack::validate_https_trackers, true);
+            sp.set_bool(lt::settings_pack::ssrf_mitigation, true);
+            sp.set_bool(lt::settings_pack::allow_multiple_connections_per_ip, false);
+            sp.set_bool(lt::settings_pack::close_redundant_connections, true);
+            sp.set_bool(lt::settings_pack::strict_end_game_mode, true);
+            sp.set_bool(lt::settings_pack::no_atime_storage, true);
             sp.set_int(lt::settings_pack::in_enc_policy, lt::settings_pack::pe_enabled);
             sp.set_int(lt::settings_pack::out_enc_policy, lt::settings_pack::pe_enabled);
             sp.set_int(lt::settings_pack::allowed_enc_level, lt::settings_pack::pe_both);
-            sp.set_bool(lt::settings_pack::prefer_rc4, true);
+            // Do not prefer deprecated RC4 over stronger/standard framing when PE is enabled
+            sp.set_bool(lt::settings_pack::prefer_rc4, false);
             sp.set_bool(lt::settings_pack::announce_to_all_trackers, true);
             sp.set_bool(lt::settings_pack::announce_to_all_tiers, true);
             // Explicitly bound open-file handles to avoid Windows 512-FD CRT exhaustion on >500-file torrents

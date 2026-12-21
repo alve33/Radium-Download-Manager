@@ -2,6 +2,8 @@
 #include "remote/aria2_notify.hpp"
 #include "remote/lan_send_to.hpp"
 #include "remote/remote_control.hpp"
+#include "engine_torrent/torrent_engine.hpp"
+#include "engine_torrent/torrent_rss_filter.hpp"
 #include "common/crypto_utils.hpp"
 #include "common/json_mini.hpp"
 #include "common/path_sanitizer.hpp"
@@ -574,9 +576,92 @@ std::string RemoteControlServer::HandleHttpRequest(
     if (method == "GET" && path == "/") {
         out_status = 200;
         out_content_type = "text/html; charset=utf-8";
-        return "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-               "<title>Radium Remote</title></head><body><h1>Radium Remote Control</h1>"
-               "<p>Authenticate via <code>POST /api/pair</code> with your 6-digit pairing code.</p></body></html>";
+        return R"HTML(<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Radium Remote WebUI</title>
+<style>
+:root{color-scheme:dark;--bg:#0b0f17;--card:#131a26;--line:#232f44;--txt:#e6edf7;--mut:#8fa0b8;--acc:#4f8cff;--ok:#2ecc71;--warn:#f5a623;--err:#ff5c77}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--txt)}
+header{display:flex;align-items:center;justify-content:space-between;padding:14px 20px;border-bottom:1px solid var(--line);background:#0f1520;position:sticky;top:0;z-index:10}
+h1{font-size:17px;margin:0;display:flex;align-items:center;gap:8px}.pill{font-size:11px;padding:2px 8px;border-radius:999px;background:#1b2840;color:var(--acc)}
+main{max-width:1080px;margin:20px auto;padding:0 16px}.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}.stat b{display:block;font-size:20px;margin-top:2px}.mut{color:var(--mut);font-size:12px}
+input,button{border-radius:8px;border:1px solid var(--line);background:#0e141f;color:var(--txt);padding:8px 12px;font:inherit}
+input{flex:1;min-width:180px}button{cursor:pointer;background:#1a2740}button.pri{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+button.dng{background:#381a24;border-color:#5a2436;color:#ff9bae}button:hover{filter:brightness(1.12)}
+.task{border-top:1px solid var(--line);padding:12px 0}.task:first-child{border-top:none;padding-top:0}
+.bar{height:6px;background:#1b2434;border-radius:999px;overflow:hidden;margin:8px 0}.bar>i{display:block;height:100%;background:var(--acc)}
+.tag{font-size:11px;padding:2px 7px;border-radius:6px;background:#1d2a40;color:var(--mut)}.hidden{display:none}
+pre{background:#0b1018;border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;max-height:240px;font-size:12px}
+</style></head><body>
+<header><h1>Radium <span class="pill">WebUI</span></h1><div class="row"><span id="ipf" class="mut"></span><button id="logoutBtn" class="hidden">Sign out</button></div></header>
+<main>
+<section id="loginCard" class="card" style="max-width:420px;margin:60px auto">
+<h2 style="margin:0 0 8px;font-size:16px">Pair this browser</h2>
+<p class="mut" style="margin:0 0 12px">Authenticate via <code>POST /api/pair</code> with your 6-digit pairing code.</p>
+<div class="row"><input id="codeInput" placeholder="6-digit pairing code" maxlength="12" inputmode="numeric"><button id="pairBtn" class="pri">Pair</button></div>
+<p id="loginErr" class="mut" style="color:var(--err);margin-top:10px"></p>
+</section>
+<section id="appView" class="hidden">
+<div class="grid">
+<div class="stat"><span class="mut">Active Tasks</span><b id="sActive">0</b></div>
+<div class="stat"><span class="mut">Completed</span><b id="sDone">0</b></div>
+<div class="stat"><span class="mut">Download Speed</span><b id="sSpeed">0 B/s</b></div>
+<div class="stat"><span class="mut">Total Tasks</span><b id="sTotal">0</b></div>
+</div>
+<div class="card"><div class="row"><input id="urlInput" placeholder="Paste HTTP(S) URL, magnet:? link, or .torrent URL"><button id="addBtn" class="pri">Add Download</button><button id="refreshBtn">Refresh</button></div></div>
+<div class="card"><div id="tasksList" class="mut">Loading tasks…</div></div>
+<div id="swarmCard" class="card hidden"><div class="row" style="justify-content:space-between"><b>Swarm Details</b><button id="closeSwarm">Close</button></div><pre id="swarmOut"></pre></div>
+</section></main>
+<script>
+(()=>{
+let tok=sessionStorage.getItem('rad_tok')||'',timer=null;
+const $=id=>document.getElementById(id);
+const fmtB=n=>{n=+n||0;const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<u.length-1){n/=1024;i++}return (i?n.toFixed(1):n)+' '+u[i]};
+const api=async(p,o={})=>{const r=await fetch(p,{...o,headers:{'Content-Type':'application/json',...(tok?{Authorization:'Bearer '+tok}:{}),...(o.headers||{})}});if(r.status===401){logout();throw new Error('Unauthorized')}return r.json()};
+const show=ok=>{$('loginCard').classList.toggle('hidden',ok);$('appView').classList.toggle('hidden',!ok);$('logoutBtn').classList.toggle('hidden',!ok)};
+const logout=()=>{tok='';sessionStorage.removeItem('rad_tok');if(timer)clearInterval(timer);timer=null;show(false)};
+const mkBtn=(lbl,cls,fn)=>{const b=document.createElement('button');b.textContent=lbl;if(cls)b.className=cls;b.onclick=fn;return b};
+async function load(){
+ if(!tok)return;
+ try{
+  const d=await api('/api/tasks');const tasks=d.tasks||[];
+  let act=0,done=0,spd=0;
+  const list=$('tasksList');list.textContent='';
+  if(!tasks.length){list.textContent='No downloads yet. Paste a URL or magnet link above.';list.className='mut'}
+  else{list.className=''}
+  for(const t of tasks){
+   const st=String(t.state||'');if(/download|active|queue/i.test(st))act++;if(/complete|done|seed/i.test(st))done++;spd+=(+t.speed_bps||0);
+   const tot=+t.total_bytes||0,dl=+t.downloaded_bytes||0,pct=tot>0?Math.min(100,dl*100/tot):0;
+   const row=document.createElement('div');row.className='task';
+   const top=document.createElement('div');top.className='row';top.style.justifyContent='space-between';
+   const title=document.createElement('b');title.textContent=t.file_name||t.url||t.id;
+   const badge=document.createElement('span');badge.className='tag';badge.textContent=st;
+   top.append(title,badge);row.append(top);
+   const bar=document.createElement('div');bar.className='bar';const fill=document.createElement('i');fill.style.width=pct.toFixed(1)+'%';bar.append(fill);row.append(bar);
+   const meta=document.createElement('div');meta.className='row';meta.style.justifyContent='space-between';
+   const info=document.createElement('span');info.className='mut';info.textContent=`${fmtB(dl)} / ${tot?fmtB(tot):'?'} (${pct.toFixed(1)}%) · ${fmtB(t.speed_bps||0)}/s`;
+   const acts=document.createElement('div');acts.className='row';
+   acts.append(mkBtn('Pause','',async()=>{await api('/api/pause',{method:'POST',body:JSON.stringify({id:t.id})});load()}));
+   acts.append(mkBtn('Resume','',async()=>{await api('/api/resume',{method:'POST',body:JSON.stringify({id:t.id})});load()}));
+   if(/magnet:|torrent/i.test(String(t.url||''))){
+    acts.append(mkBtn('Swarm','',async()=>{const s=await api('/api/torrents/swarm',{method:'POST',body:JSON.stringify({id:t.id})});$('swarmOut').textContent=JSON.stringify(s,null,2);$('swarmCard').classList.remove('hidden')}));
+    acts.append(mkBtn('Seq','',async()=>{await api('/api/torrents/sequential',{method:'POST',body:JSON.stringify({id:t.id,enable:true})});load()}));
+   }
+   acts.append(mkBtn('Remove','dng',async()=>{await api('/api/remove',{method:'POST',body:JSON.stringify({id:t.id,delete_files:false})});load()}));
+   meta.append(info,acts);row.append(meta);list.append(row);
+  }
+  $('sActive').textContent=act;$('sDone').textContent=done;$('sSpeed').textContent=fmtB(spd)+'/s';$('sTotal').textContent=tasks.length;
+  const ip=await api('/api/torrents/ipfilter/status',{method:'POST',body:'{}'}).catch(()=>null);
+  if(ip&&typeof ip.ranges==='number')$('ipf').textContent=`IPFilter: ${ip.ranges} ranges`;
+ }catch(e){}
+}
+$('pairBtn').onclick=async()=>{$('loginErr').textContent='';try{const r=await fetch('/api/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:$('codeInput').value.trim(),device_name:'WebUI'})});const j=await r.json();if(!r.ok)throw new Error(j.error||'Pairing failed');tok=j.token;sessionStorage.setItem('rad_tok',tok);show(true);load();timer=setInterval(load,2500)}catch(e){$('loginErr').textContent=e.message}};
+$('addBtn').onclick=async()=>{const u=$('urlInput').value.trim();if(!u)return;await api('/api/add',{method:'POST',body:JSON.stringify({url:u})});$('urlInput').value='';load()};
+$('refreshBtn').onclick=load;$('logoutBtn').onclick=logout;$('closeSwarm').onclick=()=>$('swarmCard').classList.add('hidden');
+if(tok){show(true);load();timer=setInterval(load,2500)}else{show(false)}
+})();
+</script></body></html>)HTML";
     }
     if (method == "POST" && path == "/api/pair") {
         auto j = json::Parse(body);
@@ -787,6 +872,92 @@ std::string RemoteControlServer::HandleHttpRequest(
         }
         out_status = revoked ? 200 : 404;
         return revoked ? R"({"ok":true})" : R"({"error":"Device not found"})";
+    }
+    if (method == "POST" && path == "/api/torrents/swarm") {
+        auto j = json::Parse(body);
+        const std::string tid = j["id"].as_string();
+        if (tid.empty()) {
+            out_status = 400;
+            return R"({"error":"Missing task id"})";
+        }
+        auto sr = torrent::TorrentEngine::GetSwarmDetails(tid);
+        if (!sr.ok() || !sr.value.has_value()) {
+            out_status = 404;
+            return R"({"error":"Swarm details unavailable"})";
+        }
+        const auto& s = *sr.value;
+        json::Object res;
+        res["task_id"] = s.task_id;
+        res["active_peer_count"] = static_cast<int64_t>(s.active_peer_count);
+        res["total_seeds"] = static_cast<int64_t>(s.total_seeds);
+        res["total_leechers"] = static_cast<int64_t>(s.total_leechers);
+        res["sequential_mode"] = s.sequential_mode;
+        json::Array trackers;
+        for (const auto& tr : s.trackers) {
+            json::Object o;
+            o["url"] = tr.url;
+            o["tier"] = static_cast<int64_t>(tr.tier);
+            o["status"] = tr.status;
+            o["seeders"] = static_cast<int64_t>(tr.seeders);
+            o["leechers"] = static_cast<int64_t>(tr.leechers);
+            if (!tr.last_error.empty()) o["last_error"] = tr.last_error;
+            trackers.push_back(json::Value(std::move(o)));
+        }
+        res["trackers"] = json::Value(std::move(trackers));
+        json::Array peers;
+        for (const auto& p : s.peers) {
+            json::Object o;
+            o["endpoint"] = p.endpoint;
+            o["client"] = p.client_name;
+            o["download_bps"] = static_cast<int64_t>(p.download_bps);
+            o["upload_bps"] = static_cast<int64_t>(p.upload_bps);
+            o["progress"] = p.progress;
+            o["is_choked"] = p.is_choked;
+            o["is_snubbed"] = p.is_snubbed;
+            peers.push_back(json::Value(std::move(o)));
+        }
+        res["peers"] = json::Value(std::move(peers));
+        out_status = 200;
+        return json::Value(std::move(res)).dump();
+    }
+    if (method == "POST" && path == "/api/torrents/sequential") {
+        auto j = json::Parse(body);
+        const std::string tid = j["id"].as_string();
+        const bool enable = j["enable"].as_bool(true);
+        auto r = torrent::TorrentEngine::SetSequentialMode(tid, enable);
+        out_status = r.ok() ? 200 : 404;
+        return r.ok() ? R"({"ok":true})" : R"({"error":"Sequential mode update failed"})";
+    }
+    if (method == "POST" && path == "/api/torrents/ipfilter/status") {
+        json::Object res;
+        res["ranges"] = static_cast<int64_t>(torrent::TorrentIpBlocklist::Global().RangeCount());
+        out_status = 200;
+        return json::Value(std::move(res)).dump();
+    }
+    if (method == "POST" && path == "/api/torrents/rss/filter") {
+        auto j = json::Parse(body);
+        const std::string xml = j["xml"].as_string();
+        torrent::rss::RssFilterRule rule;
+        if (j["include"].is_array()) {
+            for (const auto& v : j["include"].as_array()) rule.include_terms.push_back(v.as_string());
+        }
+        if (j["exclude"].is_array()) {
+            for (const auto& v : j["exclude"].as_array()) rule.exclude_terms.push_back(v.as_string());
+        }
+        auto items = torrent::rss::ParseRssFeed(xml);
+        json::Array arr;
+        for (const auto& it : items) {
+            if (!torrent::rss::MatchesFilter(it, rule)) continue;
+            json::Object o;
+            o["guid"] = it.guid;
+            o["title"] = it.title;
+            o["url"] = it.url;
+            arr.push_back(json::Value(std::move(o)));
+        }
+        json::Object res;
+        res["items"] = json::Value(std::move(arr));
+        out_status = 200;
+        return json::Value(std::move(res)).dump();
     }
     out_status = 404;
     return R"({"error":"Not found"})";
