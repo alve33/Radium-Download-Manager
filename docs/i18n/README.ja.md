@@ -46,6 +46,15 @@ cmake --build build/win-x64 --config Release
 
 [Apache License 2.0](../../LICENSE)。詳細は [`README.md`](../../README.md) および [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md) を参照してください。
 
+## 最新 BitTorrent テクノロジーとセキュリティ強化
+
+Radium は最新かつ強化された **libtorrent-rasterbar (`2.1.3`)** エンジンを搭載しています：
+
+- **最新プロトコルスタック:** BEP 9、BEP 52（v2/ハイブリッド `btmh`）、uTP、RC4 非優先の MSE/PE 暗号化、DHT、PEX、LSD、UPnP/NAT-PMP、IPv6。
+- **エンジンのハードニング:** `validate_https_trackers`、組み込み `ssrf_mitigation`、同一 IP からの多重接続制限、`close_redundant_connections`、`strict_end_game_mode`、`no_atime_storage`。
+- **組み込み WebUI と API:** ポート `8463` で動作する依存ゼロのダークモード WebUI（ペアリング認証、スウォーム診断 `/api/torrents/swarm`、シーケンシャル再生 `/api/torrents/sequential`、IPFilter 状態、RSS フィルタ `/api/torrents/rss/filter`）。
+- **軽量・高セキュリティなバイナリ:** ASLR、HighEntropyVA、DEP、Control Flow Guard（`/guard:cf`）、**Intel CET シャドウスタック（`/CETCOMPAT`）** を有効化した **16.54 MB** のネイティブ Win32 実行ファイル（PE エクスポート 0、PDB 同梱なし）。
+
 ## Performance Benchmarks (Radium vs IDM)
 
 10 alternating rounds on a local HTTP 206 loopback server (`2 GiB / 2,147,483,648 bytes`, **8 concurrent connections**, zero ISP bottleneck, sampled every 250 ms via `psutil`):

@@ -46,6 +46,15 @@ cmake --build build/win-x64 --config Release
 
 [Apache License 2.0](../../LICENSE). Voir [`README.md`](../../README.md) et [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md).
 
+## Technologie BitTorrent moderne et sécurité
+
+Radium embarque un moteur **libtorrent-rasterbar (`2.1.3`)** moderne et durci :
+
+- **Pile protocolaire moderne :** BEP 9, BEP 52 (v2/hybride `btmh`), uTP, chiffrement MSE/PE sans préférence RC4, DHT, PEX, LSD, UPnP/NAT-PMP et IPv6.
+- **Durcissement du moteur :** `validate_https_trackers`, `ssrf_mitigation` intégré, `allow_multiple_connections_per_ip=false`, `close_redundant_connections`, `strict_end_game_mode` et `no_atime_storage`.
+- **WebUI intégrée et APIs :** Interface web sombre sans dépendance sur le port `8463` avec appairage, inspection de l'essaim (`/api/torrents/swarm`), mode séquentiel (`/api/torrents/sequential`), statut IPFilter et filtrage RSS (`/api/torrents/rss/filter`).
+- **Binaire léger et durci :** ASLR, HighEntropyVA, DEP, Control Flow Guard (`/guard:cf`) et **Intel CET Shadow Stack (`/CETCOMPAT`)** dans un exécutable Win32 natif de **16,54 Mo** (0 export PE, aucun PDB livré).
+
 ## Performance Benchmarks (Radium vs IDM)
 
 10 alternating rounds on a local HTTP 206 loopback server (`2 GiB / 2,147,483,648 bytes`, **8 concurrent connections**, zero ISP bottleneck, sampled every 250 ms via `psutil`):

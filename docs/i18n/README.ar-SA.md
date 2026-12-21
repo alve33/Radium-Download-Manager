@@ -50,6 +50,15 @@ cmake --build build/win-x64 --config Release
 
 </div>
 
+## تقنية BitTorrent الحديثة والأمان
+
+يتضمن Radium محرك **libtorrent-rasterbar (`2.1.3`)** حديث ومُحصّن بالكامل:
+
+- **بروتوكولات حديثة:** دعم BEP 9 وBEP 52 (v2/Hybrid `btmh`)، وuTP، وMSE/PE مع تعطيل تفضيل RC4، وDHT وPEX وLSD وUPnP/NAT-PMP وIPv6.
+- **حماية مُدمجة للمحرك:** التحقق الصارم من شهادات HTTPS للمتتبعات (`validate_https_trackers`)، والحماية المدمجة من SSRF (`ssrf_mitigation`)، ومنع تعدد الاتصالات لكل IP، و`no_atime_storage` لتقليل الحمل على NTFS.
+- **واجهة ويب مُدمجة وواجهات برمجية:** واجهة ويب داكنة خالية من الاعتماديات على المنفذ `8463` مع مصادقة برمز الاقتران، وفحص السرب (`/api/torrents/swarm`)، والوضع المتسلسل (`/api/torrents/sequential`)، وحالة IPFilter، وتصفية RSS (`/api/torrents/rss/filter`).
+- **تحصين الملف التنفيذي:** ASLR وHighEntropyVA وDEP وControl Flow Guard (`/guard:cf`) ومكدس الظل العتادي **Intel CET (`/CETCOMPAT`)** ضمن ملف Win32 أصلي خفيف بحجم **16.54 MB** بدون تصديرات PE أو ملف PDB.
+
 ## Performance Benchmarks (Radium vs IDM)
 
 10 alternating rounds on a local HTTP 206 loopback server (`2 GiB / 2,147,483,648 bytes`, **8 concurrent connections**, zero ISP bottleneck, sampled every 250 ms via `psutil`):

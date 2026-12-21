@@ -299,11 +299,14 @@ See [`docs/DOWNLOAD_ENGINE_DESIGN.md`](docs/DOWNLOAD_ENGINE_DESIGN.md) for full 
 
 ## BitTorrent Downloads
 
-Radium includes a dedicated **libtorrent-rasterbar** BitTorrent engine for local `.torrent` files and magnet links:
+Radium includes a dedicated, hardened **libtorrent-rasterbar (`2.1.3`)** BitTorrent engine for local `.torrent` files and magnet links:
 
-- **Full Modern Protocol Stack:** BEP 9 magnet metadata retrieval, BEP 52 v2/hybrid torrents, uTP transport, MSE/PE protocol encryption, PEX, LSD, UPnP/NAT-PMP port mapping, and IPv6.
+- **Full Modern Protocol Stack:** BEP 9 magnet metadata retrieval, BEP 52 v2/hybrid (`btmh`) torrents, uTP transport, MSE/PE protocol encryption (`prefer_rc4=false`), PEX, LSD, UPnP/NAT-PMP port mapping, and IPv6.
+- **Security &amp; Engine Hardening:** Enforces `validate_https_trackers`, built-in libtorrent 2.x `ssrf_mitigation`, single connection per IP (`allow_multiple_connections_per_ip=false`), `close_redundant_connections`, `strict_end_game_mode`, and `no_atime_storage` for lower NTFS metadata churn.
 - **Swarm Acceleration &amp; Controls:** BEP 19 HTTP WebSeeds (`AddWebSeedsToTask`), deduplicated tracker normalization (`http`/`https`/`udp`), per-torrent share-ratio &amp; seed-time limits (`SeedPolicy`), and an O(log N) PeerGuardian P2P / CIDR IP blocklist.
 - **Selective File Trees &amp; Streaming:** Interactive dialog displays the full file hierarchy with selective downloading, sequential preview mode, torrent creation, and watch folders.
+- **Embedded WebUI &amp; Torrent APIs:** Zero-dependency, dark-mode, XSS-safe WebUI on port `8463` with pairing-code authentication, live swarm diagnostics (`/api/torrents/swarm`), sequential streaming toggle (`/api/torrents/sequential`), IPFilter range status (`/api/torrents/ipfilter/status`), and RSS feed filtering (`/api/torrents/rss/filter`).
+- **Hardened Lightweight Binary:** Compiled with ASLR, HighEntropyVA, DEP, OS-enforced Control Flow Guard (`/guard:cf`), and **Intel CET Hardware Shadow Stack (`/CETCOMPAT`)** in a **16.54 MB** native Win32 executable (0 PE exports, no shipped PDB).
 - **Crash Recovery:** Fast-resume data, persistent DHT state, and verified piece bitfields are saved cleanly for instant restart recovery.
 
 See [`docs/FEATURE_MATRIX.md`](docs/FEATURE_MATRIX.md) and [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md).

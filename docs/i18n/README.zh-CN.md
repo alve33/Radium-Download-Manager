@@ -46,6 +46,15 @@ cmake --build build/win-x64 --config Release
 
 基于 [Apache License 2.0](../../LICENSE) 开源。完整说明请参阅 [`README.md`](../../README.md) 与 [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md)。
 
+## 现代 BitTorrent 技术与安全加固
+
+Radium 内置经过安全加固的现代 **libtorrent-rasterbar (`2.1.3`)** 引擎：
+
+- **现代协议栈：** 支持 BEP 9、BEP 52（v2/混合 `btmh`）、uTP、禁用弱 RC4 偏好的 MSE/PE 加密、DHT、PEX、LSD、UPnP/NAT-PMP 与 IPv6。
+- **引擎安全加固：** 启用 `validate_https_trackers`、内置 `ssrf_mitigation`、`allow_multiple_connections_per_ip=false`、`close_redundant_connections`、`strict_end_game_mode` 与 `no_atime_storage`。
+- **内置 WebUI 与 API：** 端口 `8463` 的零依赖暗色 WebUI，支持配对认证、Swarm 诊断（`/api/torrents/swarm`）、顺序下载（`/api/torrents/sequential`）、IPFilter 状态与 RSS 过滤（`/api/torrents/rss/filter`）。
+- **轻量安全二进制：** 在仅 **16.54 MB** 的原生 Win32 可执行文件中启用 ASLR、HighEntropyVA、DEP、Control Flow Guard（`/guard:cf`）与 **Intel CET 硬件影子栈（`/CETCOMPAT`）**（0 个 PE 导出，不附带 PDB）。
+
 ## Performance Benchmarks (Radium vs IDM)
 
 10 alternating rounds on a local HTTP 206 loopback server (`2 GiB / 2,147,483,648 bytes`, **8 concurrent connections**, zero ISP bottleneck, sampled every 250 ms via `psutil`):

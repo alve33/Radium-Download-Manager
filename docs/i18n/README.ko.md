@@ -46,6 +46,15 @@ cmake --build build/win-x64 --config Release
 
 [Apache License 2.0](../../LICENSE). 전체 문서는 [`README.md`](../../README.md) 및 [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md)를 참고하세요.
 
+## 최신 BitTorrent 기술 및 보안 강화
+
+Radium은 최신 보안 강화 **libtorrent-rasterbar (`2.1.3`)** 엔진을 내장하고 있습니다:
+
+- **최신 프로토콜 스택:** BEP 9, BEP 52(v2/하이브리드 `btmh`), uTP, RC4 비선호 MSE/PE 암호화, DHT, PEX, LSD, UPnP/NAT-PMP 및 IPv6.
+- **엔진 보안 강화:** `validate_https_trackers`, 내장 `ssrf_mitigation`, `allow_multiple_connections_per_ip=false`, `close_redundant_connections`, `strict_end_game_mode`, `no_atime_storage`.
+- **내장 WebUI 및 API:** 포트 `8463`의 무의존성 다크 모드 WebUI(페어링 인증, 스웜 진단 `/api/torrents/swarm`, 순차 다운로드 `/api/torrents/sequential`, IPFilter 상태, RSS 필터 `/api/torrents/rss/filter`).
+- **경량·고보안 바이너리:** ASLR, HighEntropyVA, DEP, Control Flow Guard(`/guard:cf`), **Intel CET 섀도우 스택(`/CETCOMPAT`)**이 적용된 **16.54 MB** 네이티브 Win32 실행 파일(PE 내보내기 0개, PDB 미포함).
+
 ## Performance Benchmarks (Radium vs IDM)
 
 10 alternating rounds on a local HTTP 206 loopback server (`2 GiB / 2,147,483,648 bytes`, **8 concurrent connections**, zero ISP bottleneck, sampled every 250 ms via `psutil`):

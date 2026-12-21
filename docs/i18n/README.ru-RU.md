@@ -46,6 +46,15 @@ cmake --build build/win-x64 --config Release
 
 [Apache License 2.0](../../LICENSE). Подробнее см. [`README.md`](../../README.md) и [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md).
 
+## Современные технологии BitTorrent и безопасность
+
+Radium оснащён современным защищённым движком **libtorrent-rasterbar (`2.1.3`)**:
+
+- **Современный стек протоколов:** BEP 9, BEP 52 (v2/гибридный `btmh`), uTP, шифрование MSE/PE без предпочтения RC4, DHT, PEX, LSD, UPnP/NAT-PMP и IPv6.
+- **Усиленная защита движка:** `validate_https_trackers`, встроенная `ssrf_mitigation`, `allow_multiple_connections_per_ip=false`, `close_redundant_connections`, `strict_end_game_mode` и `no_atime_storage`.
+- **Встроенный WebUI и API:** Тёмный веб-интерфейс без зависимостей на порту `8463` с сопряжением, диагностикой роя (`/api/torrents/swarm`), последовательным режимом (`/api/torrents/sequential`), статусом IPFilter и фильтрацией RSS (`/api/torrents/rss/filter`).
+- **Лёгкий защищённый бинарный файл:** ASLR, HighEntropyVA, DEP, Control Flow Guard (`/guard:cf`) и **Intel CET Shadow Stack (`/CETCOMPAT`)** в нативном Win32-файле размером **16,54 МБ** (0 экспортов PE, без PDB).
+
 ## Performance Benchmarks (Radium vs IDM)
 
 10 alternating rounds on a local HTTP 206 loopback server (`2 GiB / 2,147,483,648 bytes`, **8 concurrent connections**, zero ISP bottleneck, sampled every 250 ms via `psutil`):
