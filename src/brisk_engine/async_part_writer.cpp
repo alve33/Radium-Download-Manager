@@ -510,11 +510,63 @@ void AsyncPartWriter::WriterLoop() {
 
 #ifdef _WIN32
     // True QD=8 non-blocking overlapped WriteFile pipeline on Windows NTFS.
+    // Uses a secondary FILE_FLAG_NO_BUFFERING handle with 4 KiB-aligned VirtualAlloc slabs
+    // to bypass Windows Cache Manager dirty-page throttling (CcCanIWrite) after heavy bursts.
     constexpr size_t kMaxInFlight = 8;
+    constexpr size_t kDirectAlign = 4096;
+    constexpr size_t kDirectSlabBytes = 4ULL * 1024ULL * 1024ULL; // 4 MiB max per direct slab
+
+    HANDLE h_direct = CreateFileW(
+        m_path.wstring().c_str(),
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
+        nullptr);
+    if (h_direct == INVALID_HANDLE_VALUE) {
+        h_direct = nullptr;
+    }
+
+    struct DirectSlab {
+        void* ptr{nullptr};
+        size_t cap{0};
+    };
+    std::vector<DirectSlab> free_slabs;
+    free_slabs.reserve(kMaxInFlight);
+
+    auto acquire_slab = [&](size_t need) -> DirectSlab {
+        const size_t aligned = (need + kDirectAlign - 1) & ~(kDirectAlign - 1);
+        for (size_t i = 0; i < free_slabs.size(); ++i) {
+            if (free_slabs[i].cap >= aligned) {
+                DirectSlab s = free_slabs[i];
+                free_slabs.erase(free_slabs.begin() + static_cast<ptrdiff_t>(i));
+                return s;
+            }
+        }
+        if (aligned <= kDirectSlabBytes) {
+            const size_t alloc_sz = std::max<size_t>(aligned, 1024ULL * 1024ULL);
+            void* p = VirtualAlloc(nullptr, alloc_sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (p) {
+                return DirectSlab{p, alloc_sz};
+            }
+        }
+        return DirectSlab{};
+    };
+
+    auto release_slab = [&](DirectSlab& s) {
+        if (s.ptr) {
+            free_slabs.push_back(s);
+            s = DirectSlab{};
+        }
+    };
+
     struct InFlightWrite {
         OVERLAPPED ov{};
         HANDLE event{nullptr};
+        HANDLE handle{nullptr};
         std::vector<uint8_t> data;
+        DirectSlab slab{};
         int segment_id{-1};
         uint64_t offset{0};
         size_t len{0};
@@ -535,7 +587,12 @@ void AsyncPartWriter::WriterLoop() {
         const auto t_end = std::chrono::steady_clock::now();
         const uint64_t us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(t_end - slot.t_start).count());
-        RecyclePoolBuffer(std::move(slot.data));
+        if (slot.slab.ptr) {
+            release_slab(slot.slab);
+        }
+        if (!slot.data.empty()) {
+            RecyclePoolBuffer(std::move(slot.data));
+        }
         if (slot.event) {
             free_events.push_back(slot.event);
             slot.event = nullptr;
@@ -568,7 +625,7 @@ void AsyncPartWriter::WriterLoop() {
         }
         std::unique_ptr<InFlightWrite> slot = std::move(inflight.front());
         inflight.erase(inflight.begin());
-        HANDLE h = m_handle ? static_cast<HANDLE>(m_handle) : INVALID_HANDLE_VALUE;
+        HANDLE h = slot->handle ? slot->handle : (m_handle ? static_cast<HANDLE>(m_handle) : INVALID_HANDLE_VALUE);
         DWORD written = 0;
         bool ok = false;
         if (h != INVALID_HANDLE_VALUE && GetOverlappedResult(h, &slot->ov, &written, TRUE)) {
@@ -585,11 +642,11 @@ void AsyncPartWriter::WriterLoop() {
     };
 
     auto reap_completed = [&]() {
-        HANDLE h = m_handle ? static_cast<HANDLE>(m_handle) : INVALID_HANDLE_VALUE;
         for (size_t i = 0; i < inflight.size();) {
             if (HasOverlappedIoCompleted(&inflight[i]->ov)) {
                 std::unique_ptr<InFlightWrite> slot = std::move(inflight[i]);
                 inflight.erase(inflight.begin() + static_cast<ptrdiff_t>(i));
+                HANDLE h = slot->handle ? slot->handle : (m_handle ? static_cast<HANDLE>(m_handle) : INVALID_HANDLE_VALUE);
                 DWORD written = 0;
                 bool ok = false;
                 if (h != INVALID_HANDLE_VALUE && GetOverlappedResult(h, &slot->ov, &written, FALSE)) {
@@ -648,14 +705,37 @@ void AsyncPartWriter::WriterLoop() {
         slot->segment_id = segment_id;
         slot->offset = buf.start_offset;
         slot->len = buf.data.size();
-        slot->data = std::move(buf.data);
+
+        // Direct unbuffered path when offset & len are 4 KiB-aligned.
+        const bool can_direct =
+            (h_direct != nullptr) &&
+            ((slot->offset & (kDirectAlign - 1)) == 0) &&
+            ((slot->len & (kDirectAlign - 1)) == 0) &&
+            (slot->len >= kDirectAlign) &&
+            (slot->len <= kDirectSlabBytes);
+
+        const uint8_t* write_ptr = nullptr;
+        if (can_direct) {
+            slot->slab = acquire_slab(slot->len);
+        }
+        if (slot->slab.ptr) {
+            std::memcpy(slot->slab.ptr, buf.data.data(), slot->len);
+            RecyclePoolBuffer(std::move(buf.data));
+            write_ptr = static_cast<const uint8_t*>(slot->slab.ptr);
+            slot->handle = h_direct;
+        } else {
+            slot->data = std::move(buf.data);
+            write_ptr = slot->data.data();
+            slot->handle = h;
+        }
+
         slot->ov.Offset = static_cast<DWORD>(slot->offset & 0xFFFFFFFFULL);
         slot->ov.OffsetHigh = static_cast<DWORD>((slot->offset >> 32) & 0xFFFFFFFFULL);
         slot->ov.hEvent = slot->event;
         slot->t_start = std::chrono::steady_clock::now();
 
         DWORD written = 0;
-        BOOL ok = WriteFile(h, slot->data.data(), static_cast<DWORD>(slot->len), &written, &slot->ov);
+        BOOL ok = WriteFile(slot->handle, write_ptr, static_cast<DWORD>(slot->len), &written, &slot->ov);
         if (ok) {
             const bool full = (written == static_cast<DWORD>(slot->len));
             if (!full) {
@@ -896,6 +976,16 @@ void AsyncPartWriter::WriterLoop() {
         CloseHandle(ev);
     }
     free_events.clear();
+    for (auto& s : free_slabs) {
+        if (s.ptr) {
+            VirtualFree(s.ptr, 0, MEM_RELEASE);
+        }
+    }
+    free_slabs.clear();
+    if (h_direct) {
+        CloseHandle(h_direct);
+        h_direct = nullptr;
+    }
 #endif
     {
         std::lock_guard<std::mutex> lock(m_queue_mu);
