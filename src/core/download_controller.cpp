@@ -2232,9 +2232,11 @@ Result<void> DownloadController::ClearLearnedHostPolicies() {
 
 void DownloadController::SyncFeatureModulesFromSettings() {
     core::FeatureModuleConfig fcfg;
+    std::string blocklist_path;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         fcfg = m_cfg.features;
+        blocklist_path = m_settings.torrent_ip_blocklist_path;
         fcfg.enable_remote_control = fcfg.enable_remote_control || m_settings.remote_control_enabled;
         fcfg.remote_control_allow_lan = m_settings.remote_control_allow_lan;
         if (m_settings.remote_control_enabled) {
@@ -2291,6 +2293,20 @@ void DownloadController::SyncFeatureModulesFromSettings() {
         *this, fcfg.remote_control_port, fcfg.remote_control_token, fcfg.enable_remote_control, fcfg.remote_control_allow_lan);
     m_remote_module = rc_mod.get();
     m_features.Register(std::move(rc_mod));
+
+    // Apply persisted BitTorrent IP blocklist (T4) live on init and settings updates.
+    if (!blocklist_path.empty()) {
+        std::error_code bl_ec;
+        if (std::filesystem::exists(blocklist_path, bl_ec) && std::filesystem::is_regular_file(blocklist_path, bl_ec)) {
+            std::ifstream ifs(blocklist_path);
+            if (ifs) {
+                std::ostringstream oss;
+                oss << ifs.rdbuf();
+                radium::torrent::TorrentIpBlocklist::Global().LoadFromText(oss.str());
+                radium::torrent::TorrentEngine::RefreshIpFilter();
+            }
+        }
+    }
     m_features.Register(std::make_unique<core::Aria2RpcFeatureModule>(
         *this, fcfg.aria2_rpc_port, fcfg.aria2_rpc_secret, fcfg.enable_aria2_rpc));
     m_features.Register(std::make_unique<core::Cnl2FeatureModule>(

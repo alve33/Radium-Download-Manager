@@ -256,6 +256,7 @@ public:
         obj["torrentMaxSeedRatioX100"] = static_cast<int64_t>(settings.torrent_max_seed_ratio_x100);
         obj["torrentMaxSeedMinutes"] = static_cast<int64_t>(settings.torrent_max_seed_minutes);
         obj["torrentSequentialDefault"] = settings.torrent_sequential_default;
+        obj["torrentIpBlocklistPath"] = settings.torrent_ip_blocklist_path;
         obj["sponsorblockMode"] = settings.sponsorblock_mode;
         obj["singleUseUrlAutoDetect"] = settings.single_use_url_auto_detect;
         obj["tailRaceEnabled"] = settings.tail_race_enabled;

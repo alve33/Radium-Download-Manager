@@ -349,6 +349,8 @@ Result<void> DesktopView::SetDraftSettingByKey(std::string_view key, std::string
         }
     } else if (key == "torrent_sequential_default") {
         m_draft_settings.torrent_sequential_default = parse_bool(value_str);
+    } else if (key == "torrent_ip_blocklist_path") {
+        m_draft_settings.torrent_ip_blocklist_path = std::string(value_str);
     } else if (key == "sponsorblock_mode") {
         if (value_str != "off" && value_str != "mark" && value_str != "skip") {
             return Result<void>::Err("ERR_SETTINGS_SPONSORBLOCK", "SponsorBlock mode must be off, mark, or skip.");
@@ -518,6 +520,11 @@ Result<void> DesktopView::CycleOrToggleDraftSetting(std::string_view key) {
         m_draft_settings.torrent_max_seed_minutes = next;
     } else if (key == "torrent_sequential_default") {
         m_draft_settings.torrent_sequential_default = !m_draft_settings.torrent_sequential_default;
+    } else if (key == "torrent_ip_blocklist_path") {
+        // Text path setting; clearing toggles off quickly if populated.
+        if (!m_draft_settings.torrent_ip_blocklist_path.empty()) {
+            m_draft_settings.torrent_ip_blocklist_path.clear();
+        }
     } else if (key == "sponsorblock_mode") {
         if (m_draft_settings.sponsorblock_mode == "off") m_draft_settings.sponsorblock_mode = "mark";
         else if (m_draft_settings.sponsorblock_mode == "mark") m_draft_settings.sponsorblock_mode = "skip";
@@ -905,6 +912,13 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
         SettingControlType::kToggleSwitch,
         s.torrent_sequential_default ? "Enabled" : "Disabled", "Disabled",
         s.torrent_sequential_default, s.torrent_sequential_default != saved.torrent_sequential_default);
+    add_item(
+        "torrent_ip_blocklist_path", SettingsCategory::kBrowserIntegration, "BitTorrent Policy",
+        "IP Blocklist File Path",
+        "Path to PeerGuardian P2P or eMule .dat IP blocklist loaded into the BitTorrent session.",
+        SettingControlType::kFolderSelector,
+        s.torrent_ip_blocklist_path, "",
+        false, s.torrent_ip_blocklist_path != saved.torrent_ip_blocklist_path);
     add_item(
         "sponsorblock_mode", SettingsCategory::kBrowserIntegration, "Video & Streams",
         "SponsorBlock Segments",

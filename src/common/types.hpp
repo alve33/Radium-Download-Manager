@@ -329,6 +329,7 @@ struct AppSettings {
     uint32_t torrent_max_seed_ratio_x100{0}; // 0 = unlimited, 200 = 2.00 ratio
     uint32_t torrent_max_seed_minutes{0};    // 0 = unlimited
     bool torrent_sequential_default{false};
+    std::string torrent_ip_blocklist_path;
     std::string sponsorblock_mode{"off"};    // "off", "mark", "skip"
     bool single_use_url_auto_detect{true};
     bool tail_race_enabled{true};
@@ -395,6 +396,7 @@ struct AppSettings {
                torrent_max_seed_ratio_x100 == other.torrent_max_seed_ratio_x100 &&
                torrent_max_seed_minutes == other.torrent_max_seed_minutes &&
                torrent_sequential_default == other.torrent_sequential_default &&
+               torrent_ip_blocklist_path == other.torrent_ip_blocklist_path &&
                sponsorblock_mode == other.sponsorblock_mode &&
                single_use_url_auto_detect == other.single_use_url_auto_detect &&
                tail_race_enabled == other.tail_race_enabled &&

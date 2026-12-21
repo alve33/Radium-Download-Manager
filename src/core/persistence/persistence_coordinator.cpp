@@ -149,6 +149,7 @@ void DownloadController::LoadPersistedSettingsLocked() {
         m_settings.torrent_max_seed_ratio_x100 = static_cast<uint32_t>(std::clamp<int64_t>(val["torrentMaxSeedRatioX100"].as_int64(0), 0, 10000));
         m_settings.torrent_max_seed_minutes = static_cast<uint32_t>(std::clamp<int64_t>(val["torrentMaxSeedMinutes"].as_int64(0), 0, 525600));
         m_settings.torrent_sequential_default = val["torrentSequentialDefault"].as_bool(false);
+        m_settings.torrent_ip_blocklist_path = val["torrentIpBlocklistPath"].as_string("");
         {
             const std::string sb = val["sponsorblockMode"].as_string("off");
             m_settings.sponsorblock_mode = (sb == "off" || sb == "mark" || sb == "skip") ? sb : "off";

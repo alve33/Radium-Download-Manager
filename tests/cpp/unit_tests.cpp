@@ -12883,6 +12883,45 @@ int main(int argc, char** argv) {
         return ok;
     });
 
+    run(128, "TestTorrentT4IpBlocklistSettingRoundTrip", []() -> bool {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_t4_blocklist_suite128";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        const auto bl_file = tmp_dir / "peers.p2p";
+        {
+            std::ofstream ofs(bl_file);
+            ofs << "BadPeer:198.51.100.1-198.51.100.10\n";
+        }
+        bool ok = false;
+        {
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir / "downloads";
+            cfg.temp_root_dir = tmp_dir / "temp";
+            {
+                radium::DownloadController c1(cfg);
+                if (!c1.Initialize().ok()) { std::filesystem::remove_all(tmp_dir, ec); return false; }
+                auto s = c1.GetSettings();
+                s.torrent_ip_blocklist_path = bl_file.string();
+                c1.UpdateSettings(s);
+                c1.Shutdown();
+            }
+            radium::torrent::TorrentIpBlocklist::Global().Clear();
+            {
+                radium::DownloadController c2(cfg);
+                if (!c2.Initialize().ok()) { std::filesystem::remove_all(tmp_dir, ec); return false; }
+                const bool persisted = c2.GetSettings().torrent_ip_blocklist_path == bl_file.string();
+                const bool blocked = radium::torrent::TorrentIpBlocklist::Global().IsBlocked("198.51.100.5");
+                ok = persisted && blocked;
+                c2.Shutdown();
+            }
+        }
+        radium::torrent::TorrentIpBlocklist::Global().Clear();
+        std::filesystem::remove_all(tmp_dir, ec);
+        return ok;
+    });
+
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;
 }
