@@ -623,8 +623,35 @@ void AsyncPartWriter::WriterLoop() {
         if (inflight.empty()) {
             return true;
         }
-        std::unique_ptr<InFlightWrite> slot = std::move(inflight.front());
-        inflight.erase(inflight.begin());
+        // Out-of-order completion reaping: avoid head-of-line blocking behind a slow NTFS extent alloc.
+        size_t pick = 0;
+        if (inflight.size() > 1) {
+            bool found_ready = false;
+            for (size_t i = 0; i < inflight.size(); ++i) {
+                if (HasOverlappedIoCompleted(&inflight[i]->ov)) {
+                    pick = i;
+                    found_ready = true;
+                    break;
+                }
+            }
+            if (!found_ready) {
+                HANDLE wait_handles[kMaxInFlight]{};
+                DWORD wait_count = 0;
+                for (size_t i = 0; i < inflight.size() && i < kMaxInFlight; ++i) {
+                    if (inflight[i]->event) {
+                        wait_handles[wait_count++] = inflight[i]->event;
+                    }
+                }
+                if (wait_count == inflight.size()) {
+                    DWORD res = WaitForMultipleObjects(wait_count, wait_handles, FALSE, INFINITE);
+                    if (res >= WAIT_OBJECT_0 && res < WAIT_OBJECT_0 + wait_count) {
+                        pick = static_cast<size_t>(res - WAIT_OBJECT_0);
+                    }
+                }
+            }
+        }
+        std::unique_ptr<InFlightWrite> slot = std::move(inflight[pick]);
+        inflight.erase(inflight.begin() + static_cast<ptrdiff_t>(pick));
         HANDLE h = slot->handle ? slot->handle : (m_handle ? static_cast<HANDLE>(m_handle) : INVALID_HANDLE_VALUE);
         DWORD written = 0;
         bool ok = false;
