@@ -2732,8 +2732,11 @@ void DownloadController::StartDebridResolveJob(
     job.cancel_flag = cancel_ptr;
     job.done = done_ptr;
     job.thread = std::thread([this, state_ptr, cancel_ptr, done_ptr, task_id, raw_url, is_magnet, auto_start, prov]() {
+        const auto t_start = std::chrono::steady_clock::now();
         Result<std::string> resolved = core::DebridFeatureModule::ResolveWithState(
             state_ptr, raw_url, is_magnet, *cancel_ptr);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_start).count();
         {
             std::lock_guard<std::mutex> lk2(m_mutex);
             if (!m_stopping && !m_deleted_tasks.count(task_id) && !cancel_ptr->load()) {
@@ -2745,14 +2748,14 @@ void DownloadController::StartDebridResolveJob(
                         t.url = *resolved.value;
                         t.task_type = TaskType::kHttpFile;
                         t.state = auto_start ? TaskState::kQueued : TaskState::kPaused;
-                        t.status_detail = "Resolved via " + prov;
+                        t.status_detail = "Resolved via " + prov + " (" + std::to_string(elapsed_ms) + " ms)";
                         t.error_code.clear();
                         t.error_message.clear();
                     } else {
                         t.state = TaskState::kFailed;
                         t.error_code = resolved.error ? resolved.error->code : "ERR_DEBRID_RESOLVE";
                         t.error_message = resolved.error ? resolved.error->message : "Debrid resolution failed";
-                        t.status_detail = t.error_message;
+                        t.status_detail = prov + " failed (" + std::to_string(elapsed_ms) + " ms): " + t.error_message;
                     }
                     t.updated_at_ms = NowEpochMs();
                     (void)m_store.UpsertTask(t);

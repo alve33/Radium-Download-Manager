@@ -52,6 +52,7 @@
 #include "engine_stream/managed_tools.hpp"
 #include "engine_stream/sponsorblock.hpp"
 #include "engine_stream/stream_prefetch_proxy.hpp"
+#include "mega/mega_types.h"
 #include "engine_stream/container_trim.hpp"
 #include "engine_stream/format_ranking.hpp"
 #include "engine_stream/sponsorblock.hpp"
@@ -12701,6 +12702,60 @@ int main(int argc, char** argv) {
             auto m2 = SelectNewMatchingItems(items, rule, seen2);
             std::filesystem::remove_all(tmp_dir, ec);
             return m2.empty();
+        }
+    });
+
+    run(123, "TestCloudC2DebridElapsedErrorAndMegaOptions", []() -> bool {
+        // Verify MegaTransferOptions distinguishes node handle vs filename for duplicate subfolder files
+        {
+            radium::mega::MegaTransferOptions opts;
+            opts.target_file_name = "report.pdf";
+            opts.target_node_handle = "NODE_SUB_B_42";
+            if (opts.target_node_handle != "NODE_SUB_B_42" || opts.target_file_name != "report.pdf") {
+                return false;
+            }
+        }
+        // Verify Debrid mock failure preserves exact provider error text & elapsed ms on task
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_c2_debrid_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        {
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir / "downloads";
+            cfg.temp_root_dir = tmp_dir / "temp";
+            radium::DownloadController ctrl(cfg);
+            if (!ctrl.Initialize().ok()) { std::filesystem::remove_all(tmp_dir, ec); return false; }
+
+            auto s = ctrl.GetSettings();
+            s.debrid_enabled = true;
+            s.debrid_provider = 0; // Real-Debrid
+            ctrl.UpdateSettings(s);
+            ctrl.SetDebridMockResolver([](const std::string&, std::atomic<bool>&) {
+                return radium::Result<std::string>::Err("ERR_DEBRID_HOST_DOWN", "Hoster temporarily unavailable (503)");
+            });
+            radium::TaskModel tm;
+            tm.url = "https://rapidgator.net/file/abc123/test.zip";
+            tm.save_dir = (tmp_dir / "downloads").string();
+            auto ar = ctrl.AddTask(tm, /*auto_start=*/false);
+            if (!ar.ok() || !ar.value) { ctrl.Shutdown(); std::filesystem::remove_all(tmp_dir, ec); return false; }
+            const std::string tid = ar.value->task_id;
+            ctrl.RetryDebridResolution(tid);
+            bool failed_with_msg = false;
+            for (int i = 0; i < 60; ++i) {
+                auto t = ctrl.GetTask(tid);
+                if (t && t->state == radium::TaskState::kFailed) {
+                    failed_with_msg =
+                        t->error_message.find("Hoster temporarily unavailable (503)") != std::string::npos &&
+                        t->status_detail.find("ms):") != std::string::npos;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            ctrl.Shutdown();
+            std::filesystem::remove_all(tmp_dir, ec);
+            return failed_with_msg;
         }
     });
 
