@@ -12828,6 +12828,61 @@ int main(int argc, char** argv) {
         return s_wild > 0 && s_exact > s_wild;
     });
 
+    run(127, "TestAria2RpcServerAuthAndLiveNotifications", []() -> bool {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_aria2_rpc_suite127";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        bool ok = false;
+        {
+            radium::ControllerConfig cfg;
+            cfg.state_db_path = tmp_dir / "state.db";
+            cfg.default_download_dir = tmp_dir / "downloads";
+            cfg.temp_root_dir = tmp_dir / "temp";
+            radium::DownloadController ctrl(cfg);
+            if (!ctrl.Initialize().ok()) { std::filesystem::remove_all(tmp_dir, ec); return false; }
+
+            radium::remote::Aria2RpcServer rpc(ctrl, "s3cr3t-tok");
+
+            // 1. Unauthenticated / wrong-token call must be rejected
+            const std::string bad_auth = rpc.HandleJsonRpc(
+                R"({"jsonrpc":"2.0","id":"1","method":"aria2.getVersion","params":["token:wrong"]})");
+            const bool rejected = bad_auth.find("\"error\"") != std::string::npos;
+
+            // 2. Authenticated system.listNotifications returns all 6 lifecycle events
+            const std::string list_n = rpc.HandleJsonRpc(
+                R"({"jsonrpc":"2.0","id":"2","method":"system.listNotifications","params":["token:s3cr3t-tok"]})");
+            const bool has_events =
+                list_n.find("aria2.onDownloadStart") != std::string::npos &&
+                list_n.find("aria2.onDownloadComplete") != std::string::npos &&
+                list_n.find("aria2.onBtDownloadComplete") != std::string::npos;
+
+            // 3. Authenticated aria2.getNotifications diffs live controller tasks
+            radium::TaskModel tm;
+            tm.url = "https://example.test/archive.zip";
+            tm.save_dir = (tmp_dir / "downloads").string();
+            auto ar = ctrl.AddTask(tm, /*auto_start=*/false);
+            const std::string notes1 = rpc.HandleJsonRpc(
+                R"({"jsonrpc":"2.0","id":"3","method":"aria2.getNotifications","params":["token:s3cr3t-tok"]})");
+            const std::string notes2 = rpc.HandleJsonRpc(
+                R"({"jsonrpc":"2.0","id":"4","method":"aria2.getNotifications","params":["token:s3cr3t-tok"]})");
+            const bool diff_ok = ar.ok() && ar.value &&
+                notes1.find("result") != std::string::npos &&
+                notes2.find("\"result\":[]") != std::string::npos;
+
+            // 4. Authenticated aria2.getGlobalStat succeeds
+            const std::string stat = rpc.HandleJsonRpc(
+                R"({"jsonrpc":"2.0","id":"5","method":"aria2.getGlobalStat","params":["token:s3cr3t-tok"]})");
+            const bool stat_ok = stat.find("numActive") != std::string::npos &&
+                stat.find("numWaiting") != std::string::npos;
+
+            ok = rejected && has_events && diff_ok && stat_ok;
+            ctrl.Shutdown();
+        }
+        std::filesystem::remove_all(tmp_dir, ec);
+        return ok;
+    });
+
     std::cout << "\nC++20 Unit & Regression Test Summary: " << passed << " / " << total << " suites PASSED.\n";
     return (passed == total) ? 0 : 1;
 }
