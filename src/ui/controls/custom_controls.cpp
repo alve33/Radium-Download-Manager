@@ -231,13 +231,12 @@ LRESULT CALLBACK ModernComboSubclassProc(
             int w = rc.right - rc.left;
             int h = rc.bottom - rc.top;
             if (w > 0 && h > 0) {
-                HDC memDC = CreateCompatibleDC(hdc);
-                HBITMAP hBmp = CreateCompatibleBitmap(hdc, w, h);
-                HGDIOBJ oldBmp = SelectObject(memDC, hBmp);
+                win32::UniqueHDc memDC(CreateCompatibleDC(hdc));
+                win32::UniqueHBitmap hBmp(CreateCompatibleBitmap(hdc, w, h));
+                win32::UniqueSelectObject oldBmp(memDC.get(), hBmp.get());
 
-                HBRUSH hParentBr = CreateSolidBrush(data->parent_bg.ToWin32ColorRef());
-                FillRect(memDC, &rc, hParentBr);
-                DeleteObject(hParentBr);
+                win32::UniqueHBrush hParentBr(CreateSolidBrush(data->parent_bg.ToWin32ColorRef()));
+                FillRect(memDC.get(), &rc, hParentBr.get());
 
                 bool is_enabled = IsWindowEnabled(hWnd) != FALSE;
                 ColorRgba fill_rgba = data->palette.surface_elevated;
@@ -247,7 +246,7 @@ LRESULT CALLBACK ModernComboSubclassProc(
                                                             : data->palette.border_subtle));
 
                 {
-                    Gdiplus::Graphics g(memDC);
+                    Gdiplus::Graphics g(memDC.get());
                     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
                     float r = static_cast<float>(std::max(2, data->radius));
                     float inset = 1.0f;
@@ -298,23 +297,19 @@ LRESULT CALLBACK ModernComboSubclassProc(
                         text.resize(wcslen(text.c_str()));
 
                         HFONT hFont = reinterpret_cast<HFONT>(SendMessageW(hWnd, WM_GETFONT, 0, 0));
-                        HGDIOBJ oldFont = hFont ? SelectObject(memDC, hFont) : nullptr;
-                        SetBkMode(memDC, TRANSPARENT);
-                        SetTextColor(memDC, (is_enabled ? data->palette.text_primary : data->palette.text_muted).ToWin32ColorRef());
+                        win32::UniqueSelectObject oldFont(memDC.get(), hFont);
+                        SetBkMode(memDC.get(), TRANSPARENT);
+                        SetTextColor(memDC.get(), (is_enabled ? data->palette.text_primary : data->palette.text_muted).ToWin32ColorRef());
                         RECT text_rc{
                             DesignSystem::ScaleForDpi(10, data->dpi), 0,
                             std::max(DesignSystem::ScaleForDpi(12, data->dpi), w - DesignSystem::ScaleForDpi(26, data->dpi)), h
                         };
-                        DrawTextW(memDC, text.c_str(), -1, &text_rc,
+                        DrawTextW(memDC.get(), text.c_str(), -1, &text_rc,
                                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                        if (oldFont) SelectObject(memDC, oldFont);
                     }
                 }
 
-                BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
-                SelectObject(memDC, oldBmp);
-                DeleteObject(hBmp);
-                DeleteDC(memDC);
+                BitBlt(hdc, 0, 0, w, h, memDC.get(), 0, 0, SRCCOPY);
             }
             EndPaint(hWnd, &ps);
             return 0;
@@ -390,13 +385,12 @@ LRESULT CALLBACK ModernCheckBoxSubclassProc(
             int w = rc.right - rc.left;
             int h = rc.bottom - rc.top;
             if (w > 0 && h > 0) {
-                HDC memDC = CreateCompatibleDC(hdc);
-                HBITMAP hBmp = CreateCompatibleBitmap(hdc, w, h);
-                HGDIOBJ oldBmp = SelectObject(memDC, hBmp);
+                win32::UniqueHDc memDC(CreateCompatibleDC(hdc));
+                win32::UniqueHBitmap hBmp(CreateCompatibleBitmap(hdc, w, h));
+                win32::UniqueSelectObject oldBmp(memDC.get(), hBmp.get());
 
-                HBRUSH hParentBr = CreateSolidBrush(data->parent_bg.ToWin32ColorRef());
-                FillRect(memDC, &rc, hParentBr);
-                DeleteObject(hParentBr);
+                win32::UniqueHBrush hParentBr(CreateSolidBrush(data->parent_bg.ToWin32ColorRef()));
+                FillRect(memDC.get(), &rc, hParentBr.get());
 
                 bool checked = (SendMessageW(hWnd, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 bool is_enabled = IsWindowEnabled(hWnd) != FALSE;
@@ -408,7 +402,7 @@ LRESULT CALLBACK ModernCheckBoxSubclassProc(
                 float br = static_cast<float>(DesignSystem::ScaleForDpi(4, data->dpi));
 
                 {
-                    Gdiplus::Graphics g(memDC);
+                    Gdiplus::Graphics g(memDC.get());
                     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
 
                     Gdiplus::GraphicsPath path;
@@ -454,20 +448,16 @@ LRESULT CALLBACK ModernCheckBoxSubclassProc(
                 int tlen = GetWindowTextW(hWnd, buf, 255);
                 if (tlen > 0) {
                     HFONT hFont = reinterpret_cast<HFONT>(SendMessageW(hWnd, WM_GETFONT, 0, 0));
-                    HGDIOBJ oldFont = hFont ? SelectObject(memDC, hFont) : nullptr;
-                    SetBkMode(memDC, TRANSPARENT);
-                    SetTextColor(memDC, (is_enabled ? data->palette.text_primary : data->palette.text_muted).ToWin32ColorRef());
+                    win32::UniqueSelectObject oldFont(memDC.get(), hFont);
+                    SetBkMode(memDC.get(), TRANSPARENT);
+                    SetTextColor(memDC.get(), (is_enabled ? data->palette.text_primary : data->palette.text_muted).ToWin32ColorRef());
                     RECT text_rc{
                         static_cast<LONG>(bx + bw) + DesignSystem::ScaleForDpi(8, data->dpi), 0, w, h
                     };
-                    DrawTextW(memDC, buf, tlen, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                    if (oldFont) SelectObject(memDC, oldFont);
+                    DrawTextW(memDC.get(), buf, tlen, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 }
 
-                BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
-                SelectObject(memDC, oldBmp);
-                DeleteObject(hBmp);
-                DeleteDC(memDC);
+                BitBlt(hdc, 0, 0, w, h, memDC.get(), 0, 0, SRCCOPY);
             }
             EndPaint(hWnd, &ps);
             return 0;
@@ -623,9 +613,9 @@ void DrawGlassPanelGdi(HDC hdc, const RECT& rc, int radius, ColorRgba fill, Colo
     int w = rc.right - rc.left;
     int h = rc.bottom - rc.top;
 
-    HRGN hRgn = (radius > 0) ? CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, radius, radius) : nullptr;
+    win32::UniqueRegion hRgn((radius > 0) ? CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, radius, radius) : nullptr);
     if (hRgn) {
-        SelectClipRgn(hdc, hRgn);
+        SelectClipRgn(hdc, hRgn.get());
     }
 
     auto& cache = GdiPrimitiveCache::Instance();
@@ -663,7 +653,6 @@ void DrawGlassPanelGdi(HDC hdc, const RECT& rc, int radius, ColorRgba fill, Colo
 
     if (hRgn) {
         SelectClipRgn(hdc, nullptr);
-        DeleteObject(hRgn);
     }
 
     if (border_w > 0) {

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Radium Download Manager — Browser Extension Setup & Folder Instructions Dialogs (Win32)
 #include "ui/extension_setup_dialog.hpp"
+#include "ui/application/ui_task_runner.hpp"
 
 #include "common/path_sanitizer.hpp"
+#include "common/win32_raii.hpp"
 #include "common/version.hpp"
 #include "ui/design/win32_theme_helpers.hpp"
 
@@ -68,20 +70,15 @@ void DrawOwnerButton(const DRAWITEMSTRUCT* dis, const ThemePalette& pal, bool is
         border = pal.border_focus;
     }
 
-    HBRUSH hBgFill = CreateSolidBrush(pal.app_background.ToWin32ColorRef());
-    FillRect(hdc, &rc, hBgFill);
-    DeleteObject(hBgFill);
+    win32::UniqueHBrush hBgFill(CreateSolidBrush(pal.app_background.ToWin32ColorRef()));
+    FillRect(hdc, &rc, hBgFill.get());
 
-    HBRUSH hBrush = CreateSolidBrush(bg.ToWin32ColorRef());
-    HPEN hPen = CreatePen(PS_SOLID, 1, border.ToWin32ColorRef());
-    HGDIOBJ oldB = SelectObject(hdc, hBrush);
-    HGDIOBJ oldP = SelectObject(hdc, hPen);
+    win32::UniqueHBrush hBrush(CreateSolidBrush(bg.ToWin32ColorRef()));
+    win32::UniqueHPen hPen(CreatePen(PS_SOLID, 1, border.ToWin32ColorRef()));
+    win32::UniqueSelectObject oldB(hdc, hBrush.get());
+    win32::UniqueSelectObject oldP(hdc, hPen.get());
     int r = DesignSystem::ScaleForDpi(6, dpi);
     RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, r, r);
-    SelectObject(hdc, oldB);
-    SelectObject(hdc, oldP);
-    DeleteObject(hBrush);
-    DeleteObject(hPen);
 
     wchar_t text[128]{};
     GetWindowTextW(dis->hwndItem, text, 128);
@@ -117,13 +114,14 @@ struct SetupDialogContext {
     HWND hFolderEdit{nullptr};
     HWND hBrowseBtn{nullptr};
     HWND hAvCheck{nullptr};
-    HFONT hFontTitle{nullptr};
-    HFONT hFontBody{nullptr};
-    HFONT hFontBold{nullptr};
-    HFONT hFontCaption{nullptr};
-    HBRUSH hBgBrush{nullptr};
+    win32::UniqueHFont hFontTitle;
+    win32::UniqueHFont hFontBody;
+    win32::UniqueHFont hFontBold;
+    win32::UniqueHFont hFontCaption;
+    win32::UniqueHBrush hBgBrush;
     UINT dpi{96};
     std::shared_ptr<std::atomic<bool>> alive_flag;
+    UiTaskRunner worker_runner{1};
 };
 
 void StartDownloadWorker(HWND hwnd, SetupDialogContext* ctx) {
@@ -145,22 +143,23 @@ void StartDownloadWorker(HWND hwnd, SetupDialogContext* ctx) {
         ctx->controller->GetConfig().state_db_path.parent_path();
     auto alive = ctx->alive_flag;
 
-    std::thread([hwnd, app_data_dir, alive]() {
+    ctx->worker_runner.Post([hwnd, app_data_dir, alive]() {
+        if (!alive || !alive->load(std::memory_order_acquire)) return;
         auto res = radium::core::ExtensionInstaller::DownloadAndInstall(
             app_data_dir,
             [hwnd, alive](int pct, const std::string& msg) {
-                if (!alive->load()) return;
+                if (!alive || !alive->load(std::memory_order_acquire)) return;
                 auto* p = new ExtProgressPayload{pct, msg};
                 if (!IsWindow(hwnd) || !PostMessageW(hwnd, WM_EXT_PROGRESS, 0, reinterpret_cast<LPARAM>(p))) {
                     delete p;
                 }
             });
-        if (!alive->load()) return;
+        if (!alive || !alive->load(std::memory_order_acquire)) return;
         auto* done = new ExtDonePayload{std::move(res)};
         if (!IsWindow(hwnd) || !PostMessageW(hwnd, WM_EXT_DONE, 0, reinterpret_cast<LPARAM>(done))) {
             delete done;
         }
-    }).detach();
+    });
 }
 
 LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -173,11 +172,11 @@ LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
             ctx->dpi = GetDpiForWindow(hwnd);
             if (ctx->dpi == 0) ctx->dpi = 96;
-            ctx->hFontTitle = CreateUiFont(DesignSystem::ScaleForDpi(18, ctx->dpi), FW_SEMIBOLD);
-            ctx->hFontBody = CreateUiFont(DesignSystem::ScaleForDpi(14, ctx->dpi), FW_NORMAL);
-            ctx->hFontBold = CreateUiFont(DesignSystem::ScaleForDpi(13, ctx->dpi), FW_SEMIBOLD);
-            ctx->hFontCaption = CreateUiFont(DesignSystem::ScaleForDpi(12, ctx->dpi), FW_NORMAL);
-            ctx->hBgBrush = CreateSolidBrush(ctx->palette.app_background.ToWin32ColorRef());
+            ctx->hFontTitle.reset(CreateUiFont(DesignSystem::ScaleForDpi(18, ctx->dpi), FW_SEMIBOLD));
+            ctx->hFontBody.reset(CreateUiFont(DesignSystem::ScaleForDpi(14, ctx->dpi), FW_NORMAL));
+            ctx->hFontBold.reset(CreateUiFont(DesignSystem::ScaleForDpi(13, ctx->dpi), FW_SEMIBOLD));
+            ctx->hFontCaption.reset(CreateUiFont(DesignSystem::ScaleForDpi(12, ctx->dpi), FW_NORMAL));
+            ctx->hBgBrush.reset(CreateSolidBrush(ctx->palette.app_background.ToWin32ColorRef()));
 
             RECT rc{};
             GetClientRect(hwnd, &rc);
@@ -203,7 +202,7 @@ LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 rc.right - pad - btn_w1, btn_y, btn_w1, btn_h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EXT_PRIMARY_BTN)),
                 GetModuleHandleW(nullptr), nullptr);
-            SendMessageW(ctx->hPrimaryBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold), TRUE);
+            SendMessageW(ctx->hPrimaryBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold.get()), TRUE);
 
             ctx->hLaterBtn = CreateWindowExW(
                 0, L"BUTTON", ctx->is_first_launch ? L"Skip for Now" : L"Cancel",
@@ -211,7 +210,7 @@ LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 rc.right - pad - btn_w1 - gap - btn_w2, btn_y, btn_w2, btn_h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EXT_LATER_BTN)),
                 GetModuleHandleW(nullptr), nullptr);
-            SendMessageW(ctx->hLaterBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold), TRUE);
+            SendMessageW(ctx->hLaterBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold.get()), TRUE);
 
             if (ctx->is_first_launch && ctx->controller) {
                 const auto s = ctx->controller->GetSettings();
@@ -227,7 +226,7 @@ LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     pad, row_y, rc.right - 2 * pad - browse_w - gap, edit_h,
                     hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_OOBE_FOLDER_EDIT)),
                     GetModuleHandleW(nullptr), nullptr);
-                SendMessageW(ctx->hFolderEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+                SendMessageW(ctx->hFolderEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
 
                 ctx->hBrowseBtn = CreateWindowExW(
                     0, L"BUTTON", L"Browse...",
@@ -235,7 +234,7 @@ LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     rc.right - pad - browse_w, row_y, browse_w, edit_h,
                     hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_OOBE_BROWSE_BTN)),
                     GetModuleHandleW(nullptr), nullptr);
-                SendMessageW(ctx->hBrowseBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold), TRUE);
+                SendMessageW(ctx->hBrowseBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold.get()), TRUE);
 
                 ctx->hAvCheck = CreateWindowExW(
                     0, L"BUTTON", L"Strict Windows Defender antivirus scan on download completion",
@@ -244,7 +243,7 @@ LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     rc.right - 2 * pad, DesignSystem::ScaleForDpi(24, ctx->dpi),
                     hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_OOBE_AV_CHECK)),
                     GetModuleHandleW(nullptr), nullptr);
-                SendMessageW(ctx->hAvCheck, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+                SendMessageW(ctx->hAvCheck, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
                 SendMessageW(ctx->hAvCheck, BM_SETCHECK, s.av_strict_mode ? BST_CHECKED : BST_UNCHECKED, 0);
             }
 
@@ -260,13 +259,13 @@ LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             HDC hdc = BeginPaint(hwnd, &ps);
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            FillRect(hdc, &rc, ctx->hBgBrush);
+            FillRect(hdc, &rc, ctx->hBgBrush.get());
 
             SetBkMode(hdc, TRANSPARENT);
             int pad = DesignSystem::ScaleForDpi(24, ctx->dpi);
             int y = pad;
 
-            SelectObject(hdc, ctx->hFontTitle);
+            SelectObject(hdc, ctx->hFontTitle.get());
             SetTextColor(hdc, ctx->palette.text_primary.ToWin32ColorRef());
             RECT title_rc{pad, y, rc.right - pad, y + DesignSystem::ScaleForDpi(30, ctx->dpi)};
             DrawTextW(hdc,
@@ -274,7 +273,7 @@ LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 -1, &title_rc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             y += DesignSystem::ScaleForDpi(38, ctx->dpi);
 
-            SelectObject(hdc, ctx->hFontBody);
+            SelectObject(hdc, ctx->hFontBody.get());
             SetTextColor(hdc, ctx->palette.text_secondary.ToWin32ColorRef());
             RECT body_rc{pad, y, rc.right - pad, y + DesignSystem::ScaleForDpi(48, ctx->dpi)};
             DrawTextW(hdc,
@@ -284,7 +283,7 @@ LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 -1, &body_rc, DT_LEFT | DT_WORDBREAK);
             y += DesignSystem::ScaleForDpi(52, ctx->dpi);
 
-            SelectObject(hdc, ctx->hFontCaption);
+            SelectObject(hdc, ctx->hFontCaption.get());
             SetTextColor(hdc, ctx->palette.text_muted.ToWin32ColorRef());
             RECT note_rc{pad, y, rc.right - pad, y + DesignSystem::ScaleForDpi(36, ctx->dpi)};
             DrawTextW(hdc,
@@ -293,13 +292,13 @@ LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             y += DesignSystem::ScaleForDpi(42, ctx->dpi);
 
             if (!ctx->status_text.empty() && !ctx->has_error) {
-                SelectObject(hdc, ctx->hFontCaption);
+                SelectObject(hdc, ctx->hFontCaption.get());
                 SetTextColor(hdc, ctx->palette.text_secondary.ToWin32ColorRef());
                 RECT st_rc{pad, y, rc.right - pad, y + DesignSystem::ScaleForDpi(24, ctx->dpi)};
                 DrawTextW(hdc, ctx->status_text.c_str(), -1, &st_rc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
             if (ctx->has_error && !ctx->error_text.empty()) {
-                SelectObject(hdc, ctx->hFontCaption);
+                SelectObject(hdc, ctx->hFontCaption.get());
                 SetTextColor(hdc, ctx->palette.status_danger.ToWin32ColorRef());
                 RECT err_rc{pad, y, rc.right - pad, y + DesignSystem::ScaleForDpi(42, ctx->dpi)};
                 DrawTextW(hdc, ctx->error_text.c_str(), -1, &err_rc, DT_LEFT | DT_WORDBREAK);
@@ -412,12 +411,13 @@ LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             return 0;
         case WM_DESTROY:
             if (ctx) {
-                if (ctx->alive_flag) ctx->alive_flag->store(false);
-                if (ctx->hFontTitle) DeleteObject(ctx->hFontTitle);
-                if (ctx->hFontBody) DeleteObject(ctx->hFontBody);
-                if (ctx->hFontBold) DeleteObject(ctx->hFontBold);
-                if (ctx->hFontCaption) DeleteObject(ctx->hFontCaption);
-                if (ctx->hBgBrush) DeleteObject(ctx->hBgBrush);
+                if (ctx->alive_flag) ctx->alive_flag->store(false, std::memory_order_release);
+                ctx->worker_runner.RequestStopAndJoin();
+                ctx->hFontTitle.reset();
+                ctx->hFontBody.reset();
+                ctx->hFontBold.reset();
+                ctx->hFontCaption.reset();
+                ctx->hBgBrush.reset();
             }
             return 0;
     }
@@ -436,12 +436,12 @@ struct InstalledDialogContext {
     HWND hOpenBtn{nullptr};
     HWND hCopyBtn{nullptr};
     HWND hDoneBtn{nullptr};
-    HFONT hFontTitle{nullptr};
-    HFONT hFontBody{nullptr};
-    HFONT hFontBold{nullptr};
-    HFONT hFontCaption{nullptr};
-    HBRUSH hBgBrush{nullptr};
-    HBRUSH hSurfaceBrush{nullptr};
+    win32::UniqueHFont hFontTitle;
+    win32::UniqueHFont hFontBody;
+    win32::UniqueHFont hFontBold;
+    win32::UniqueHFont hFontCaption;
+    win32::UniqueHBrush hBgBrush;
+    win32::UniqueHBrush hSurfaceBrush;
     UINT dpi{96};
 };
 
@@ -473,12 +473,12 @@ LRESULT CALLBACK InstalledDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
             ctx->dpi = GetDpiForWindow(hwnd);
             if (ctx->dpi == 0) ctx->dpi = 96;
-            ctx->hFontTitle = CreateUiFont(DesignSystem::ScaleForDpi(18, ctx->dpi), FW_SEMIBOLD);
-            ctx->hFontBody = CreateUiFont(DesignSystem::ScaleForDpi(13, ctx->dpi), FW_NORMAL);
-            ctx->hFontBold = CreateUiFont(DesignSystem::ScaleForDpi(13, ctx->dpi), FW_SEMIBOLD);
-            ctx->hFontCaption = CreateUiFont(DesignSystem::ScaleForDpi(12, ctx->dpi), FW_NORMAL);
-            ctx->hBgBrush = CreateSolidBrush(ctx->palette.app_background.ToWin32ColorRef());
-            ctx->hSurfaceBrush = CreateSolidBrush(ctx->palette.surface_elevated.ToWin32ColorRef());
+            ctx->hFontTitle.reset(CreateUiFont(DesignSystem::ScaleForDpi(18, ctx->dpi), FW_SEMIBOLD));
+            ctx->hFontBody.reset(CreateUiFont(DesignSystem::ScaleForDpi(13, ctx->dpi), FW_NORMAL));
+            ctx->hFontBold.reset(CreateUiFont(DesignSystem::ScaleForDpi(13, ctx->dpi), FW_SEMIBOLD));
+            ctx->hFontCaption.reset(CreateUiFont(DesignSystem::ScaleForDpi(12, ctx->dpi), FW_NORMAL));
+            ctx->hBgBrush.reset(CreateSolidBrush(ctx->palette.app_background.ToWin32ColorRef()));
+            ctx->hSurfaceBrush.reset(CreateSolidBrush(ctx->palette.surface_elevated.ToWin32ColorRef()));
 
             RECT rc{};
             GetClientRect(hwnd, &rc);
@@ -492,7 +492,7 @@ LRESULT CALLBACK InstalledDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 pad, edit_y, rc.right - 2 * pad, edit_h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_INST_PATH_EDIT)),
                 GetModuleHandleW(nullptr), nullptr);
-            SendMessageW(ctx->hPathEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hPathEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
 
             int row_btn_y = edit_y + edit_h + DesignSystem::ScaleForDpi(10, ctx->dpi);
             int btn_h = DesignSystem::ScaleForDpi(32, ctx->dpi);
@@ -506,7 +506,7 @@ LRESULT CALLBACK InstalledDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 pad, row_btn_y, open_w, btn_h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_INST_OPEN_BTN)),
                 GetModuleHandleW(nullptr), nullptr);
-            SendMessageW(ctx->hOpenBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold), TRUE);
+            SendMessageW(ctx->hOpenBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold.get()), TRUE);
 
             ctx->hCopyBtn = CreateWindowExW(
                 0, L"BUTTON", L"Copy Path",
@@ -514,7 +514,7 @@ LRESULT CALLBACK InstalledDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 pad + open_w + gap, row_btn_y, copy_w, btn_h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_INST_COPY_BTN)),
                 GetModuleHandleW(nullptr), nullptr);
-            SendMessageW(ctx->hCopyBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold), TRUE);
+            SendMessageW(ctx->hCopyBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold.get()), TRUE);
 
             int done_w = DesignSystem::ScaleForDpi(104, ctx->dpi);
             int done_y = rc.bottom - pad - btn_h;
@@ -524,7 +524,7 @@ LRESULT CALLBACK InstalledDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 rc.right - pad - done_w, done_y, done_w, btn_h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_INST_DONE_BTN)),
                 GetModuleHandleW(nullptr), nullptr);
-            SendMessageW(ctx->hDoneBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold), TRUE);
+            SendMessageW(ctx->hDoneBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold.get()), TRUE);
             return 0;
         }
         case WM_ERASEBKGND:
@@ -534,27 +534,27 @@ LRESULT CALLBACK InstalledDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             HDC hdc = reinterpret_cast<HDC>(wParam);
             SetTextColor(hdc, ctx->palette.text_primary.ToWin32ColorRef());
             SetBkColor(hdc, ctx->palette.surface_elevated.ToWin32ColorRef());
-            return reinterpret_cast<LRESULT>(ctx->hSurfaceBrush);
+            return reinterpret_cast<LRESULT>(ctx->hSurfaceBrush.get());
         }
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            FillRect(hdc, &rc, ctx->hBgBrush);
+            FillRect(hdc, &rc, ctx->hBgBrush.get());
 
             SetBkMode(hdc, TRANSPARENT);
             int pad = DesignSystem::ScaleForDpi(24, ctx->dpi);
             int y = pad;
 
-            SelectObject(hdc, ctx->hFontTitle);
+            SelectObject(hdc, ctx->hFontTitle.get());
             SetTextColor(hdc, ctx->palette.text_primary.ToWin32ColorRef());
             std::wstring title = L"Browser Extension Downloaded (v" + ctx->version_w + L")";
             RECT title_rc{pad, y, rc.right - pad, y + DesignSystem::ScaleForDpi(28, ctx->dpi)};
             DrawTextW(hdc, title.c_str(), -1, &title_rc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             y += DesignSystem::ScaleForDpi(34, ctx->dpi);
 
-            SelectObject(hdc, ctx->hFontBody);
+            SelectObject(hdc, ctx->hFontBody.get());
             SetTextColor(hdc, ctx->palette.text_secondary.ToWin32ColorRef());
             RECT sub_rc{pad, y, rc.right - pad, y + DesignSystem::ScaleForDpi(36, ctx->dpi)};
             DrawTextW(hdc,
@@ -562,7 +562,7 @@ LRESULT CALLBACK InstalledDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 -1, &sub_rc, DT_LEFT | DT_WORDBREAK);
 
             if (!ctx->feedback_text.empty()) {
-                SelectObject(hdc, ctx->hFontCaption);
+                SelectObject(hdc, ctx->hFontCaption.get());
                 SetTextColor(hdc, ctx->palette.accent_primary.ToWin32ColorRef());
                 RECT fb_rc{pad + DesignSystem::ScaleForDpi(264, ctx->dpi),
                            DesignSystem::ScaleForDpi(164, ctx->dpi),
@@ -572,13 +572,13 @@ LRESULT CALLBACK InstalledDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             }
 
             int inst_y = DesignSystem::ScaleForDpi(204, ctx->dpi);
-            SelectObject(hdc, ctx->hFontBold);
+            SelectObject(hdc, ctx->hFontBold.get());
             SetTextColor(hdc, ctx->palette.text_primary.ToWin32ColorRef());
             RECT hdr_rc{pad, inst_y, rc.right - pad, inst_y + DesignSystem::ScaleForDpi(22, ctx->dpi)};
             DrawTextW(hdc, L"How to install in your browser:", -1, &hdr_rc, DT_LEFT | DT_SINGLELINE);
             inst_y += DesignSystem::ScaleForDpi(26, ctx->dpi);
 
-            SelectObject(hdc, ctx->hFontCaption);
+            SelectObject(hdc, ctx->hFontCaption.get());
             SetTextColor(hdc, ctx->palette.text_secondary.ToWin32ColorRef());
             RECT steps_rc{pad, inst_y, rc.right - pad, inst_y + DesignSystem::ScaleForDpi(118, ctx->dpi)};
             DrawTextW(hdc,
@@ -591,7 +591,7 @@ LRESULT CALLBACK InstalledDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 -1, &steps_rc, DT_LEFT | DT_WORDBREAK);
 
             int nmh_y = inst_y + DesignSystem::ScaleForDpi(126, ctx->dpi);
-            SelectObject(hdc, ctx->hFontCaption);
+            SelectObject(hdc, ctx->hFontCaption.get());
             SetTextColor(hdc, ctx->nmh_ok
                 ? ctx->palette.text_secondary.ToWin32ColorRef()
                 : ctx->palette.status_warning.ToWin32ColorRef());
@@ -632,12 +632,12 @@ LRESULT CALLBACK InstalledDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             return 0;
         case WM_DESTROY:
             if (ctx) {
-                if (ctx->hFontTitle) DeleteObject(ctx->hFontTitle);
-                if (ctx->hFontBody) DeleteObject(ctx->hFontBody);
-                if (ctx->hFontBold) DeleteObject(ctx->hFontBold);
-                if (ctx->hFontCaption) DeleteObject(ctx->hFontCaption);
-                if (ctx->hBgBrush) DeleteObject(ctx->hBgBrush);
-                if (ctx->hSurfaceBrush) DeleteObject(ctx->hSurfaceBrush);
+                ctx->hFontTitle.reset();
+                ctx->hFontBody.reset();
+                ctx->hFontBold.reset();
+                ctx->hFontCaption.reset();
+                ctx->hBgBrush.reset();
+                ctx->hSurfaceBrush.reset();
             }
             return 0;
     }

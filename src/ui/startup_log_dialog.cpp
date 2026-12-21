@@ -2,6 +2,7 @@
 // Radium Download Manager — Admin-Only Download Startup Log Dialog Implementation
 #include "ui/startup_log_dialog.hpp"
 #include "common/startup_diagnostic.hpp"
+#include "common/win32_raii.hpp"
 #include "security/admin_check.hpp"
 #include "ui/design_system.hpp"
 #include <algorithm>
@@ -45,11 +46,11 @@ struct StartupLogDialogContext {
     HWND hExportCsvBtn{nullptr};
     HWND hCloseBtn{nullptr};
 
-    HFONT hFontHeading{nullptr};
-    HFONT hFontBody{nullptr};
-    HFONT hFontMono{nullptr};
-    HBRUSH hBgBrush{nullptr};
-    HBRUSH hHeaderBrush{nullptr};
+    win32::UniqueHFont hFontHeading;
+    win32::UniqueHFont hFontBody;
+    win32::UniqueHFont hFontMono;
+    win32::UniqueHBrush hBgBrush;
+    win32::UniqueHBrush hHeaderBrush;
 
     uint32_t dpi{96};
     DownloadController* controller{nullptr};
@@ -178,18 +179,18 @@ LRESULT CALLBACK StartupLogDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             ctx->dpi = GetDpiForWindow(hwnd);
             if (ctx->dpi == 0) ctx->dpi = 96;
 
-            ctx->hFontHeading = CreateFontW(-DesignSystem::ScaleForDpi(16, ctx->dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            ctx->hFontHeading.reset(CreateFontW(-DesignSystem::ScaleForDpi(16, ctx->dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            ctx->hFontBody = CreateFontW(-DesignSystem::ScaleForDpi(13, ctx->dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+            ctx->hFontBody.reset(CreateFontW(-DesignSystem::ScaleForDpi(13, ctx->dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            ctx->hFontMono = CreateFontW(-DesignSystem::ScaleForDpi(12, ctx->dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+            ctx->hFontMono.reset(CreateFontW(-DesignSystem::ScaleForDpi(12, ctx->dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                FIXED_PITCH | FF_MODERN, L"Consolas");
+                FIXED_PITCH | FF_MODERN, L"Consolas"));
 
-            ctx->hBgBrush = CreateSolidBrush(ctx->palette.app_background.ToWin32ColorRef());
-            ctx->hHeaderBrush = CreateSolidBrush(ctx->palette.surface_primary.ToWin32ColorRef());
+            ctx->hBgBrush.reset(CreateSolidBrush(ctx->palette.app_background.ToWin32ColorRef()));
+            ctx->hHeaderBrush.reset(CreateSolidBrush(ctx->palette.surface_primary.ToWin32ColorRef()));
 
             HINSTANCE hInst = GetModuleHandleW(nullptr);
             int margin = DesignSystem::ScaleForDpi(16, ctx->dpi);
@@ -212,7 +213,7 @@ LRESULT CALLBACK StartupLogDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDlgStartupReportList)), hInst, nullptr);
 
             ListView_SetExtendedListViewStyle(ctx->hReportList, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
-            SendMessageW(ctx->hReportList, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hReportList, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             ListView_SetBkColor(ctx->hReportList, ctx->palette.surface_elevated.ToWin32ColorRef());
             ListView_SetTextBkColor(ctx->hReportList, ctx->palette.surface_elevated.ToWin32ColorRef());
             ListView_SetTextColor(ctx->hReportList, ctx->palette.text_primary.ToWin32ColorRef());
@@ -250,7 +251,7 @@ LRESULT CALLBACK StartupLogDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDlgStartupEventList)), hInst, nullptr);
 
             ListView_SetExtendedListViewStyle(ctx->hEventList, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
-            SendMessageW(ctx->hEventList, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontMono), TRUE);
+            SendMessageW(ctx->hEventList, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontMono.get()), TRUE);
             ListView_SetBkColor(ctx->hEventList, ctx->palette.surface_elevated.ToWin32ColorRef());
             ListView_SetTextBkColor(ctx->hEventList, ctx->palette.surface_elevated.ToWin32ColorRef());
             ListView_SetTextColor(ctx->hEventList, ctx->palette.text_primary.ToWin32ColorRef());
@@ -295,11 +296,11 @@ LRESULT CALLBACK StartupLogDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 client_rc.right - margin - btn_w, btn_y, btn_w, btn_h, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDlgStartupCloseBtn)), hInst, nullptr);
 
-            SendMessageW(ctx->hRefreshBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
-            SendMessageW(ctx->hClearBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
-            SendMessageW(ctx->hExportJsonBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
-            SendMessageW(ctx->hExportCsvBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
-            SendMessageW(ctx->hCloseBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hRefreshBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
+            SendMessageW(ctx->hClearBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
+            SendMessageW(ctx->hExportJsonBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
+            SendMessageW(ctx->hExportCsvBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
+            SendMessageW(ctx->hCloseBtn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
 
             ctx->RefreshReports();
             return 0;
@@ -381,16 +382,16 @@ LRESULT CALLBACK StartupLogDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             HDC hdc = BeginPaint(hwnd, &ps);
             RECT client_rc;
             GetClientRect(hwnd, &client_rc);
-            FillRect(hdc, &client_rc, ctx->hBgBrush);
+            FillRect(hdc, &client_rc, ctx->hBgBrush.get());
 
             // Title Banner
             RECT header_rc = client_rc;
             header_rc.bottom = DesignSystem::ScaleForDpi(42, ctx->dpi);
-            FillRect(hdc, &header_rc, ctx->hHeaderBrush);
+            FillRect(hdc, &header_rc, ctx->hHeaderBrush.get());
 
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, ctx->palette.text_primary.ToWin32ColorRef());
-            SelectObject(hdc, ctx->hFontHeading);
+            SelectObject(hdc, ctx->hFontHeading.get());
 
             RECT title_rc = header_rc;
             title_rc.left += DesignSystem::ScaleForDpi(16, ctx->dpi);
@@ -401,7 +402,7 @@ LRESULT CALLBACK StartupLogDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             RECT badge_rc = header_rc;
             badge_rc.right -= DesignSystem::ScaleForDpi(16, ctx->dpi);
             SetTextColor(hdc, RGB(0x56, 0xC4, 0x82)); // Accent green
-            SelectObject(hdc, ctx->hFontBody);
+            SelectObject(hdc, ctx->hFontBody.get());
             DrawTextW(hdc, L"✓ Admin Access Verified", -1, &badge_rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
             EndPaint(hwnd, &ps);
@@ -409,11 +410,11 @@ LRESULT CALLBACK StartupLogDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         }
 
         case WM_DESTROY: {
-            if (ctx->hFontHeading) DeleteObject(ctx->hFontHeading);
-            if (ctx->hFontBody) DeleteObject(ctx->hFontBody);
-            if (ctx->hFontMono) DeleteObject(ctx->hFontMono);
-            if (ctx->hBgBrush) DeleteObject(ctx->hBgBrush);
-            if (ctx->hHeaderBrush) DeleteObject(ctx->hHeaderBrush);
+            ctx->hFontHeading.reset();
+            ctx->hFontBody.reset();
+            ctx->hFontMono.reset();
+            ctx->hBgBrush.reset();
+            ctx->hHeaderBrush.reset();
             return 0;
         }
     }

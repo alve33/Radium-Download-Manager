@@ -49,6 +49,7 @@
 
 #include "ui/dialogs/new_download_dialog.hpp"
 #include "ui/dialogs/add_torrent_dialog.hpp"
+#include "ui/application/ui_task_runner.hpp"
 #include "ui/application/win32_window_context.hpp"
 #include "ui/controls/custom_controls.hpp"
 #include "ui/rendering/icon_renderer.hpp"
@@ -88,12 +89,12 @@ struct NewDownloadDialogContext {
     HWND hScheduleTimeEdit{nullptr};
     HWND hDownloadBtn{nullptr};
     HWND hCancelBtn{nullptr};
-    HFONT hFontBody{nullptr};
-    HFONT hFontBold{nullptr};
-    HFONT hFontTitle{nullptr};
-    HFONT hFontSmall{nullptr};
-    HBRUSH hBgBrush{nullptr};
-    HBRUSH hEditBrush{nullptr};
+    win32::UniqueHFont hFontBody;
+    win32::UniqueHFont hFontBold;
+    win32::UniqueHFont hFontTitle;
+    win32::UniqueHFont hFontSmall;
+    win32::UniqueHBrush hBgBrush;
+    win32::UniqueHBrush hEditBrush;
     std::string existing_task_id;
     std::string speculative_tx_id;
     std::optional<TaskModel> draft_task;
@@ -111,6 +112,7 @@ struct NewDownloadDialogContext {
 
     uint64_t current_probe_id{0};
     std::shared_ptr<std::atomic<bool>> dlg_alive{std::make_shared<std::atomic<bool>>(true)};
+    UiTaskRunner probe_runner{1};
 };
 
 void DrawRoundedBoxGdi(HDC hdc, const RECT& rc, int radius, ColorRgba bg, ColorRgba border, int border_w);
@@ -209,25 +211,25 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case WM_CREATE: {
             ctx->hDlg = hwnd;
             uint32_t dpi = ctx->dpi ? ctx->dpi : 96;
-            ctx->hFontBody = CreateFontW(
+            ctx->hFontBody.reset(CreateFontW(
                 -DesignSystem::ScaleForDpi(15, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            ctx->hFontBold = CreateFontW(
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+            ctx->hFontBold.reset(CreateFontW(
                 -DesignSystem::ScaleForDpi(15, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            ctx->hFontTitle = CreateFontW(
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+            ctx->hFontTitle.reset(CreateFontW(
                 -DesignSystem::ScaleForDpi(19, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                DEFAULT_PITCH | FF_SWISS, L"Segoe UI Variable Display");
-            ctx->hFontSmall = CreateFontW(
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI Variable Display"));
+            ctx->hFontSmall.reset(CreateFontW(
                 -DesignSystem::ScaleForDpi(12, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
             const auto& palette = ctx->view->GetPalette();
-            ctx->hBgBrush = CreateSolidBrush(palette.app_background.ToWin32ColorRef());
-            ctx->hEditBrush = CreateSolidBrush(palette.surface_elevated.ToWin32ColorRef());
+            ctx->hBgBrush.reset(CreateSolidBrush(palette.app_background.ToWin32ColorRef()));
+            ctx->hEditBrush.reset(CreateSolidBrush(palette.surface_elevated.ToWin32ColorRef()));
 
             HINSTANCE hInst = GetModuleHandleW(nullptr);
 
@@ -240,7 +242,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             ctx->hUrlEdit = CreateWindowExW(0, L"EDIT", L"",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                 pad_x, y_url, full_w, edit_h, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5001)), hInst, nullptr);
-            SendMessageW(ctx->hUrlEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hUrlEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             SendMessageW(ctx->hUrlEdit, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Paste or enter download URL (HTTP, HTTPS, FTP, or video link)..."));
             InstallModernEditControl(ctx->hUrlEdit, dpi, ctx->view->GetPalette());
 
@@ -249,7 +251,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             ctx->hFilenameEdit = CreateWindowExW(0, L"EDIT", L"",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                 pad_x, y_fn, full_w, edit_h, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5002)), hInst, nullptr);
-            SendMessageW(ctx->hFilenameEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hFilenameEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             SendMessageW(ctx->hFilenameEdit, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"File name (leave blank to auto-detect from server)"));
             InstallModernEditControl(ctx->hFilenameEdit, dpi, ctx->view->GetPalette());
 
@@ -263,7 +265,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             ctx->hSaveDirEdit = CreateWindowExW(0, L"EDIT", def_dir.c_str(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                 pad_x, y_dir, dir_w, edit_h, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5003)), hInst, nullptr);
-            SendMessageW(ctx->hSaveDirEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hSaveDirEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             InstallModernEditControl(ctx->hSaveDirEdit, dpi, ctx->view->GetPalette());
 
             ctx->hBrowseBtn = CreateWindowExW(0, L"BUTTON", L"Browse...",
@@ -277,7 +279,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             ctx->hQualityCombo = CreateWindowExW(0, L"COMBOBOX", L"",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
                 pad_x, y_q, q_w, DesignSystem::ScaleForDpi(180, dpi), hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5005)), hInst, nullptr);
-            SendMessageW(ctx->hQualityCombo, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hQualityCombo, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             InstallModernComboBox(ctx->hQualityCombo, dpi, ctx->view->GetPalette(), ctx->view->GetPalette().app_background);
             bool is_video_stream = false;
             std::optional<TaskModel> existing_task;
@@ -425,7 +427,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 WS_CHILD | WS_VISIBLE,
                 sz_x, y_q + DesignSystem::ScaleForDpi(2, dpi), sz_w, DesignSystem::ScaleForDpi(22, dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5012)), hInst, nullptr);
-            SendMessageW(ctx->hFileSizeLabel, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hFileSizeLabel, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
 
             // Disk Space Label
             std::string space_text = "Disk space: Checking...";
@@ -438,7 +440,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 WS_CHILD | WS_VISIBLE,
                 pad_x, y_space, full_w, DesignSystem::ScaleForDpi(20, dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5006)), hInst, nullptr);
-            SendMessageW(ctx->hSpaceLabel, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall), TRUE);
+            SendMessageW(ctx->hSpaceLabel, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall.get()), TRUE);
 
             // Start Immediately Checkbox
             int y_start = DesignSystem::ScaleForDpi(NewDownloadDialogLayout::kStartChkTop, dpi);
@@ -447,7 +449,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
                 pad_x, y_start, start_w, DesignSystem::ScaleForDpi(24, dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5007)), hInst, nullptr);
-            SendMessageW(ctx->hStartChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hStartChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             SendMessageW(ctx->hStartChk, BM_SETCHECK, s.auto_start_downloads ? BST_CHECKED : BST_UNCHECKED, 0);
             InstallModernCheckBox(ctx->hStartChk, dpi, ctx->view->GetPalette(), ctx->view->GetPalette().app_background);
 
@@ -459,7 +461,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
                 sched_x, y_sched, sched_w, DesignSystem::ScaleForDpi(24, dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5010)), hInst, nullptr);
-            SendMessageW(ctx->hScheduleChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hScheduleChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             InstallModernCheckBox(ctx->hScheduleChk, dpi, ctx->view->GetPalette(), ctx->view->GetPalette().app_background);
 
             ctx->hScheduleTimeEdit = CreateWindowExW(0, L"EDIT", L"23:00",
@@ -467,7 +469,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 sched_x + sched_w + DesignSystem::ScaleForDpi(8, dpi), y_sched,
                 DesignSystem::ScaleForDpi(72, dpi), DesignSystem::ScaleForDpi(24, dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(5011)), hInst, nullptr);
-            SendMessageW(ctx->hScheduleTimeEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hScheduleTimeEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             InstallModernEditControl(ctx->hScheduleTimeEdit, dpi, ctx->view->GetPalette());
 
             // Download & Cancel Action Buttons
@@ -559,7 +561,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             bool is_selected = (dis->itemState & ODS_SELECTED) != 0;
             bool is_focused = (dis->itemState & ODS_FOCUS) != 0;
             uint32_t btn_dpi = ctx->dpi ? ctx->dpi : 96;
-            FillRect(hdcBtn, &rcBtn, ctx->hBgBrush);
+            FillRect(hdcBtn, &rcBtn, ctx->hBgBrush.get());
 
             if (dis->CtlID == 5008) { // Download button (Coral accent #FF4757)
                 int btn_r = DesignSystem::ScaleForDpi(8, btn_dpi);
@@ -567,7 +569,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 ColorRgba bg_col = is_selected ? accent.Interpolate(ColorRgba{0, 0, 0, 255}, 0.15f) : (is_focused ? accent.Interpolate(ColorRgba{255, 255, 255, 255}, 0.12f) : accent);
                 ColorRgba border_col = is_focused ? accent.Interpolate(ColorRgba{255, 255, 255, 255}, 0.32f) : bg_col;
                 DrawRoundedBoxGdi(hdcBtn, rcBtn, btn_r, bg_col, border_col, is_focused ? 1 : 0);
-                SelectObject(hdcBtn, ctx->hFontBold);
+                SelectObject(hdcBtn, ctx->hFontBold.get());
                 SetTextColor(hdcBtn, RGB(255, 255, 255));
                 SetBkMode(hdcBtn, TRANSPARENT);
                 DrawTextW(hdcBtn, L"Download", -1, &rcBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -578,7 +580,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 ColorRgba bg_col = is_selected ? pal.surface_pressed : pal.surface_primary;
                 ColorRgba border_col = is_focused ? pal.border_focus : pal.border_subtle;
                 DrawRoundedBoxGdi(hdcBtn, rcBtn, btn_r, bg_col, border_col, 1);
-                SelectObject(hdcBtn, ctx->hFontBody);
+                SelectObject(hdcBtn, ctx->hFontBody.get());
                 SetTextColor(hdcBtn, pal.text_primary.ToWin32ColorRef());
                 SetBkMode(hdcBtn, TRANSPARENT);
                 DrawTextW(hdcBtn, L"Cancel", -1, &rcBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -589,7 +591,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 ColorRgba bg_col = is_selected ? pal.surface_pressed : pal.surface_primary;
                 ColorRgba border_col = is_focused ? pal.border_focus : pal.border_subtle;
                 DrawRoundedBoxGdi(hdcBtn, rcBtn, btn_r, bg_col, border_col, 1);
-                SelectObject(hdcBtn, ctx->hFontBody);
+                SelectObject(hdcBtn, ctx->hFontBody.get());
                 SetTextColor(hdcBtn, pal.text_primary.ToWin32ColorRef());
                 SetBkMode(hdcBtn, TRANSPARENT);
                 DrawTextW(hdcBtn, L"Browse...", -1, &rcBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -602,7 +604,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             const auto& palette = ctx->view->GetPalette();
             SetTextColor(hdcEdit, palette.text_primary.ToWin32ColorRef());
             SetBkColor(hdcEdit, palette.surface_elevated.ToWin32ColorRef());
-            return reinterpret_cast<LRESULT>(ctx->hEditBrush);
+            return reinterpret_cast<LRESULT>(ctx->hEditBrush.get());
         }
         case WM_CTLCOLORLISTBOX: {
             HDC hdcList = reinterpret_cast<HDC>(wParam);
@@ -610,7 +612,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             SetBkMode(hdcList, OPAQUE);
             SetBkColor(hdcList, palette.surface_primary.ToWin32ColorRef());
             SetTextColor(hdcList, palette.text_primary.ToWin32ColorRef());
-            return reinterpret_cast<LRESULT>(ctx->hBgBrush);
+            return reinterpret_cast<LRESULT>(ctx->hBgBrush.get());
         }
         case WM_CTLCOLORSTATIC: {
             HDC hdcStatic = reinterpret_cast<HDC>(wParam);
@@ -620,7 +622,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 const auto& palette = ctx->view->GetPalette();
                 SetBkColor(hdcStatic, palette.surface_elevated.ToWin32ColorRef());
                 SetTextColor(hdcStatic, palette.text_primary.ToWin32ColorRef());
-                return reinterpret_cast<LRESULT>(ctx->hEditBrush);
+                return reinterpret_cast<LRESULT>(ctx->hEditBrush.get());
             } else if (hCtl == ctx->hSpaceLabel) {
                 SetTextColor(hdcStatic, ctx->view->GetPalette().text_muted.ToWin32ColorRef());
             } else if (hCtl == ctx->hFileSizeLabel) {
@@ -629,17 +631,17 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 SetTextColor(hdcStatic, ctx->view->GetPalette().text_secondary.ToWin32ColorRef());
             }
             SetBkColor(hdcStatic, ctx->view->GetPalette().app_background.ToWin32ColorRef());
-            return reinterpret_cast<LRESULT>(ctx->hBgBrush);
+            return reinterpret_cast<LRESULT>(ctx->hBgBrush.get());
         }
         case WM_CTLCOLORBTN: {
-            return reinterpret_cast<LRESULT>(ctx->hBgBrush);
+            return reinterpret_cast<LRESULT>(ctx->hBgBrush.get());
         }
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            FillRect(hdc, &rc, ctx->hBgBrush);
+            FillRect(hdc, &rc, ctx->hBgBrush.get());
 
             uint32_t dpi = ctx->dpi ? ctx->dpi : 96;
             const auto& pal = ctx->view->GetPalette();
@@ -647,12 +649,12 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             int pad_x = DesignSystem::ScaleForDpi(24, dpi);
 
             // Refined Header: Title & Subtitle
-            SelectObject(hdc, ctx->hFontTitle);
+            SelectObject(hdc, ctx->hFontTitle.get());
             SetTextColor(hdc, pal.text_primary.ToWin32ColorRef());
             SetBkMode(hdc, TRANSPARENT);
             TextOutW(hdc, pad_x, DesignSystem::ScaleForDpi(NewDownloadDialogLayout::kHeaderTitleTop, dpi), L"New Download", 12);
 
-            SelectObject(hdc, ctx->hFontSmall);
+            SelectObject(hdc, ctx->hFontSmall.get());
             SetTextColor(hdc, pal.text_secondary.ToWin32ColorRef());
             TextOutW(hdc, pad_x, DesignSystem::ScaleForDpi(NewDownloadDialogLayout::kHeaderSubtitleTop, dpi),
                      L"Configure download source, file name and destination folder", 59);
@@ -669,7 +671,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             FillRectSolid(hdc, div_rc, hairline);
 
             // Field labels: separate non-overlapping rows above each control
-            SelectObject(hdc, ctx->hFontBold);
+            SelectObject(hdc, ctx->hFontBold.get());
             SetTextColor(hdc, pal.text_secondary.ToWin32ColorRef());
             TextOutW(hdc, pad_x, DesignSystem::ScaleForDpi(NewDownloadDialogLayout::LabelTop(0), dpi), L"Download URL", 12);
             TextOutW(hdc, pad_x, DesignSystem::ScaleForDpi(NewDownloadDialogLayout::LabelTop(1), dpi), L"File Name", 9);
@@ -806,11 +808,14 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     uint64_t req_id = ++ctx->current_probe_id;
                     auto alive_flag = ctx->dlg_alive;
                     HWND target_hwnd = hwnd;
-                    std::thread([target_hwnd, alive_flag, req_id, u]() {
+                    ctx->probe_runner.Post([target_hwnd, alive_flag, req_id, u]() {
+                        if (!alive_flag || !alive_flag->load(std::memory_order_acquire) || !IsWindow(target_hwnd)) {
+                            return;
+                        }
                         auto* payload = new ProbeResultPayload();
                         payload->request_id = req_id;
                         auto probe_res = radium::brisk::HttpClient::ProbeResource(u, {}, {}, {}, false, 5000);
-                        if (!alive_flag || !(*alive_flag) || !IsWindow(target_hwnd)) {
+                        if (!alive_flag || !alive_flag->load(std::memory_order_acquire) || !IsWindow(target_hwnd)) {
                             delete payload;
                             return;
                         }
@@ -831,7 +836,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                         if (!PostMessageW(target_hwnd, WM_RADIUM_PROBE_COMPLETE, 0, reinterpret_cast<LPARAM>(payload))) {
                             delete payload;
                         }
-                    }).detach();
+                    });
                 } else if (u.empty()) {
                     SetWindowTextW(ctx->hFileSizeLabel, L"Download Size: Unknown size");
                 }
@@ -1391,7 +1396,10 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 }
             }
             if (ctx && ctx->dlg_alive) {
-                *(ctx->dlg_alive) = false;
+                ctx->dlg_alive->store(false, std::memory_order_release);
+            }
+            if (ctx) {
+                ctx->probe_runner.RequestStop();
             }
             if (!ctx->submitted && ctx->draft_task.has_value() &&
                 ctx->draft_task->url.rfind("blob:", 0) == 0 && !ctx->draft_task->part_path.empty()) {
@@ -1407,12 +1415,12 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     std::filesystem::remove(PathSanitizer::Utf8ToPath(t_opt->part_path), rm_ec);
                 }
             }
-            if (ctx->hFontBody) DeleteObject(ctx->hFontBody);
-            if (ctx->hFontBold) DeleteObject(ctx->hFontBold);
-            if (ctx->hFontTitle) DeleteObject(ctx->hFontTitle);
-            if (ctx->hFontSmall) DeleteObject(ctx->hFontSmall);
-            if (ctx->hBgBrush) DeleteObject(ctx->hBgBrush);
-            if (ctx->hEditBrush) DeleteObject(ctx->hEditBrush);
+            ctx->hFontBody.reset();
+            ctx->hFontBold.reset();
+            ctx->hFontTitle.reset();
+            ctx->hFontSmall.reset();
+            ctx->hBgBrush.reset();
+            ctx->hEditBrush.reset();
             return 0;
         }
     }

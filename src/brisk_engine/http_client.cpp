@@ -1184,18 +1184,30 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
             WinHttpCloseHandle(hConnect);
             return Result<HttpResponseMeta>::Err("ERR_NET_INIT", "CreateEventW failed for WinHTTP async context", true);
         }
-        auto* ctx_holder = new std::shared_ptr<WinHttpAsyncCtx>(async_ctx);
-        DWORD_PTR ctx_ptr = reinterpret_cast<DWORD_PTR>(ctx_holder);
+        // Ownership invariant: WinHTTP's OnWinHttpStatus deletes the heap-allocated
+        // shared_ptr holder on WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING. Until
+        // WinHttpSetStatusCallback succeeds, ctx_token retains ownership so no
+        // early error/exception path can leak it.
+        struct WinHttpAsyncCtxToken {
+            std::unique_ptr<std::shared_ptr<WinHttpAsyncCtx>> holder;
+            explicit WinHttpAsyncCtxToken(std::shared_ptr<WinHttpAsyncCtx> ctx)
+                : holder(std::make_unique<std::shared_ptr<WinHttpAsyncCtx>>(std::move(ctx))) {}
+            DWORD_PTR value() const noexcept { return reinterpret_cast<DWORD_PTR>(holder.get()); }
+            void transfer_to_callback() noexcept { (void)holder.release(); }
+        };
+        WinHttpAsyncCtxToken ctx_token(async_ctx);
+        DWORD_PTR ctx_ptr = ctx_token.value();
         WinHttpSetOption(hRequest, WINHTTP_OPTION_CONTEXT_VALUE, &ctx_ptr, sizeof(ctx_ptr));
         bool callback_installed = (WinHttpSetStatusCallback(
             hRequest,
             OnWinHttpStatus,
             WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
             0) != WINHTTP_INVALID_STATUS_CALLBACK);
-        if (!callback_installed) {
+        if (callback_installed) {
+            ctx_token.transfer_to_callback();
+        } else {
             DWORD_PTR zero_ctx = 0;
             WinHttpSetOption(hRequest, WINHTTP_OPTION_CONTEXT_VALUE, &zero_ctx, sizeof(zero_ctx));
-            delete ctx_holder;
         }
 
         auto cleanup_winhttp = [&]() {

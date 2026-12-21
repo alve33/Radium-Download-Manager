@@ -260,13 +260,13 @@ int main(int argc, char* argv[]) {
     // Default launch path: Launch the Desktop GUI Application + IPC Server (BUG-002 Fix)
     if (mode.empty() || mode == "minimized") {
         std::string exe_arg0 = (argc > 0 && argv[0]) ? std::string(argv[0]) : std::string();
-        std::thread([exe_arg0, app_data_dir]() {
+        std::thread startup_integrations_thread([exe_arg0, app_data_dir]() {
             if (std::getenv("RADIUM_NO_CRASH_MONITOR") == nullptr && !exe_arg0.empty()) {
                 radium::remote::CrashWatchdog::StartMonitorProcess(exe_arg0.c_str(), app_data_dir);
             }
             radium::platform::WindowsIntegrations::RegisterUrlScheme();
             radium::platform::WindowsIntegrations::RegisterTorrentAssociation();
-        }).detach();
+        });
         RADIUM_LOG_INFO("App", "Starting IpcServer on pipe=" + ipc_socket_path);
         radium::ipc::IpcServer server(controller, ipc_socket_path);
         server.Start();
@@ -286,6 +286,9 @@ int main(int argc, char* argv[]) {
         RADIUM_LOG_INFO("App", "Entering RunApplicationLoop");
         int rc = view.RunApplicationLoop(false);
         RADIUM_LOG_INFO("App", "Exited RunApplicationLoop with rc=" + std::to_string(rc));
+        if (startup_integrations_thread.joinable()) {
+            startup_integrations_thread.join();
+        }
         server.Stop();
         controller.Shutdown();
         return rc;

@@ -76,8 +76,33 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
     diagnostics::StartupDiagnosticRecorder::Instance().RecordEvent(
         task_id, "Scheduler dispatches task", "Worker thread executing for " + task_type_str);
 
-    auto last_db_sync = std::chrono::steady_clock::now();
+    if (!PreflightConflictCheck(local_task, is_youtube_task)) {
+        switch (local_task.task_type) {
+            case TaskType::kMega:
+                ExecuteMegaTask(task_id, local_task, ctrl);
+                break;
+            case TaskType::kFtp:
+                ExecuteFtpTask(task_id, local_task, ctrl);
+                break;
+            case TaskType::kTorrent:
+                ExecuteTorrentTask(task_id, local_task, ctrl);
+                break;
+            case TaskType::kRtsp:
+                ExecuteRtspTask(task_id, local_task, ctrl);
+                break;
+            case TaskType::kHttpFile:
+                ExecuteHttpTask(task_id, local_task, ctrl, stall_timeout_ms, min_split_bytes);
+                break;
+            default:
+                ExecuteStreamOrYouTubeTask(task_id, local_task, task_type_str, ctrl);
+                break;
+        }
+    }
 
+    FinalizeTaskOutcome(task_id, local_task, ctrl);
+}
+
+bool DownloadController::PreflightConflictCheck(TaskModel& local_task, bool is_youtube_task) {
     bool preflight_conflict = false;
     if (local_task.task_type != TaskType::kTorrent &&
         (local_task.conflict_policy == ConflictPolicy::kPrompt || local_task.conflict_policy == ConflictPolicy::kFailIfExists)) {
@@ -104,10 +129,14 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
 #endif
         }
     }
+    return preflight_conflict;
+}
 
-    if (preflight_conflict) {
-        // Keep the existing file untouched and let the normal terminal-state persistence run.
-    } else if (local_task.task_type == TaskType::kMega) {
+void DownloadController::ExecuteMegaTask(
+    const std::string& task_id,
+    TaskModel& local_task,
+    const std::shared_ptr<ActiveTaskControl>& ctrl) {
+    {
         std::filesystem::path save_dir_p = PathSanitizer::Utf8ToPath(local_task.save_dir);
         std::filesystem::path part_p = local_task.part_path.empty()
             ? (save_dir_p / (local_task.file_name + "." + local_task.task_id + ".part"))
@@ -242,7 +271,14 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
                 local_task.status_detail = "Failed: " + dl_res.error->message;
             }
         }
-    } else if (local_task.task_type == TaskType::kFtp) {
+    }
+}
+
+void DownloadController::ExecuteFtpTask(
+    const std::string& task_id,
+    TaskModel& local_task,
+    const std::shared_ptr<ActiveTaskControl>& ctrl) {
+    {
         auto ftp_url_res = ftp::FtpUrl::Parse(local_task.url);
         if (ftp_url_res.ok()) {
             std::filesystem::path part_p = std::filesystem::path(local_task.save_dir) / (local_task.file_name + "." + local_task.task_id + ".part");
@@ -370,7 +406,14 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
             local_task.error_message = ftp_url_res.error->message;
             local_task.status_detail = "Failed: " + ftp_url_res.error->message;
         }
-    } else if (local_task.task_type == TaskType::kTorrent) {
+    }
+}
+
+void DownloadController::ExecuteTorrentTask(
+    const std::string& task_id,
+    TaskModel& local_task,
+    const std::shared_ptr<ActiveTaskControl>& ctrl) {
+    {
         torrent::TorrentInfo tinfo;
         Result<torrent::TorrentInfo> parse_res = Result<torrent::TorrentInfo>::Err("ERR_TORRENT_MALFORMED", "Torrent metainfo was not parsed");
         bool used_cached_metainfo = false;
@@ -498,7 +541,14 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
                 local_task.status_detail = "Failed: " + tor_dl.error->message;
             }
         }
-    } else if (local_task.task_type == TaskType::kRtsp) {
+    }
+}
+
+void DownloadController::ExecuteRtspTask(
+    const std::string& task_id,
+    TaskModel& local_task,
+    const std::shared_ptr<ActiveTaskControl>& ctrl) {
+    {
         stream::RtspMmsAdapter rtsp_ad(m_cfg.ffmpeg_binary_path, m_cfg.allow_loopback);
         auto rtsp_res = rtsp_ad.ExecuteStreamCapture(
             local_task,
@@ -540,7 +590,16 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
                 local_task.status_detail = "Failed: " + rtsp_res.error->message;
             }
         }
-    } else if (local_task.task_type == TaskType::kHttpFile) {
+    }
+}
+
+void DownloadController::ExecuteHttpTask(
+    const std::string& task_id,
+    TaskModel& local_task,
+    const std::shared_ptr<ActiveTaskControl>& ctrl,
+    int stall_timeout_ms,
+    uint64_t min_split_bytes) {
+    {
         if (local_task.url.rfind("blob:", 0) == 0 && !local_task.part_path.empty()) {
             auto ingest_res = IngestCompletedTask(local_task, PathSanitizer::Utf8ToPath(local_task.part_path));
             if (ingest_res.ok()) {
@@ -684,7 +743,15 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
             }
         }
         }
-    } else {
+    }
+}
+
+void DownloadController::ExecuteStreamOrYouTubeTask(
+    const std::string& task_id,
+    TaskModel& local_task,
+    const std::string& task_type_str,
+    const std::shared_ptr<ActiveTaskControl>& ctrl) {
+    {
         stream::StreamAdapterConfig scfg{
             m_cfg.nm3u8dl_binary_path,
             m_cfg.ffmpeg_binary_path,
@@ -762,7 +829,12 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
             }
         }
     }
+}
 
+void DownloadController::FinalizeTaskOutcome(
+    const std::string& task_id,
+    TaskModel& local_task,
+    const std::shared_ptr<ActiveTaskControl>& ctrl) {
     local_task.speed_bps = 0;
     local_task.updated_at_ms = NowEpochMs();
 

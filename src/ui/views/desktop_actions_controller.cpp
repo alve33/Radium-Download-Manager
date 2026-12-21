@@ -191,12 +191,14 @@ void DesktopView::ProbeStreamForDialogAsync(
     const std::map<std::string, std::string>& auth_headers,
     std::function<void(Result<stream::StreamProbeResult>)> on_done) {
     auto* controller = &m_controller;
-    std::thread([controller, manifest_url, headers, auth_headers, on_done = std::move(on_done)]() {
+    auto alive = m_task_runner.AliveFlag();
+    m_task_runner.Post([controller, alive, manifest_url, headers, auth_headers, on_done = std::move(on_done)]() {
+        if (!alive || !alive->load(std::memory_order_acquire)) return;
         auto res = controller->ProbeStream(manifest_url, headers, auth_headers);
-        if (on_done) {
+        if (on_done && alive->load(std::memory_order_acquire)) {
             on_done(std::move(res));
         }
-    }).detach();
+    });
 }
 
 Result<TaskModel> DesktopView::ConfirmStreamSelectionDialog(

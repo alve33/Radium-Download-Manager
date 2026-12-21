@@ -53,6 +53,12 @@ jobs:
       - name: Run blocking documentation claim checker
         run: python3 scripts/check_docs_claims.py
 
+      - name: Run blocking secret scanner
+        run: python3 scripts/check_secrets.py
+
+      - name: Verify extension bundle is up to date
+        run: node extension/scripts/build.mjs --check
+
       - name: Verify docs/INDEX.md links resolve
         run: |
           python3 - <<'EOF'

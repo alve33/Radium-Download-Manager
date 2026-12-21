@@ -98,6 +98,85 @@ using UniqueHBrush = UniqueGdiObject<HBRUSH, &DeleteObject>;
 using UniqueHPen   = UniqueGdiObject<HPEN, &DeleteObject>;
 using UniqueHFont  = UniqueGdiObject<HFONT, &DeleteObject>;
 using UniqueHBitmap = UniqueGdiObject<HBITMAP, &DeleteObject>;
+using UniqueRegion = UniqueGdiObject<HRGN, &DeleteObject>;
+
+class UniqueHDc {
+public:
+    UniqueHDc() noexcept = default;
+    explicit UniqueHDc(HDC hdc) noexcept : m_hdc(hdc) {}
+    ~UniqueHDc() noexcept { reset(); }
+
+    UniqueHDc(const UniqueHDc&) = delete;
+    UniqueHDc& operator=(const UniqueHDc&) = delete;
+
+    UniqueHDc(UniqueHDc&& other) noexcept : m_hdc(other.release()) {}
+    UniqueHDc& operator=(UniqueHDc&& other) noexcept {
+        if (this != &other) {
+            reset(other.release());
+        }
+        return *this;
+    }
+
+    HDC get() const noexcept { return m_hdc; }
+    explicit operator bool() const noexcept { return m_hdc != nullptr; }
+
+    HDC release() noexcept {
+        HDC h = m_hdc;
+        m_hdc = nullptr;
+        return h;
+    }
+
+    void reset(HDC hdc = nullptr) noexcept {
+        if (m_hdc) {
+            DeleteDC(m_hdc);
+        }
+        m_hdc = hdc;
+    }
+
+private:
+    HDC m_hdc{nullptr};
+};
+
+class UniqueSelectObject {
+public:
+    UniqueSelectObject(HDC hdc, HGDIOBJ obj) noexcept
+        : m_hdc(hdc), m_prev(hdc && obj ? SelectObject(hdc, obj) : nullptr) {}
+    ~UniqueSelectObject() noexcept { reset(); }
+
+    UniqueSelectObject(const UniqueSelectObject&) = delete;
+    UniqueSelectObject& operator=(const UniqueSelectObject&) = delete;
+
+    UniqueSelectObject(UniqueSelectObject&& other) noexcept
+        : m_hdc(other.m_hdc), m_prev(other.m_prev) {
+        other.m_hdc = nullptr;
+        other.m_prev = nullptr;
+    }
+    UniqueSelectObject& operator=(UniqueSelectObject&& other) noexcept {
+        if (this != &other) {
+            reset();
+            m_hdc = other.m_hdc;
+            m_prev = other.m_prev;
+            other.m_hdc = nullptr;
+            other.m_prev = nullptr;
+        }
+        return *this;
+    }
+
+    HGDIOBJ previous() const noexcept { return m_prev; }
+    explicit operator bool() const noexcept { return m_prev != nullptr && m_prev != HGDI_ERROR; }
+
+    void reset() noexcept {
+        if (m_hdc && m_prev && m_prev != HGDI_ERROR) {
+            SelectObject(m_hdc, m_prev);
+        }
+        m_hdc = nullptr;
+        m_prev = nullptr;
+    }
+
+private:
+    HDC m_hdc{nullptr};
+    HGDIOBJ m_prev{nullptr};
+};
 
 class UniqueHIcon {
 public:

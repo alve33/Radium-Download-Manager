@@ -15,6 +15,7 @@
 #include "core/download_controller.hpp"
 #include "ipc/ipc_server.hpp"
 #include "ui/design_system.hpp"
+#include "ui/application/ui_task_runner.hpp"
 #include "ui/win32_messages.hpp"
 #include "common/version.hpp"
 
@@ -728,6 +729,7 @@ private:
     std::vector<std::string> m_pending_launch_targets;
     NativeMessageDialogCallback m_message_dialog_cb;
     FileLaunchCallback m_file_launch_cb;
+    mutable UiTaskRunner m_task_runner{2};
 #ifdef _WIN32
     HWND m_hwnd{nullptr};
 #endif

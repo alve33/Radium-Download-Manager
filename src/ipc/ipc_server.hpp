@@ -95,6 +95,7 @@ public:
     static std::string DefaultSocketPath();
 
 private:
+    friend struct IpcRpcDispatch;
     void AcceptLoop();
     void HandleClientConnection(int client_fd);
 

@@ -498,6 +498,14 @@ private:
     void RebalanceActivePrioritiesLocked();
     void ScheduleLoop();
     void RunTaskWorker(std::string task_id, std::shared_ptr<ActiveTaskControl> ctrl);
+    bool PreflightConflictCheck(TaskModel& local_task, bool is_youtube_task);
+    void ExecuteMegaTask(const std::string& task_id, TaskModel& local_task, const std::shared_ptr<ActiveTaskControl>& ctrl);
+    void ExecuteFtpTask(const std::string& task_id, TaskModel& local_task, const std::shared_ptr<ActiveTaskControl>& ctrl);
+    void ExecuteTorrentTask(const std::string& task_id, TaskModel& local_task, const std::shared_ptr<ActiveTaskControl>& ctrl);
+    void ExecuteRtspTask(const std::string& task_id, TaskModel& local_task, const std::shared_ptr<ActiveTaskControl>& ctrl);
+    void ExecuteHttpTask(const std::string& task_id, TaskModel& local_task, const std::shared_ptr<ActiveTaskControl>& ctrl, int stall_timeout_ms, uint64_t min_split_bytes);
+    void ExecuteStreamOrYouTubeTask(const std::string& task_id, TaskModel& local_task, const std::string& task_type_str, const std::shared_ptr<ActiveTaskControl>& ctrl);
+    void FinalizeTaskOutcome(const std::string& task_id, TaskModel& local_task, const std::shared_ptr<ActiveTaskControl>& ctrl);
     void FinalizeAndScanCompletedTask(const std::string& task_id, TaskModel& local_task);
     static std::string DetermineCategoryImpl(const AppSettings& settings, const std::string& filename, const std::string& url);
     static std::filesystem::path ResolveCategorySaveDirImpl(const AppSettings& settings, const std::filesystem::path& default_dir, const std::string& category, const std::string& url);

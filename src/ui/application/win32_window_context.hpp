@@ -20,6 +20,7 @@
 #include "common/win32_raii.hpp"
 #include "core/download_controller.hpp"
 #include "ipc/ipc_server.hpp"
+#include "ui/application/ui_task_runner.hpp"
 #include "ui/design_system.hpp"
 #include "ui/render_cache.hpp"
 #include "ui/win32_main_window.hpp"
@@ -39,7 +40,7 @@ struct TaskNotificationPayload { std::string task_id; std::wstring title; std::w
 struct UpdateCheckPayload { std::wstring title; std::wstring message; std::wstring release_url; bool available{false}; bool matching_installer{false}; };
 
 
-void StartGitHubUpdateCheck(HWND hwnd);
+void StartGitHubUpdateCheck(HWND hwnd, UiTaskRunner& runner, std::shared_ptr<std::atomic<bool>> alive_flag);
 struct ProbeResultPayload {
     uint64_t request_id{0};
     int64_t content_length{-1};
@@ -208,7 +209,7 @@ struct Win32WindowContext {
     ConflictPolicy conflict_dialog_processing_choice{ConflictPolicy::kPrompt};
     ipc::IpcServer* ipc_server{nullptr};
     WNDPROC orig_search_proc{nullptr};
-    HFONT hEditFont{nullptr};
+    win32::UniqueHFont hEditFont;
     bool was_active_last_tick{false};
     IRawElementProviderSimple* pUiaProvider{nullptr};
     WindowPaintResources render_cache;
@@ -217,6 +218,7 @@ struct Win32WindowContext {
     win32::UniqueHBrush search_edit_brush;
     COLORREF last_search_brush_color{CLR_INVALID};
     std::shared_ptr<std::atomic<bool>> alive_flag{std::make_shared<std::atomic<bool>>(true)};
+    UiTaskRunner task_runner{4};
 };
 
 constexpr int IDC_CONFLICT_RENAME_EDIT = 1199;

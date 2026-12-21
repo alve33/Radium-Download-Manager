@@ -80,10 +80,10 @@ struct SimpleInputDialogContext {
     HWND hEdit{nullptr};
     HWND hOkBtn{nullptr};
     HWND hCancelBtn{nullptr};
-    HFONT hFontBody{nullptr};
-    HFONT hFontBold{nullptr};
-    HBRUSH hBgBrush{nullptr};
-    HBRUSH hEditBrush{nullptr};
+    win32::UniqueHFont hFontBody;
+    win32::UniqueHFont hFontBold;
+    win32::UniqueHBrush hBgBrush;
+    win32::UniqueHBrush hEditBrush;
     ThemePalette palette{DesignSystem::GetRedesignPalette()};
 };
 
@@ -102,14 +102,14 @@ LRESULT CALLBACK SimpleInputDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             uint32_t dpi = GetDpiForWindow(hwnd);
             if (dpi == 0) dpi = 96;
 
-            ctx->hFontBody = CreateFontW(-DesignSystem::ScaleForDpi(15, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            ctx->hFontBody.reset(CreateFontW(-DesignSystem::ScaleForDpi(15, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            ctx->hFontBold = CreateFontW(-DesignSystem::ScaleForDpi(15, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+            ctx->hFontBold.reset(CreateFontW(-DesignSystem::ScaleForDpi(15, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            ctx->hBgBrush = CreateSolidBrush(ctx->palette.app_background.ToWin32ColorRef());
-            ctx->hEditBrush = CreateSolidBrush(ctx->palette.surface_elevated.ToWin32ColorRef());
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+            ctx->hBgBrush.reset(CreateSolidBrush(ctx->palette.app_background.ToWin32ColorRef()));
+            ctx->hEditBrush.reset(CreateSolidBrush(ctx->palette.surface_elevated.ToWin32ColorRef()));
 
             HINSTANCE hInst = GetModuleHandleW(nullptr);
             int pad_x = DesignSystem::ScaleForDpi(24, dpi);
@@ -120,7 +120,7 @@ LRESULT CALLBACK SimpleInputDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             ctx->hEdit = CreateWindowExW(0, L"EDIT", ctx->initial_value.c_str(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                 pad_x, edit_y, edit_w, edit_h, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(7001)), hInst, nullptr);
-            SendMessageW(ctx->hEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             SendMessageW(ctx->hEdit, EM_SETSEL, 0, -1);
             InstallModernEditControl(ctx->hEdit, dpi, ctx->palette);
 
@@ -173,7 +173,7 @@ LRESULT CALLBACK SimpleInputDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             if (dis->CtlID == 7002) { // OK button (Coral Red accent #FF4757)
                 ColorRgba bg = is_sel ? ColorRgba{0xE0, 0x43, 0x4B, 255} : ColorRgba{0xFF, 0x4F, 0x57, 255};
                 DrawRoundedBoxGdi(hdc, rc, 16, bg, bg, 0);
-                SelectObject(hdc, ctx->hFontBold);
+                SelectObject(hdc, ctx->hFontBold.get());
                 SetTextColor(hdc, RGB(255, 255, 255));
                 SetBkMode(hdc, TRANSPARENT);
                 DrawTextW(hdc, L"OK", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -182,7 +182,7 @@ LRESULT CALLBACK SimpleInputDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 ColorRgba bg = is_sel ? ctx->palette.surface_pressed : ctx->palette.surface_primary;
                 ColorRgba border = ctx->palette.border_subtle;
                 DrawRoundedBoxGdi(hdc, rc, 16, bg, border, 1);
-                SelectObject(hdc, ctx->hFontBody);
+                SelectObject(hdc, ctx->hFontBody.get());
                 SetTextColor(hdc, ctx->palette.text_primary.ToWin32ColorRef());
                 SetBkMode(hdc, TRANSPARENT);
                 DrawTextW(hdc, L"Cancel", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -194,14 +194,14 @@ LRESULT CALLBACK SimpleInputDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             HDC hdcEdit = reinterpret_cast<HDC>(wParam);
             SetTextColor(hdcEdit, ctx->palette.text_primary.ToWin32ColorRef());
             SetBkColor(hdcEdit, ctx->palette.surface_elevated.ToWin32ColorRef());
-            return reinterpret_cast<LRESULT>(ctx->hEditBrush);
+            return reinterpret_cast<LRESULT>(ctx->hEditBrush.get());
         }
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            FillRect(hdc, &rc, ctx->hBgBrush);
+            FillRect(hdc, &rc, ctx->hBgBrush.get());
 
             uint32_t dpi = GetDpiForWindow(hwnd);
             if (dpi == 0) dpi = 96;
@@ -211,7 +211,7 @@ LRESULT CALLBACK SimpleInputDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             int prompt_h = DesignSystem::ScaleForDpi(32, dpi);
 
             SetBkMode(hdc, TRANSPARENT);
-            SelectObject(hdc, ctx->hFontBold);
+            SelectObject(hdc, ctx->hFontBold.get());
             SetTextColor(hdc, ctx->palette.text_primary.ToWin32ColorRef());
             RECT prc{pad_x, prompt_y, rc.right - pad_x, prompt_y + prompt_h};
             DrawTextW(hdc, ctx->prompt.c_str(), -1, &prc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -235,10 +235,10 @@ LRESULT CALLBACK SimpleInputDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             break;
         }
         case WM_DESTROY: {
-            if (ctx->hFontBody) DeleteObject(ctx->hFontBody);
-            if (ctx->hFontBold) DeleteObject(ctx->hFontBold);
-            if (ctx->hBgBrush) DeleteObject(ctx->hBgBrush);
-            if (ctx->hEditBrush) DeleteObject(ctx->hEditBrush);
+            ctx->hFontBody.reset();
+            ctx->hFontBold.reset();
+            ctx->hBgBrush.reset();
+            ctx->hEditBrush.reset();
             return 0;
         }
     }
@@ -351,11 +351,11 @@ struct DeleteConfirmDialogContext {
     HWND hRemoveBtn{nullptr};
     HWND hPermanentBtn{nullptr};
     HWND hCancelBtn{nullptr};
-    HFONT hFontBody{nullptr};
-    HFONT hFontBold{nullptr};
-    HFONT hFontTitle{nullptr};
-    HFONT hFontSmall{nullptr};
-    HBRUSH hBgBrush{nullptr};
+    win32::UniqueHFont hFontBody;
+    win32::UniqueHFont hFontBold;
+    win32::UniqueHFont hFontTitle;
+    win32::UniqueHFont hFontSmall;
+    win32::UniqueHBrush hBgBrush;
 };
 
 LRESULT CALLBACK DeleteConfirmDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -374,19 +374,19 @@ LRESULT CALLBACK DeleteConfirmDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             ctx->dpi = GetDpiForWindow(hwnd);
             if (ctx->dpi == 0) ctx->dpi = 96;
 
-            ctx->hFontBody = CreateFontW(-DesignSystem::ScaleForDpi(14, ctx->dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            ctx->hFontBody.reset(CreateFontW(-DesignSystem::ScaleForDpi(14, ctx->dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            ctx->hFontBold = CreateFontW(-DesignSystem::ScaleForDpi(14, ctx->dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+            ctx->hFontBold.reset(CreateFontW(-DesignSystem::ScaleForDpi(14, ctx->dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            ctx->hFontTitle = CreateFontW(-DesignSystem::ScaleForDpi(18, ctx->dpi), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+            ctx->hFontTitle.reset(CreateFontW(-DesignSystem::ScaleForDpi(18, ctx->dpi), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            ctx->hFontSmall = CreateFontW(-DesignSystem::ScaleForDpi(12, ctx->dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+            ctx->hFontSmall.reset(CreateFontW(-DesignSystem::ScaleForDpi(12, ctx->dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            ctx->hBgBrush = CreateSolidBrush(ctx->view->GetPalette().app_background.ToWin32ColorRef());
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+            ctx->hBgBrush.reset(CreateSolidBrush(ctx->view->GetPalette().app_background.ToWin32ColorRef()));
 
             HINSTANCE hInst = GetModuleHandleW(nullptr);
 
@@ -421,7 +421,7 @@ LRESULT CALLBACK DeleteConfirmDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
         }
         case WM_CTLCOLORBTN: {
-            return reinterpret_cast<LRESULT>(ctx->hBgBrush);
+            return reinterpret_cast<LRESULT>(ctx->hBgBrush.get());
         }
         case WM_SIZE: {
             if (!ctx || !ctx->hPermanentBtn) break;
@@ -455,14 +455,14 @@ LRESULT CALLBACK DeleteConfirmDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             bool is_sel = (dis->itemState & ODS_SELECTED) != 0;
             bool is_focused = (dis->itemState & ODS_FOCUS) != 0;
             int r = DesignSystem::ScaleForDpi(6, ctx->dpi);
-            FillRect(hdc, &rc, ctx->hBgBrush);
+            FillRect(hdc, &rc, ctx->hBgBrush.get());
 
             if (dis->CtlID == 6001) { // Permanently Delete (Coral Red Accent #FF4757)
                 const auto& accent = ctx->view->GetPalette().accent_primary;
                 ColorRgba bg = is_sel ? accent.Interpolate(ColorRgba{0, 0, 0, 255}, 0.15f) : (is_focused ? accent.Interpolate(ColorRgba{255, 255, 255, 255}, 0.12f) : accent);
                 ColorRgba border = is_focused ? accent.Interpolate(ColorRgba{255, 255, 255, 255}, 0.32f) : bg;
                 DrawRoundedBoxGdi(hdc, rc, r, bg, border, is_focused ? 1 : 0);
-                SelectObject(hdc, ctx->hFontBold);
+                SelectObject(hdc, ctx->hFontBold.get());
                 SetTextColor(hdc, RGB(255, 255, 255));
                 SetBkMode(hdc, TRANSPARENT);
                 DrawTextW(hdc, L"Permanently Delete", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -472,7 +472,7 @@ LRESULT CALLBACK DeleteConfirmDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 ColorRgba bg = is_sel ? pal.surface_pressed : pal.surface_primary;
                 ColorRgba border = is_focused ? pal.border_focus : pal.border_subtle;
                 DrawRoundedBoxGdi(hdc, rc, r, bg, border, 1);
-                SelectObject(hdc, ctx->hFontBody);
+                SelectObject(hdc, ctx->hFontBody.get());
                 SetTextColor(hdc, pal.text_primary.ToWin32ColorRef());
                 SetBkMode(hdc, TRANSPARENT);
                 DrawTextW(hdc, L"Cancel", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -482,7 +482,7 @@ LRESULT CALLBACK DeleteConfirmDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 ColorRgba bg = is_sel ? pal.surface_pressed : pal.surface_primary;
                 ColorRgba border = is_focused ? pal.border_focus : pal.border_subtle;
                 DrawRoundedBoxGdi(hdc, rc, r, bg, border, 1);
-                SelectObject(hdc, ctx->hFontBold);
+                SelectObject(hdc, ctx->hFontBold.get());
                 SetTextColor(hdc, pal.text_primary.ToWin32ColorRef());
                 SetBkMode(hdc, TRANSPARENT);
                 DrawTextW(hdc, L"Remove from List", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -495,7 +495,7 @@ LRESULT CALLBACK DeleteConfirmDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             HDC hdc = BeginPaint(hwnd, &ps);
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            FillRect(hdc, &rc, ctx->hBgBrush);
+            FillRect(hdc, &rc, ctx->hBgBrush.get());
 
             int pad = DesignSystem::ScaleForDpi(18, ctx->dpi);
             int content_x = pad;
@@ -503,7 +503,7 @@ LRESULT CALLBACK DeleteConfirmDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
             // Title: choose how to remove the selected download(s)
             SetBkMode(hdc, TRANSPARENT);
-            SelectObject(hdc, ctx->hFontTitle);
+            SelectObject(hdc, ctx->hFontTitle.get());
             SetTextColor(hdc, ctx->view->GetPalette().text_primary.ToWin32ColorRef());
             int title_y = pad;
             RECT title_rc{content_x, title_y, content_x + content_w, title_y + DesignSystem::ScaleForDpi(26, ctx->dpi)};
@@ -516,7 +516,7 @@ LRESULT CALLBACK DeleteConfirmDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             FillRectSolid(hdc, accent_divider, pal.accent_primary);
 
             // Subtitle / question with middle truncation
-            SelectObject(hdc, ctx->hFontBody);
+            SelectObject(hdc, ctx->hFontBody.get());
             SetTextColor(hdc, ctx->view->GetPalette().text_secondary.ToWin32ColorRef());
             std::wstring q_text;
             if (ctx->files_info.size() == 1) {
@@ -546,7 +546,7 @@ LRESULT CALLBACK DeleteConfirmDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 } else {
                     path_str = L"Target Folder: " + Utf8ToW(ctx->files_info[0].second) + L" (" + std::to_wstring(ctx->files_info.size()) + L" items)";
                 }
-                SelectObject(hdc, ctx->hFontSmall);
+                SelectObject(hdc, ctx->hFontSmall.get());
                 SetTextColor(hdc, pal.text_muted.ToWin32ColorRef());
                 int path_y = q_y + DesignSystem::ScaleForDpi(22, ctx->dpi);
                 RECT p_rc{content_x, path_y, content_x + content_w, path_y + DesignSystem::ScaleForDpi(20, ctx->dpi)};
@@ -597,11 +597,11 @@ LRESULT CALLBACK DeleteConfirmDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             break;
         }
         case WM_DESTROY: {
-            if (ctx->hFontBody) DeleteObject(ctx->hFontBody);
-            if (ctx->hFontBold) DeleteObject(ctx->hFontBold);
-            if (ctx->hFontTitle) DeleteObject(ctx->hFontTitle);
-            if (ctx->hFontSmall) DeleteObject(ctx->hFontSmall);
-            if (ctx->hBgBrush) DeleteObject(ctx->hBgBrush);
+            ctx->hFontBody.reset();
+            ctx->hFontBold.reset();
+            ctx->hFontTitle.reset();
+            ctx->hFontSmall.reset();
+            ctx->hBgBrush.reset();
             return 0;
         }
     }

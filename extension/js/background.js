@@ -1513,7 +1513,7 @@ async function transferBlobToRadium(tabId, blobUrl, filename, mime, correlationI
   });
 }
 
-// === Module: extension/src/06-download-interceptor.js ===
+// === Module: extension/src/06a-download-interceptor.js ===
 async function onDownloadCreatedHandler(
   downloadItem,
   customTransport = null,
@@ -2071,6 +2071,8 @@ async function onDownloadCreatedHandler(
 }
 
 // 4. Submit a detected video or stream candidate to Radium with explicit 5-way typed source handling (Defect B fix)
+
+// === Module: extension/src/06b-media-submission.js ===
 async function submitMediaCandidateToRadium(candidate, options = {}, customTransport = null, browserDownloadFn = null) {
   if (!candidate || typeof candidate !== "object") {
     throw new Error("Invalid media candidate");
@@ -2559,7 +2561,7 @@ function resolveCandidateForDownloadRequest(tabId, msg, sender) {
 
 // 5. Message listener handling Popup and Content Script RPCs
 
-// === Module: extension/src/07-popup-bridge.js ===
+// === Module: extension/src/07a-popup-bridge.js ===
 function handleRuntimeMessage(msg, sender, sendResponse) {
   if (!msg || !msg.action) return false;
 
@@ -3419,6 +3421,7 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
   return false;
 }
 
+// === Module: extension/src/07b-post-body-and-menus.js ===
 const POST_BODY_TTL_MS = 60000;
 const POST_BODY_MAX_ENTRIES = 64;
 const POST_BODY_MAX_BYTES = 1048576;

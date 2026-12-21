@@ -55,8 +55,9 @@ namespace radium::ui {
 
 UINT g_msgTaskbarButtonCreated = 0;
 
-void StartGitHubUpdateCheck(HWND hwnd) {
-    std::thread([hwnd] {
+void StartGitHubUpdateCheck(HWND hwnd, UiTaskRunner& runner, std::shared_ptr<std::atomic<bool>> alive_flag) {
+    runner.Post([hwnd, alive_flag] {
+        if (!alive_flag || !alive_flag->load(std::memory_order_acquire)) return;
         auto* result = new UpdateCheckPayload;
         result->title = L"Radium Update Check";
         std::atomic<bool> canceled{false};
@@ -144,8 +145,9 @@ void StartGitHubUpdateCheck(HWND hwnd) {
         } else {
             result->message = L"GitHub returned an unexpected empty response.";
         }
-        if (!IsWindow(hwnd) || !PostMessageW(hwnd, WM_RADIUM_UPDATE_CHECK_COMPLETE, 0, reinterpret_cast<LPARAM>(result))) delete result;
-    }).detach();
+        if (!alive_flag->load(std::memory_order_acquire) || !IsWindow(hwnd) ||
+            !PostMessageW(hwnd, WM_RADIUM_UPDATE_CHECK_COMPLETE, 0, reinterpret_cast<LPARAM>(result))) delete result;
+    });
 }
 
 bool IsRemoteTorrentUrl(std::string_view url) {
@@ -351,7 +353,7 @@ void SyncConflictRenameEdit(Win32WindowContext& ctx, const std::string& suggeste
             GetModuleHandleW(nullptr), nullptr);
         if (ctx.hConflictRenameEdit) {
             if (ctx.hEditFont) {
-                SendMessageW(ctx.hConflictRenameEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx.hEditFont), TRUE);
+                SendMessageW(ctx.hConflictRenameEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx.hEditFont.get()), TRUE);
             }
             InstallModernEditControl(ctx.hConflictRenameEdit, dpi, pal);
             ApplyNativeEditTheme(ctx.hConflictRenameEdit, is_dark);
@@ -584,11 +586,13 @@ bool ResolveConflictDialog(Win32WindowContext& ctx, ConflictPolicy choice) {
 
     HWND target_hwnd = ctx.hwnd;
     DownloadController* ctrl = ctx.controller;
+    auto alive_flag = ctx.alive_flag;
     const bool is_existing_task = item.is_existing_controller_task;
     const bool start_immediately = item.start_immediately;
 
     try {
-        std::thread([target_hwnd, ctrl, resolved = std::move(resolved), choice, remember_choice, is_existing_task, start_immediately]() mutable {
+        bool posted = ctx.task_runner.Post([target_hwnd, ctrl, alive_flag, resolved = std::move(resolved), choice, remember_choice, is_existing_task, start_immediately]() mutable {
+            if (!alive_flag || !alive_flag->load(std::memory_order_acquire)) return;
             auto* payload = new ConflictCommitPayload;
             try {
                 if (remember_choice) {
@@ -637,11 +641,16 @@ bool ResolveConflictDialog(Win32WindowContext& ctx, ConflictPolicy choice) {
                 payload->error_message = "Unexpected error while applying conflict resolution.";
             }
 
-            if (!IsWindow(target_hwnd) ||
+            if (!alive_flag->load(std::memory_order_acquire) || !IsWindow(target_hwnd) ||
                 !PostMessageW(target_hwnd, WM_RADIUM_CONFLICT_COMMIT_COMPLETE, 0, reinterpret_cast<LPARAM>(payload))) {
                 delete payload;
             }
-        }).detach();
+        });
+        if (!posted) {
+            ctx.conflict_dialog_processing = false;
+            ctx.conflict_validation_error = "Window is shutting down; conflict resolution canceled.";
+            return false;
+        }
         return true;
     } catch (...) {
         ctx.conflict_dialog_processing = false;

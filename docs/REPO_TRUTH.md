@@ -33,7 +33,7 @@ Every top-level file and directory in the repository root is classified below.
 | `redesign/` | dir | no | experimental | Untracked UI redesign scratch folder |
 | `release/` | dir | yes | packaging | Release metadata/assets tracked in repo |
 | `scripts/` | dir | yes | build tooling | Build, packaging, wiring/translation/docs checks, benchmarks |
-| `src/` | dir | yes | active | Core C++20/Win32 source code (189 scanned files) |
+| `src/` | dir | yes | active | Core C++20/Win32 source code (190 scanned files; 0 `.detach()` calls) |
 | `tests/` | dir | yes | active | C++ unit/core/arch/fault tests, 14 fuzz targets, JS/Py suites |
 | `third_party/` | dir | no | build tooling | Git submodule checkout directories (untracked content) |
 | `tools/` | dir | yes | build tooling | Helper tool staging (`win-x64` workers fetched at build time) |
@@ -70,7 +70,7 @@ Every top-level file and directory in the repository root is classified below.
 | **CMake** | yes | `CMakeLists.txt`, `CMakePresets.json` | **Canonical** build system (C++20, layered static libs, CTest) |
 | **Makefile** | yes | `Makefile` | Optional wrapper around CMake; fix SPDX header (`GPL-3.0-or-later` → `Apache-2.0`) |
 | **vcpkg** | yes | `vcpkg.json` | **Required** for `libtorrent` and `curl[http2,ssl]` |
-| **Node / npm** | yes | `package.json`, `package-lock.json` | Required for `extension/scripts/build.mjs` and JS/Playwright tests |
+| **Node / npm** | yes | `package.json`, `package-lock.json` | Required for `extension/scripts/build.mjs` (`--check` enabled in CI) and JS/Playwright tests |
 | **GitHub Actions** | yes | `.github/workflows/*.yml` (9 workflows) | **Canonical** CI & release automation (`windows-release.yml`, `repo-hygiene.yml`, `fuzz.yml`, etc.) |
 | **GitLab CI** | yes | `.gitlab-ci.yml` | Mirror pipeline — currently **drifted** (`RADIUM_AUTHORITATIVE_VERSION: "2.0.0"`) |
 | **Git submodules** | yes | `.gitmodules` | 3 submodules: `third_party/brisk`, `third_party/cat-catch`, `third_party/N_m3u8DL-RE` |
@@ -92,8 +92,8 @@ Every top-level file and directory in the repository root is classified below.
 - **Should be removed, archived, or documented:**
   - Move `radium-core-backup-20261126-175220.zip` and untracked scratch dirs (`audit/`, `outreach/`, `redesign/`, `msix packages/`) out of the repo root.
   - Update `.gitlab-ci.yml` version variable from `"2.0.0"` to read `VERSION`, or mark it deprecated.
-  - Fix `Makefile` SPDX license header (`GPL-3.0-or-later` → `Apache-2.0`).
-  - Fix `scripts/validate_readmes.py` paths so it checks `docs/i18n/README.*.md`.
+  - Flagged for copyright-owner confirmation: `GPL-3.0-or-later` SPDX headers in `Makefile`, `src/packs/specialized_packs.hpp`, and `src/remote/remote_control.hpp`.
+  - Note: `scripts/validate_readmes.py` checks 12 README files cleanly in CI; `.github/workflows/repo-hygiene.yml` now runs `check_secrets.py` and `node extension/scripts/build.mjs --check`.
 
 ---
 

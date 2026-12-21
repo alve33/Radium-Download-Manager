@@ -4,6 +4,7 @@
 #include "ui/design/win32_theme_helpers.hpp"
 #include "ui/localization.hpp"
 #include "ui/render_cache.hpp"
+#include "common/win32_raii.hpp"
 #include "ui/startup_log_dialog.hpp"
 #include "ui/extension_setup_dialog.hpp"
 #include "security/admin_check.hpp"
@@ -146,12 +147,10 @@ void PaintSettingsCenterOverlayWin32(HDC hdc, DesktopView& view, const RECT& cli
 
             // Subtle divider line between rows (except last item)
             if (i + 1 < sv.visible_items.size()) {
-                HPEN hDivPen = CreatePen(PS_SOLID, 1, divider_col.ToWin32ColorRef());
-                HGDIOBJ oldDivPen = SelectObject(hdc, hDivPen);
+                win32::UniqueHPen hDivPen(CreatePen(PS_SOLID, 1, divider_col.ToWin32ColorRef()));
+                win32::UniqueSelectObject oldDivPen(hdc, hDivPen.get());
                 MoveToEx(hdc, rrc.left + 1, rrc.bottom, nullptr);
                 LineTo(hdc, rrc.right - 1, rrc.bottom);
-                SelectObject(hdc, oldDivPen);
-                DeleteObject(hDivPen);
             }
 
             // Setting label (prominent)
@@ -263,12 +262,12 @@ void PaintSettingsCenterOverlayWin32(HDC hdc, DesktopView& view, const RECT& cli
     if (ftr_fill.bottom > ftr_fill.top) {
         FillRectSolid(hdc, ftr_fill, window_bg);
     }
-    HPEN hFtrPen = CreatePen(PS_SOLID, 1, divider_col.ToWin32ColorRef());
-    HGDIOBJ oldFtrPen = SelectObject(hdc, hFtrPen);
-    MoveToEx(hdc, ftr_rc.left, ftr_rc.top, nullptr);
-    LineTo(hdc, ftr_rc.right, ftr_rc.top);
-    SelectObject(hdc, oldFtrPen);
-    DeleteObject(hFtrPen);
+    win32::UniqueHPen hFtrPen(CreatePen(PS_SOLID, 1, divider_col.ToWin32ColorRef()));
+    {
+        win32::UniqueSelectObject oldFtrPen(hdc, hFtrPen.get());
+        MoveToEx(hdc, ftr_rc.left, ftr_rc.top, nullptr);
+        LineTo(hdc, ftr_rc.right, ftr_rc.top);
+    }
 
     // Restore Defaults button
     RECT rst_rc = ToWinRect(sv.restore_defaults_rect);
@@ -550,17 +549,19 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
     ShowScrollBar(hwnd, SB_VERT, FALSE);
 
     HDC hdc = nullptr;
-    HBITMAP temp_hbm = nullptr;
-    HGDIOBJ temp_old_bm = nullptr;
+    win32::UniqueHDc owned_hdc;
+    win32::UniqueHBitmap owned_hbm;
+    win32::UniqueSelectObject owned_bm_sel(nullptr, nullptr);
     bool using_cached_backbuffer = false;
     if (ctx) {
         hdc = ctx->render_cache.EnsureBackbuffer(hdc_screen, w, h);
         using_cached_backbuffer = (hdc != nullptr);
     }
     if (!hdc) {
-        hdc = CreateCompatibleDC(hdc_screen);
-        temp_hbm = CreateCompatibleBitmap(hdc_screen, std::max(1, w), std::max(1, h));
-        temp_old_bm = SelectObject(hdc, temp_hbm);
+        owned_hdc.reset(CreateCompatibleDC(hdc_screen));
+        owned_hbm.reset(CreateCompatibleBitmap(hdc_screen, std::max(1, w), std::max(1, h)));
+        hdc = owned_hdc.get();
+        owned_bm_sel = win32::UniqueSelectObject(hdc, owned_hbm.get());
     }
     SetLayout(hdc_screen, 0);
     SetLayout(hdc, 0);
@@ -578,7 +579,7 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
     HFONT hFontBold = nullptr;
     HFONT hFontSmall = nullptr;
     HFONT hFontSmallBold = nullptr;
-    bool owns_fonts = false;
+    win32::UniqueHFont owned_title_font, owned_body_font, owned_bold_font, owned_small_font, owned_small_bold_font;
     if (ctx) {
         ctx->render_cache.EnsureFonts(m);
         hFontTitle = ctx->render_cache.hFontTitle;
@@ -588,29 +589,33 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
         hFontSmallBold = ctx->render_cache.hFontSmallBold;
     }
     if (!hFontTitle) {
-        owns_fonts = true;
-        hFontTitle = CreateFontW(
+        owned_title_font.reset(CreateFontW(
             -m.font_title_px, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        hFontBody = CreateFontW(
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+        owned_body_font.reset(CreateFontW(
             -m.font_body_px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        hFontBold = CreateFontW(
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+        owned_bold_font.reset(CreateFontW(
             -m.font_body_strong_px, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        hFontSmall = CreateFontW(
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+        owned_small_font.reset(CreateFontW(
             -m.font_caption_px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        hFontSmallBold = CreateFontW(
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+        owned_small_bold_font.reset(CreateFontW(
             -m.font_caption_px, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+        hFontTitle = owned_title_font.get();
+        hFontBody = owned_body_font.get();
+        hFontBold = owned_bold_font.get();
+        hFontSmall = owned_small_font.get();
+        hFontSmallBold = owned_small_bold_font.get();
     }
-    HGDIOBJ old_font = SelectObject(hdc, hFontBody);
+    win32::UniqueSelectObject old_font_guard(hdc, hFontBody);
 
     // Fixed left navigation rail with a flexible bottom anchored Settings item.
     RECT sidebar_rc = ToWinRect(geom.sidebar_rect);
@@ -1436,19 +1441,19 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
 
     int stat_r = DesignSystem::ScaleForDpi(4, m.dpi);
 
+    auto draw_status_dot = [&](int left_x, ColorRgba col) {
+        win32::UniqueHPen pen(CreatePen(PS_SOLID, 1, col.ToWin32ColorRef()));
+        win32::UniqueHBrush brush(CreateSolidBrush(col.ToWin32ColorRef()));
+        win32::UniqueSelectObject op(hdc, pen.get());
+        win32::UniqueSelectObject ob(hdc, brush.get());
+        Ellipse(hdc, left_x, timer_cy - stat_r, left_x + stat_r * 2, timer_cy + stat_r);
+    };
+
     // 4d. Browser Status Indicator & Label
     RECT brw_rc{counts_rc.right + 12, status_rc.top, counts_rc.right + DesignSystem::ScaleForDpi(125, m.dpi), status_rc.bottom};
     bool browser_active = sb.browser_ipc_listening && sb.browser_capture_enabled;
     ColorRgba brw_dot_color = browser_active ? ColorRgba(0x22, 0xC5, 0x5E) : (sb.browser_ipc_listening ? ColorRgba(0x3B, 0x82, 0xF6) : pal.text_muted);
-    HPEN hBrwPen = CreatePen(PS_SOLID, 1, brw_dot_color.ToWin32ColorRef());
-    HBRUSH hBrwBrush = CreateSolidBrush(brw_dot_color.ToWin32ColorRef());
-    HGDIOBJ op_brw = SelectObject(hdc, hBrwPen);
-    HGDIOBJ ob_brw = SelectObject(hdc, hBrwBrush);
-    Ellipse(hdc, brw_rc.left, timer_cy - stat_r, brw_rc.left + stat_r * 2, timer_cy + stat_r);
-    SelectObject(hdc, ob_brw);
-    SelectObject(hdc, op_brw);
-    DeleteObject(hBrwBrush);
-    DeleteObject(hBrwPen);
+    draw_status_dot(brw_rc.left, brw_dot_color);
 
     RECT brw_txt_rc{brw_rc.left + stat_r * 2 + 6, status_rc.top, brw_rc.right, status_rc.bottom};
     SelectObject(hdc, hFontSmallBold);
@@ -1459,15 +1464,7 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
     // 4e. Stream Workers Status Indicator & Label
     RECT wrk_rc{brw_rc.right + 12, status_rc.top, brw_rc.right + DesignSystem::ScaleForDpi(110, m.dpi), status_rc.bottom};
     ColorRgba wrk_dot_color = sb.workers_ready ? ColorRgba(0x22, 0xC5, 0x5E) : pal.accent_primary;
-    HPEN hWrkPen = CreatePen(PS_SOLID, 1, wrk_dot_color.ToWin32ColorRef());
-    HBRUSH hWrkBrush = CreateSolidBrush(wrk_dot_color.ToWin32ColorRef());
-    HGDIOBJ op_wrk = SelectObject(hdc, hWrkPen);
-    HGDIOBJ ob_wrk = SelectObject(hdc, hWrkBrush);
-    Ellipse(hdc, wrk_rc.left, timer_cy - stat_r, wrk_rc.left + stat_r * 2, timer_cy + stat_r);
-    SelectObject(hdc, ob_wrk);
-    SelectObject(hdc, op_wrk);
-    DeleteObject(hWrkBrush);
-    DeleteObject(hWrkPen);
+    draw_status_dot(wrk_rc.left, wrk_dot_color);
 
     RECT wrk_txt_rc{wrk_rc.left + stat_r * 2 + 6, status_rc.top, wrk_rc.right, status_rc.bottom};
     SelectObject(hdc, hFontSmallBold);
@@ -1478,15 +1475,7 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
     // 4f. Priority / Limiter State Indicator & Label
     RECT pri_rc{wrk_rc.right + 12, status_rc.top, wrk_rc.right + DesignSystem::ScaleForDpi(90, m.dpi), status_rc.bottom};
     ColorRgba dot_color = limiter ? pal.accent_primary : pal.surface_elevated;
-    HPEN hDotPen = CreatePen(PS_SOLID, 1, dot_color.ToWin32ColorRef());
-    HBRUSH hDotBrush = CreateSolidBrush(dot_color.ToWin32ColorRef());
-    HGDIOBJ op = SelectObject(hdc, hDotPen);
-    HGDIOBJ ob = SelectObject(hdc, hDotBrush);
-    Ellipse(hdc, pri_rc.left, timer_cy - stat_r, pri_rc.left + stat_r * 2, timer_cy + stat_r);
-    SelectObject(hdc, ob);
-    SelectObject(hdc, op);
-    DeleteObject(hDotBrush);
-    DeleteObject(hDotPen);
+    draw_status_dot(pri_rc.left, dot_color);
 
     RECT pri_txt_rc{pri_rc.left + stat_r * 2 + 6, status_rc.top, pri_rc.right, status_rc.bottom};
     SelectObject(hdc, hFontSmallBold);
@@ -1562,12 +1551,11 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
         RECT check_box{l.checkbox.left, cb_top, l.checkbox.left + cb_sz, cb_top + cb_sz};
         DrawRoundedBoxGdi(hdc, check_box, DesignSystem::ScaleForDpi(4, m.dpi), modal_bg, modal_border, 1);
         if (ctx->conflict_dialog_remember) {
-            HPEN pen = CreatePen(PS_SOLID, DesignSystem::ScaleForDpi(2, m.dpi), accent.ToWin32ColorRef());
-            HGDIOBJ old_pen = SelectObject(hdc, pen);
+            win32::UniqueHPen pen(CreatePen(PS_SOLID, DesignSystem::ScaleForDpi(2, m.dpi), accent.ToWin32ColorRef()));
+            win32::UniqueSelectObject old_pen(hdc, pen.get());
             MoveToEx(hdc, check_box.left + DesignSystem::ScaleForDpi(3, m.dpi), check_box.top + DesignSystem::ScaleForDpi(8, m.dpi), nullptr);
             LineTo(hdc, check_box.left + DesignSystem::ScaleForDpi(6, m.dpi), check_box.top + DesignSystem::ScaleForDpi(11, m.dpi));
             LineTo(hdc, check_box.left + DesignSystem::ScaleForDpi(13, m.dpi), check_box.top + DesignSystem::ScaleForDpi(4, m.dpi));
-            SelectObject(hdc, old_pen); DeleteObject(pen);
         }
         RECT check_label{check_box.right + DesignSystem::ScaleForDpi(8, m.dpi), l.checkbox.top,
                          l.checkbox.right, l.checkbox.bottom};
@@ -1626,14 +1614,7 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
         DrawTextW(hdc, L"Supports HTTP/HTTPS URLs, Magnet Links, and .torrent files", -1, &ov_sub, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    SelectObject(hdc, old_font);
-    if (owns_fonts) {
-        DeleteObject(hFontTitle);
-        DeleteObject(hFontBody);
-        DeleteObject(hFontBold);
-        DeleteObject(hFontSmall);
-        DeleteObject(hFontSmallBold);
-    }
+    old_font_guard.reset();
 
     SetLayout(hdc, 0);
     const int bx = std::clamp<int>(paint_rc.left, 0, std::max(0, w));
@@ -1643,11 +1624,8 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
     if (bw > 0 && bh > 0) {
         BitBlt(hdc_screen, bx, by, bw, bh, hdc, bx, by, SRCCOPY);
     }
-    if (!using_cached_backbuffer) {
-        SelectObject(hdc, temp_old_bm);
-        DeleteObject(temp_hbm);
-        DeleteDC(hdc);
-    }
+    owned_bm_sel.reset();
+    (void)using_cached_backbuffer;
     EndPaint(hwnd, &ps);
 }
 

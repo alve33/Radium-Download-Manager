@@ -15,6 +15,7 @@
 #include <cstring>
 #include <random>
 #include <sstream>
+#include <unordered_map>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1117,11 +1118,399 @@ bool Aria2RpcServer::CheckSecret(const std::string& token_param) const {
     return ConstantTimeEquals(token_param, "token:" + m_secret);
 }
 
+namespace {
+
+struct Aria2RpcContext {
+    Aria2RpcServer& server;
+    DownloadController& controller;
+    const std::string& secret;
+    std::string_view method;
+    const json::Value& id;
+    const json::Value& params;
+    size_t param_idx{1};
+
+    json::Value get_param(size_t offset) const {
+        if (!params.is_array() || param_idx + offset >= params.as_array().size()) return json::Value(nullptr);
+        return params.as_array()[param_idx + offset];
+    }
+};
+
+using Aria2HandlerFn = std::string(*)(const Aria2RpcContext&);
+
+std::string HandleAria2AddUri(const Aria2RpcContext& ctx) {
+    auto uris = ctx.get_param(0);
+    if (!uris.is_array() || uris.as_array().empty()) {
+        return MakeRpcError(ctx.id, -32602, "Missing URIs");
+    }
+    TaskModel t;
+    t.url = uris.as_array()[0].as_string();
+    auto opts = ctx.get_param(1);
+    if (opts.is_object()) {
+        if (opts["dir"].is_string() && !opts["dir"].as_string().empty()) {
+            std::error_code ec_dir;
+            const std::string default_dir_str = ctx.controller.GetSettings().default_download_dir;
+            std::filesystem::path base = std::filesystem::weakly_canonical(
+                PathSanitizer::Utf8ToPath(default_dir_str), ec_dir);
+            std::filesystem::path req_dir = std::filesystem::weakly_canonical(
+                PathSanitizer::Utf8ToPath(opts["dir"].as_string()), ec_dir);
+            auto base_str = base.native();
+            auto req_str = req_dir.native();
+            bool contained = !base_str.empty() && req_str.size() >= base_str.size() &&
+                std::equal(base_str.begin(), base_str.end(), req_str.begin(),
+                           [](wchar_t a, wchar_t b) { return towlower(a) == towlower(b); }) &&
+                (req_str.size() == base_str.size() ||
+                 req_str[base_str.size()] == L'\\' || req_str[base_str.size()] == L'/');
+            if (!contained) {
+                return MakeRpcError(ctx.id, -32602, "Invalid save directory: outside default download root");
+            }
+            t.save_dir = PathSanitizer::PathToUtf8(req_dir);
+        }
+        if (opts["out"].is_string() && !opts["out"].as_string().empty()) {
+            t.file_name = PathSanitizer::SanitizeFileName(opts["out"].as_string());
+        }
+        if (opts["referer"].is_string() && !opts["referer"].as_string().empty()) t.headers["Referer"] = opts["referer"].as_string();
+        if (opts["user-agent"].is_string() && !opts["user-agent"].as_string().empty()) t.headers["User-Agent"] = opts["user-agent"].as_string();
+    }
+    auto r = ctx.controller.AddTask(std::move(t), true);
+    if (!r.ok()) return MakeRpcError(ctx.id, 1, r.error ? r.error->message : "addUri failed");
+    return MakeRpcResult(ctx.id, json::Value(r.value->task_id));
+}
+
+std::string HandleAria2TellList(const Aria2RpcContext& ctx) {
+    json::Array arr;
+    for (const auto& t : ctx.controller.ListTasks()) {
+        bool match = (ctx.method == "aria2.tellActive" && (t.state == TaskState::kDownloading || t.state == TaskState::kProbing)) ||
+                     (ctx.method == "aria2.tellWaiting" && (t.state == TaskState::kQueued || t.state == TaskState::kPaused)) ||
+                     (ctx.method == "aria2.tellStopped" && (t.state == TaskState::kCompleted || t.state == TaskState::kFailed || t.state == TaskState::kCanceled));
+        if (match) {
+            json::Object item;
+            item["gid"] = t.task_id;
+            item["status"] = TaskStateToString(t.state);
+            item["totalLength"] = std::to_string(t.total_bytes);
+            item["completedLength"] = std::to_string(t.downloaded_bytes);
+            item["downloadSpeed"] = std::to_string(t.speed_bps);
+            arr.push_back(json::Value(std::move(item)));
+        }
+    }
+    return MakeRpcResult(ctx.id, json::Value(std::move(arr)));
+}
+
+std::string HandleAria2ChangeOption(const Aria2RpcContext& ctx) {
+    const json::Value opts = (ctx.method == "aria2.changeOption") ? ctx.get_param(1) : ctx.get_param(0);
+    if (!opts.is_object()) {
+        return MakeRpcError(ctx.id, -32602, "Options parameter must be an object");
+    }
+    auto s = ctx.controller.GetSettings();
+    bool changed = false;
+    if (opts["dir"].is_string() && !opts["dir"].as_string().empty()) {
+        s.default_download_dir = opts["dir"].as_string();
+        changed = true;
+    }
+    if (opts["max-concurrent-downloads"].is_string()) {
+        try {
+            s.max_concurrent_tasks = static_cast<uint32_t>(std::clamp(std::stoi(opts["max-concurrent-downloads"].as_string()), 1, 32));
+            changed = true;
+        } catch (const std::exception&) {}
+    }
+    if (opts["max-overall-download-limit"].is_string()) {
+        try {
+            s.speed_limit_bps = static_cast<uint64_t>(std::max<int64_t>(0, std::stoll(opts["max-overall-download-limit"].as_string())));
+            changed = true;
+        } catch (const std::exception&) {}
+    }
+    if (opts["split"].is_string()) {
+        try {
+            s.default_connections_per_task = static_cast<uint32_t>(std::clamp(std::stoi(opts["split"].as_string()), 1, 128));
+            changed = true;
+        } catch (const std::exception&) {}
+    }
+    if (changed) {
+        auto ur = ctx.controller.UpdateSettings(s);
+        if (!ur.ok()) return MakeRpcError(ctx.id, 1, ur.error ? ur.error->message : "Failed to apply options");
+    }
+    return MakeRpcResult(ctx.id, json::Value("OK"));
+}
+
+std::string HandleAria2GetNotifications(const Aria2RpcContext& ctx) {
+    static std::mutex s_notify_mu;
+    static Aria2SeenState s_seen;
+    Aria2Snapshot snap;
+    for (const auto& t : ctx.controller.ListTasks()) {
+        Aria2RowState row;
+        row.gid = t.task_id;
+        switch (t.state) {
+            case TaskState::kDownloading:
+            case TaskState::kProbing:
+            case TaskState::kMuxing:
+            case TaskState::kVerifying:
+            case TaskState::kFinalizing:
+                row.status = "active";
+                break;
+            case TaskState::kPaused:
+                row.status = "paused";
+                break;
+            case TaskState::kCompleted:
+                row.status = "complete";
+                break;
+            case TaskState::kFailed:
+            case TaskState::kCanceled:
+                row.status = "error";
+                break;
+            default:
+                row.status = "waiting";
+                break;
+        }
+        snap.rows.push_back(std::move(row));
+    }
+    std::vector<Aria2Notification> notes;
+    {
+        std::lock_guard<std::mutex> lk(s_notify_mu);
+        notes = DiffAria2Notifications(s_seen, snap);
+        s_seen = Aria2SeenState::FromSnapshot(snap);
+    }
+    json::Array arr;
+    for (const auto& n : notes) {
+        arr.push_back(json::Value(FormatAria2NotificationJson(n)));
+    }
+    return MakeRpcResult(ctx.id, json::Value(std::move(arr)));
+}
+
+std::string HandleAria2Multicall(const Aria2RpcContext& ctx) {
+    auto calls = ctx.get_param(0);
+    if (!calls.is_array()) return MakeRpcError(ctx.id, -32602, "Invalid multicall params");
+    json::Array out;
+    for (const auto& c : calls.as_array()) {
+        if (!c.is_object()) continue;
+        std::string sub_method = c["methodName"].is_string()
+            ? c["methodName"].as_string()
+            : c["method"].as_string();
+        if (sub_method == "system.multicall") {
+            json::Object fault;
+            fault["code"] = static_cast<int64_t>(-32602);
+            fault["message"] = "Nested system.multicall is not allowed";
+            out.push_back(json::Value(std::move(fault)));
+            continue;
+        }
+        json::Object sub;
+        sub["jsonrpc"] = "2.0";
+        sub["id"] = ctx.id;
+        sub["method"] = sub_method;
+        json::Array sub_params;
+        bool has_token = false;
+        if (c["params"].is_array() && !c["params"].as_array().empty()) {
+            const auto& first = c["params"].as_array()[0];
+            if (first.is_string() && first.as_string().rfind("token:", 0) == 0) {
+                has_token = true;
+            }
+        }
+        if (!has_token) {
+            sub_params.push_back(json::Value("token:" + ctx.secret));
+        }
+        if (c["params"].is_array()) {
+            for (const auto& p : c["params"].as_array()) {
+                sub_params.push_back(p);
+            }
+        }
+        sub["params"] = json::Value(std::move(sub_params));
+        auto sub_resp = json::Parse(ctx.server.HandleJsonRpc(json::Value(std::move(sub)).dump()));
+        if (sub_resp.is_object() && sub_resp["error"].is_null()) {
+            json::Array wrap;
+            wrap.push_back(sub_resp["result"]);
+            out.push_back(json::Value(std::move(wrap)));
+        } else if (sub_resp.is_object() && !sub_resp["error"].is_null()) {
+            out.push_back(sub_resp["error"]);
+        } else {
+            json::Object fault;
+            fault["code"] = static_cast<int64_t>(-32603);
+            fault["message"] = "Internal error";
+            out.push_back(json::Value(std::move(fault)));
+        }
+    }
+    return MakeRpcResult(ctx.id, json::Value(std::move(out)));
+}
+
+const std::unordered_map<std::string_view, Aria2HandlerFn>& GetAria2RpcHandlers() {
+    static const std::unordered_map<std::string_view, Aria2HandlerFn> kHandlers = {
+        {"aria2.getVersion", [](const Aria2RpcContext& ctx) {
+            json::Object res;
+            res["version"] = "1.37.0";
+            return MakeRpcResult(ctx.id, json::Value(std::move(res)));
+        }},
+        {"aria2.addUri", &HandleAria2AddUri},
+        {"aria2.tellActive", &HandleAria2TellList},
+        {"aria2.tellWaiting", &HandleAria2TellList},
+        {"aria2.tellStopped", &HandleAria2TellList},
+        {"aria2.pause", [](const Aria2RpcContext& ctx) {
+            std::string gid = ctx.get_param(0).as_string();
+            auto r = ctx.controller.PauseTask(gid);
+            return r.ok() ? MakeRpcResult(ctx.id, json::Value(gid)) : MakeRpcError(ctx.id, 1, "Task not found");
+        }},
+        {"aria2.forcePause", [](const Aria2RpcContext& ctx) {
+            std::string gid = ctx.get_param(0).as_string();
+            auto r = ctx.controller.PauseTask(gid);
+            return r.ok() ? MakeRpcResult(ctx.id, json::Value(gid)) : MakeRpcError(ctx.id, 1, "Task not found");
+        }},
+        {"aria2.unpause", [](const Aria2RpcContext& ctx) {
+            std::string gid = ctx.get_param(0).as_string();
+            auto r = ctx.controller.ResumeTask(gid);
+            return r.ok() ? MakeRpcResult(ctx.id, json::Value(gid)) : MakeRpcError(ctx.id, 1, "Task not found");
+        }},
+        {"aria2.remove", [](const Aria2RpcContext& ctx) {
+            std::string gid = ctx.get_param(0).as_string();
+            auto r = ctx.controller.RemoveTask(gid, false);
+            return r.ok() ? MakeRpcResult(ctx.id, json::Value(gid)) : MakeRpcError(ctx.id, 1, "Task not found");
+        }},
+        {"aria2.forceRemove", [](const Aria2RpcContext& ctx) {
+            std::string gid = ctx.get_param(0).as_string();
+            auto r = ctx.controller.RemoveTask(gid, false);
+            return r.ok() ? MakeRpcResult(ctx.id, json::Value(gid)) : MakeRpcError(ctx.id, 1, "Task not found");
+        }},
+        {"aria2.tellStatus", [](const Aria2RpcContext& ctx) {
+            std::string gid = ctx.get_param(0).as_string();
+            auto t_opt = ctx.controller.GetTask(gid);
+            if (!t_opt.has_value()) return MakeRpcError(ctx.id, 1, "Task not found");
+            const auto& t = *t_opt;
+            json::Object item;
+            item["gid"] = t.task_id;
+            item["status"] = TaskStateToString(t.state);
+            item["totalLength"] = std::to_string(t.total_bytes);
+            item["completedLength"] = std::to_string(t.downloaded_bytes);
+            item["downloadSpeed"] = std::to_string(t.speed_bps);
+            item["dir"] = t.save_dir;
+            item["connections"] = std::to_string(std::max<uint32_t>(1u, t.max_connections));
+            return MakeRpcResult(ctx.id, json::Value(std::move(item)));
+        }},
+        {"aria2.getFiles", [](const Aria2RpcContext& ctx) {
+            std::string gid = ctx.get_param(0).as_string();
+            auto t_opt = ctx.controller.GetTask(gid);
+            if (!t_opt.has_value()) return MakeRpcError(ctx.id, 1, "Task not found");
+            json::Array files;
+            json::Object f;
+            f["index"] = "1";
+            f["path"] = (std::filesystem::path(t_opt->save_dir) / t_opt->file_name).string();
+            f["length"] = std::to_string(t_opt->total_bytes);
+            f["completedLength"] = std::to_string(t_opt->downloaded_bytes);
+            f["selected"] = "true";
+            files.push_back(json::Value(std::move(f)));
+            return MakeRpcResult(ctx.id, json::Value(std::move(files)));
+        }},
+        {"aria2.getUris", [](const Aria2RpcContext& ctx) {
+            std::string gid = ctx.get_param(0).as_string();
+            auto t_opt = ctx.controller.GetTask(gid);
+            if (!t_opt.has_value()) return MakeRpcError(ctx.id, 1, "Task not found");
+            json::Array uris;
+            json::Object u;
+            u["uri"] = t_opt->url;
+            u["status"] = (t_opt->state == TaskState::kDownloading) ? "used" : "waiting";
+            uris.push_back(json::Value(std::move(u)));
+            return MakeRpcResult(ctx.id, json::Value(std::move(uris)));
+        }},
+        {"aria2.getPeers", [](const Aria2RpcContext& ctx) { return MakeRpcResult(ctx.id, json::Value(json::Array{})); }},
+        {"aria2.getServers", [](const Aria2RpcContext& ctx) { return MakeRpcResult(ctx.id, json::Value(json::Array{})); }},
+        {"aria2.pauseAll", [](const Aria2RpcContext& ctx) { ctx.controller.PauseAllTasks(); return MakeRpcResult(ctx.id, json::Value("OK")); }},
+        {"aria2.forcePauseAll", [](const Aria2RpcContext& ctx) { ctx.controller.PauseAllTasks(); return MakeRpcResult(ctx.id, json::Value("OK")); }},
+        {"aria2.unpauseAll", [](const Aria2RpcContext& ctx) { ctx.controller.StartAllTasks(); return MakeRpcResult(ctx.id, json::Value("OK")); }},
+        {"aria2.purgeDownloadResult", [](const Aria2RpcContext& ctx) {
+            for (const auto& t : ctx.controller.ListTasks()) {
+                if (t.state == TaskState::kCompleted || t.state == TaskState::kFailed || t.state == TaskState::kCanceled) {
+                    (void)ctx.controller.RemoveTask(t.task_id, false);
+                }
+            }
+            return MakeRpcResult(ctx.id, json::Value("OK"));
+        }},
+        {"aria2.removeDownloadResult", [](const Aria2RpcContext& ctx) {
+            (void)ctx.controller.RemoveTask(ctx.get_param(0).as_string(), false);
+            return MakeRpcResult(ctx.id, json::Value("OK"));
+        }},
+        {"aria2.getGlobalStat", [](const Aria2RpcContext& ctx) {
+            uint64_t total_speed = 0;
+            int num_active = 0, num_waiting = 0, num_stopped = 0;
+            for (const auto& t : ctx.controller.ListTasks()) {
+                if (t.state == TaskState::kDownloading || t.state == TaskState::kProbing) {
+                    ++num_active;
+                    total_speed += t.speed_bps;
+                } else if (t.state == TaskState::kQueued || t.state == TaskState::kPaused) {
+                    ++num_waiting;
+                } else {
+                    ++num_stopped;
+                }
+            }
+            json::Object stat;
+            stat["downloadSpeed"] = std::to_string(total_speed);
+            stat["uploadSpeed"] = "0";
+            stat["numActive"] = std::to_string(num_active);
+            stat["numWaiting"] = std::to_string(num_waiting);
+            stat["numStopped"] = std::to_string(num_stopped);
+            stat["numStoppedTotal"] = std::to_string(num_stopped);
+            return MakeRpcResult(ctx.id, json::Value(std::move(stat)));
+        }},
+        {"aria2.getGlobalOption", [](const Aria2RpcContext& ctx) {
+            const auto s = ctx.controller.GetSettings();
+            json::Object opts;
+            opts["dir"] = s.default_download_dir;
+            opts["max-concurrent-downloads"] = std::to_string(s.max_concurrent_tasks);
+            opts["max-overall-download-limit"] = std::to_string(s.speed_limit_bps);
+            opts["split"] = std::to_string(s.default_connections_per_task);
+            return MakeRpcResult(ctx.id, json::Value(std::move(opts)));
+        }},
+        {"aria2.getOption", [](const Aria2RpcContext& ctx) {
+            const auto s = ctx.controller.GetSettings();
+            json::Object opts;
+            opts["dir"] = s.default_download_dir;
+            opts["max-concurrent-downloads"] = std::to_string(s.max_concurrent_tasks);
+            opts["max-overall-download-limit"] = std::to_string(s.speed_limit_bps);
+            opts["split"] = std::to_string(s.default_connections_per_task);
+            return MakeRpcResult(ctx.id, json::Value(std::move(opts)));
+        }},
+        {"aria2.changeGlobalOption", &HandleAria2ChangeOption},
+        {"aria2.changeOption", &HandleAria2ChangeOption},
+        {"aria2.getSessionInfo", [](const Aria2RpcContext& ctx) {
+            json::Object info;
+            info["sessionId"] = "radium-aria2-session";
+            return MakeRpcResult(ctx.id, json::Value(std::move(info)));
+        }},
+        {"aria2.saveSession", [](const Aria2RpcContext& ctx) { return MakeRpcResult(ctx.id, json::Value("OK")); }},
+        {"system.listMethods", [](const Aria2RpcContext& ctx) {
+            json::Array methods;
+            for (const char* m : {
+                     "aria2.addUri", "aria2.remove", "aria2.forceRemove", "aria2.pause",
+                     "aria2.pauseAll", "aria2.forcePause", "aria2.forcePauseAll",
+                     "aria2.unpause", "aria2.unpauseAll", "aria2.tellStatus",
+                     "aria2.getUris", "aria2.getFiles", "aria2.getPeers", "aria2.getServers",
+                     "aria2.tellActive", "aria2.tellWaiting", "aria2.tellStopped",
+                     "aria2.changeOption", "aria2.getOption", "aria2.getGlobalOption",
+                     "aria2.changeGlobalOption", "aria2.getGlobalStat",
+                     "aria2.purgeDownloadResult", "aria2.removeDownloadResult",
+                     "aria2.getVersion", "aria2.getSessionInfo", "aria2.saveSession",
+                     "aria2.getNotifications",
+                     "system.multicall", "system.listMethods", "system.listNotifications"}) {
+                methods.push_back(json::Value(std::string(m)));
+            }
+            return MakeRpcResult(ctx.id, json::Value(std::move(methods)));
+        }},
+        {"aria2.getNotifications", &HandleAria2GetNotifications},
+        {"system.listNotifications", [](const Aria2RpcContext& ctx) {
+            json::Array notes;
+            for (const char* n : {
+                     "aria2.onDownloadStart", "aria2.onDownloadPause",
+                     "aria2.onDownloadStop", "aria2.onDownloadComplete",
+                     "aria2.onDownloadError", "aria2.onBtDownloadComplete"}) {
+                notes.push_back(json::Value(std::string(n)));
+            }
+            return MakeRpcResult(ctx.id, json::Value(std::move(notes)));
+        }},
+        {"system.multicall", &HandleAria2Multicall},
+    };
+    return kHandlers;
+}
+
+} // namespace
+
 std::string Aria2RpcServer::HandleJsonRpc(const std::string& json_body) {
     json::Value req;
     try {
         req = json::Parse(json_body);
-    } catch (...) {
+    } catch (const std::exception&) {
         return MakeRpcError(json::Value(nullptr), -32700, "Parse error");
     }
     if (!req.is_object()) {
@@ -1131,383 +1520,19 @@ std::string Aria2RpcServer::HandleJsonRpc(const std::string& json_body) {
     std::string method = req["method"].as_string();
     const auto& params = req["params"];
 
+    // Centralized constant-time secret verification middleware.
     if (m_secret.empty() || !params.is_array() || params.as_array().empty() ||
         !CheckSecret(params.as_array()[0].as_string())) {
         return MakeRpcError(id, 1, "Unauthorized");
     }
-    size_t param_idx = 1;
 
-    auto get_param = [&](size_t offset) -> json::Value {
-        if (!params.is_array() || param_idx + offset >= params.as_array().size()) return json::Value(nullptr);
-        return params.as_array()[param_idx + offset];
-    };
-
-    if (method == "aria2.getVersion") {
-        json::Object res;
-        res["version"] = "1.37.0";
-        return MakeRpcResult(id, json::Value(std::move(res)));
+    const auto& handlers = GetAria2RpcHandlers();
+    auto it = handlers.find(method);
+    if (it == handlers.end()) {
+        return MakeRpcError(id, -32601, "Method not found: " + method);
     }
-
-    if (method == "aria2.addUri") {
-        auto uris = get_param(0);
-        if (!uris.is_array() || uris.as_array().empty()) {
-            return MakeRpcError(id, -32602, "Missing URIs");
-        }
-        TaskModel t;
-        t.url = uris.as_array()[0].as_string();
-        auto opts = get_param(1);
-        if (opts.is_object()) {
-            if (opts["dir"].is_string() && !opts["dir"].as_string().empty()) {
-                std::error_code ec_dir;
-                const std::string default_dir_str = m_controller.GetSettings().default_download_dir;
-                std::filesystem::path base = std::filesystem::weakly_canonical(
-                    PathSanitizer::Utf8ToPath(default_dir_str), ec_dir);
-                std::filesystem::path req_dir = std::filesystem::weakly_canonical(
-                    PathSanitizer::Utf8ToPath(opts["dir"].as_string()), ec_dir);
-                auto base_str = base.native();
-                auto req_str = req_dir.native();
-                bool contained = !base_str.empty() && req_str.size() >= base_str.size() &&
-                    std::equal(base_str.begin(), base_str.end(), req_str.begin(),
-                               [](wchar_t a, wchar_t b) { return towlower(a) == towlower(b); }) &&
-                    (req_str.size() == base_str.size() ||
-                     req_str[base_str.size()] == L'\\' || req_str[base_str.size()] == L'/');
-                if (!contained) {
-                    return MakeRpcError(id, -32602, "Invalid save directory: outside default download root");
-                }
-                t.save_dir = PathSanitizer::PathToUtf8(req_dir);
-            }
-            if (opts["out"].is_string() && !opts["out"].as_string().empty()) {
-                t.file_name = PathSanitizer::SanitizeFileName(opts["out"].as_string());
-            }
-            if (opts["referer"].is_string() && !opts["referer"].as_string().empty()) t.headers["Referer"] = opts["referer"].as_string();
-            if (opts["user-agent"].is_string() && !opts["user-agent"].as_string().empty()) t.headers["User-Agent"] = opts["user-agent"].as_string();
-        }
-        auto r = m_controller.AddTask(std::move(t), true);
-        if (!r.ok()) return MakeRpcError(id, 1, r.error ? r.error->message : "addUri failed");
-        return MakeRpcResult(id, json::Value(r.value->task_id));
-    }
-
-    if (method == "aria2.tellActive" || method == "aria2.tellWaiting" || method == "aria2.tellStopped") {
-        json::Array arr;
-        for (const auto& t : m_controller.ListTasks()) {
-            bool match = (method == "aria2.tellActive" && (t.state == TaskState::kDownloading || t.state == TaskState::kProbing)) ||
-                         (method == "aria2.tellWaiting" && (t.state == TaskState::kQueued || t.state == TaskState::kPaused)) ||
-                         (method == "aria2.tellStopped" && (t.state == TaskState::kCompleted || t.state == TaskState::kFailed || t.state == TaskState::kCanceled));
-            if (match) {
-                json::Object item;
-                item["gid"] = t.task_id;
-                item["status"] = TaskStateToString(t.state);
-                item["totalLength"] = std::to_string(t.total_bytes);
-                item["completedLength"] = std::to_string(t.downloaded_bytes);
-                item["downloadSpeed"] = std::to_string(t.speed_bps);
-                arr.push_back(json::Value(std::move(item)));
-            }
-        }
-        return MakeRpcResult(id, json::Value(std::move(arr)));
-    }
-
-    if (method == "aria2.pause" || method == "aria2.forcePause") {
-        std::string gid = get_param(0).as_string();
-        auto r = m_controller.PauseTask(gid);
-        if (!r.ok()) return MakeRpcError(id, 1, "Task not found");
-        return MakeRpcResult(id, json::Value(gid));
-    }
-
-    if (method == "aria2.unpause") {
-        std::string gid = get_param(0).as_string();
-        auto r = m_controller.ResumeTask(gid);
-        if (!r.ok()) return MakeRpcError(id, 1, "Task not found");
-        return MakeRpcResult(id, json::Value(gid));
-    }
-
-    if (method == "aria2.remove" || method == "aria2.forceRemove") {
-        std::string gid = get_param(0).as_string();
-        auto r = m_controller.RemoveTask(gid, false);
-        if (!r.ok()) return MakeRpcError(id, 1, "Task not found");
-        return MakeRpcResult(id, json::Value(gid));
-    }
-
-    if (method == "aria2.tellStatus") {
-        std::string gid = get_param(0).as_string();
-        auto t_opt = m_controller.GetTask(gid);
-        if (!t_opt.has_value()) return MakeRpcError(id, 1, "Task not found");
-        const auto& t = *t_opt;
-        json::Object item;
-        item["gid"] = t.task_id;
-        item["status"] = TaskStateToString(t.state);
-        item["totalLength"] = std::to_string(t.total_bytes);
-        item["completedLength"] = std::to_string(t.downloaded_bytes);
-        item["downloadSpeed"] = std::to_string(t.speed_bps);
-        item["dir"] = t.save_dir;
-        item["connections"] = std::to_string(std::max<uint32_t>(1u, t.max_connections));
-        return MakeRpcResult(id, json::Value(std::move(item)));
-    }
-
-    if (method == "aria2.getFiles") {
-        std::string gid = get_param(0).as_string();
-        auto t_opt = m_controller.GetTask(gid);
-        if (!t_opt.has_value()) return MakeRpcError(id, 1, "Task not found");
-        json::Array files;
-        json::Object f;
-        f["index"] = "1";
-        f["path"] = (std::filesystem::path(t_opt->save_dir) / t_opt->file_name).string();
-        f["length"] = std::to_string(t_opt->total_bytes);
-        f["completedLength"] = std::to_string(t_opt->downloaded_bytes);
-        f["selected"] = "true";
-        files.push_back(json::Value(std::move(f)));
-        return MakeRpcResult(id, json::Value(std::move(files)));
-    }
-
-    if (method == "aria2.getUris") {
-        std::string gid = get_param(0).as_string();
-        auto t_opt = m_controller.GetTask(gid);
-        if (!t_opt.has_value()) return MakeRpcError(id, 1, "Task not found");
-        json::Array uris;
-        json::Object u;
-        u["uri"] = t_opt->url;
-        u["status"] = (t_opt->state == TaskState::kDownloading) ? "used" : "waiting";
-        uris.push_back(json::Value(std::move(u)));
-        return MakeRpcResult(id, json::Value(std::move(uris)));
-    }
-
-    if (method == "aria2.getPeers" || method == "aria2.getServers") {
-        return MakeRpcResult(id, json::Value(json::Array{}));
-    }
-
-    if (method == "aria2.pauseAll" || method == "aria2.forcePauseAll") {
-        m_controller.PauseAllTasks();
-        return MakeRpcResult(id, json::Value("OK"));
-    }
-
-    if (method == "aria2.unpauseAll") {
-        m_controller.StartAllTasks();
-        return MakeRpcResult(id, json::Value("OK"));
-    }
-
-    if (method == "aria2.purgeDownloadResult") {
-        for (const auto& t : m_controller.ListTasks()) {
-            if (t.state == TaskState::kCompleted || t.state == TaskState::kFailed || t.state == TaskState::kCanceled) {
-                (void)m_controller.RemoveTask(t.task_id, false);
-            }
-        }
-        return MakeRpcResult(id, json::Value("OK"));
-    }
-
-    if (method == "aria2.removeDownloadResult") {
-        std::string gid = get_param(0).as_string();
-        (void)m_controller.RemoveTask(gid, false);
-        return MakeRpcResult(id, json::Value("OK"));
-    }
-
-    if (method == "aria2.getGlobalStat") {
-        uint64_t total_speed = 0;
-        int num_active = 0, num_waiting = 0, num_stopped = 0;
-        for (const auto& t : m_controller.ListTasks()) {
-            if (t.state == TaskState::kDownloading || t.state == TaskState::kProbing) {
-                ++num_active;
-                total_speed += t.speed_bps;
-            } else if (t.state == TaskState::kQueued || t.state == TaskState::kPaused) {
-                ++num_waiting;
-            } else {
-                ++num_stopped;
-            }
-        }
-        json::Object stat;
-        stat["downloadSpeed"] = std::to_string(total_speed);
-        stat["uploadSpeed"] = "0";
-        stat["numActive"] = std::to_string(num_active);
-        stat["numWaiting"] = std::to_string(num_waiting);
-        stat["numStopped"] = std::to_string(num_stopped);
-        stat["numStoppedTotal"] = std::to_string(num_stopped);
-        return MakeRpcResult(id, json::Value(std::move(stat)));
-    }
-
-    if (method == "aria2.getGlobalOption" || method == "aria2.getOption") {
-        const auto s = m_controller.GetSettings();
-        json::Object opts;
-        opts["dir"] = s.default_download_dir;
-        opts["max-concurrent-downloads"] = std::to_string(s.max_concurrent_tasks);
-        opts["max-overall-download-limit"] = std::to_string(s.speed_limit_bps);
-        opts["split"] = std::to_string(s.default_connections_per_task);
-        return MakeRpcResult(id, json::Value(std::move(opts)));
-    }
-
-    if (method == "aria2.changeGlobalOption" || method == "aria2.changeOption") {
-        // For aria2.changeOption(gid, options), options is index 1; for changeGlobalOption(options), index 0.
-        const json::Value opts = (method == "aria2.changeOption") ? get_param(1) : get_param(0);
-        if (!opts.is_object()) {
-            return MakeRpcError(id, -32602, "Options parameter must be an object");
-        }
-        auto s = m_controller.GetSettings();
-        bool changed = false;
-        if (opts["dir"].is_string() && !opts["dir"].as_string().empty()) {
-            s.default_download_dir = opts["dir"].as_string();
-            changed = true;
-        }
-        if (opts["max-concurrent-downloads"].is_string()) {
-            try {
-                s.max_concurrent_tasks = static_cast<uint32_t>(std::clamp(std::stoi(opts["max-concurrent-downloads"].as_string()), 1, 32));
-                changed = true;
-            } catch (...) {}
-        }
-        if (opts["max-overall-download-limit"].is_string()) {
-            try {
-                s.speed_limit_bps = static_cast<uint64_t>(std::max<int64_t>(0, std::stoll(opts["max-overall-download-limit"].as_string())));
-                changed = true;
-            } catch (...) {}
-        }
-        if (opts["split"].is_string()) {
-            try {
-                s.default_connections_per_task = static_cast<uint32_t>(std::clamp(std::stoi(opts["split"].as_string()), 1, 128));
-                changed = true;
-            } catch (...) {}
-        }
-        if (changed) {
-            auto ur = m_controller.UpdateSettings(s);
-            if (!ur.ok()) return MakeRpcError(id, 1, ur.error ? ur.error->message : "Failed to apply options");
-        }
-        return MakeRpcResult(id, json::Value("OK"));
-    }
-
-    if (method == "aria2.getSessionInfo") {
-        json::Object info;
-        info["sessionId"] = "radium-aria2-session";
-        return MakeRpcResult(id, json::Value(std::move(info)));
-    }
-
-    if (method == "aria2.saveSession") {
-        return MakeRpcResult(id, json::Value("OK"));
-    }
-
-    if (method == "system.listMethods") {
-        json::Array methods;
-        for (const char* m : {
-                 "aria2.addUri", "aria2.remove", "aria2.forceRemove", "aria2.pause",
-                 "aria2.pauseAll", "aria2.forcePause", "aria2.forcePauseAll",
-                 "aria2.unpause", "aria2.unpauseAll", "aria2.tellStatus",
-                 "aria2.getUris", "aria2.getFiles", "aria2.getPeers", "aria2.getServers",
-                 "aria2.tellActive", "aria2.tellWaiting", "aria2.tellStopped",
-                 "aria2.changeOption", "aria2.getOption", "aria2.getGlobalOption",
-                 "aria2.changeGlobalOption", "aria2.getGlobalStat",
-                 "aria2.purgeDownloadResult", "aria2.removeDownloadResult",
-                 "aria2.getVersion", "aria2.getSessionInfo", "aria2.saveSession",
-                 "aria2.getNotifications",
-                 "system.multicall", "system.listMethods", "system.listNotifications"}) {
-            methods.push_back(json::Value(std::string(m)));
-        }
-        return MakeRpcResult(id, json::Value(std::move(methods)));
-    }
-
-    if (method == "aria2.getNotifications") {
-        static std::mutex s_notify_mu;
-        static Aria2SeenState s_seen;
-        Aria2Snapshot snap;
-        for (const auto& t : m_controller.ListTasks()) {
-            Aria2RowState row;
-            row.gid = t.task_id;
-            switch (t.state) {
-                case TaskState::kDownloading:
-                case TaskState::kProbing:
-                case TaskState::kMuxing:
-                case TaskState::kVerifying:
-                case TaskState::kFinalizing:
-                    row.status = "active";
-                    break;
-                case TaskState::kPaused:
-                    row.status = "paused";
-                    break;
-                case TaskState::kCompleted:
-                    row.status = "complete";
-                    break;
-                case TaskState::kFailed:
-                case TaskState::kCanceled:
-                    row.status = "error";
-                    break;
-                default:
-                    row.status = "waiting";
-                    break;
-            }
-            snap.rows.push_back(std::move(row));
-        }
-        std::vector<Aria2Notification> notes;
-        {
-            std::lock_guard<std::mutex> lk(s_notify_mu);
-            notes = DiffAria2Notifications(s_seen, snap);
-            s_seen = Aria2SeenState::FromSnapshot(snap);
-        }
-        json::Array arr;
-        for (const auto& n : notes) {
-            arr.push_back(json::Value(FormatAria2NotificationJson(n)));
-        }
-        return MakeRpcResult(id, json::Value(std::move(arr)));
-    }
-
-    if (method == "system.listNotifications") {
-        json::Array notes;
-        for (const char* n : {
-                 "aria2.onDownloadStart", "aria2.onDownloadPause",
-                 "aria2.onDownloadStop", "aria2.onDownloadComplete",
-                 "aria2.onDownloadError", "aria2.onBtDownloadComplete"}) {
-            notes.push_back(json::Value(std::string(n)));
-        }
-        return MakeRpcResult(id, json::Value(std::move(notes)));
-    }
-
-    if (method == "system.multicall") {
-        auto calls = get_param(0);
-        if (!calls.is_array()) return MakeRpcError(id, -32602, "Invalid multicall params");
-        json::Array out;
-        for (const auto& c : calls.as_array()) {
-            if (!c.is_object()) continue;
-            std::string sub_method = c["methodName"].is_string()
-                ? c["methodName"].as_string()
-                : c["method"].as_string();
-            if (sub_method == "system.multicall") {
-                json::Object fault;
-                fault["code"] = static_cast<int64_t>(-32602);
-                fault["message"] = "Nested system.multicall is not allowed";
-                out.push_back(json::Value(std::move(fault)));
-                continue;
-            }
-            json::Object sub;
-            sub["jsonrpc"] = "2.0";
-            sub["id"] = id;
-            sub["method"] = sub_method;
-            json::Array sub_params;
-            bool has_token = false;
-            if (c["params"].is_array() && !c["params"].as_array().empty()) {
-                const auto& first = c["params"].as_array()[0];
-                if (first.is_string() && first.as_string().rfind("token:", 0) == 0) {
-                    has_token = true;
-                }
-            }
-            if (!has_token) {
-                sub_params.push_back(json::Value("token:" + m_secret));
-            }
-            if (c["params"].is_array()) {
-                for (const auto& p : c["params"].as_array()) {
-                    sub_params.push_back(p);
-                }
-            }
-            sub["params"] = json::Value(std::move(sub_params));
-            auto sub_resp = json::Parse(HandleJsonRpc(json::Value(std::move(sub)).dump()));
-            if (sub_resp.is_object() && sub_resp["error"].is_null()) {
-                json::Array wrap;
-                wrap.push_back(sub_resp["result"]);
-                out.push_back(json::Value(std::move(wrap)));
-            } else if (sub_resp.is_object() && !sub_resp["error"].is_null()) {
-                out.push_back(sub_resp["error"]);
-            } else {
-                json::Object fault;
-                fault["code"] = static_cast<int64_t>(-32603);
-                fault["message"] = "Internal error";
-                out.push_back(json::Value(std::move(fault)));
-            }
-        }
-        return MakeRpcResult(id, json::Value(std::move(out)));
-    }
-
-    return MakeRpcError(id, -32601, "Method not found: " + method);
+    Aria2RpcContext ctx{*this, m_controller, m_secret, method, id, params, 1};
+    return it->second(ctx);
 }
 
 bool Aria2RpcServer::Start(uint16_t port) {

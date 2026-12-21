@@ -114,7 +114,7 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         if (!ctx || !ctx->controller) return;
                         auto alive = ctx->alive_flag;
                         auto* controller = ctx->controller;
-                        std::thread([hwnd, alive, controller, dropped]() {
+                        ctx->task_runner.Post([hwnd, alive, controller, dropped]() {
                             if (!alive || !alive->load(std::memory_order_acquire)) return;
                             TaskModel t;
                             t.url = dropped;
@@ -122,7 +122,7 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                             if (alive->load(std::memory_order_acquire) && IsWindow(hwnd)) {
                                 InvalidateRect(hwnd, nullptr, FALSE);
                             }
-                        }).detach();
+                        });
                     }
                 }, [hwnd, ctx](bool active) {
                     if (ctx && ctx->view) {
@@ -161,11 +161,11 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             }
             ctx->hotkey_registered = (RegisterHotKey(hwnd, IDHOT_SHOW_RADIUM, MOD_CONTROL | MOD_ALT, 'R') != FALSE);
             int edit_font_sz = DesignSystem::ScaleForDpi(15, ctx->view->GetMetrics().dpi);
-            ctx->hEditFont = CreateFontW(
+            ctx->hEditFont.reset(CreateFontW(
                 -edit_font_sz, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            SendMessageW(ctx->hSearchEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hEditFont), TRUE);
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+            SendMessageW(ctx->hSearchEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hEditFont.get()), TRUE);
             SendMessageW(ctx->hSearchEdit, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Search downloads..."));
             if (ctx->hSearchEdit) {
                 SetWindowLongPtrW(ctx->hSearchEdit, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ctx));
@@ -592,7 +592,7 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         hit.task_id == "check_for_updates") {
                         if (!ctx->view->IsUpdateCheckInProgress()) {
                             ctx->view->SetUpdateCheckInProgress(true);
-                            StartGitHubUpdateCheck(hwnd);
+                            StartGitHubUpdateCheck(hwnd, ctx->task_runner, ctx->alive_flag);
                             InvalidateRect(hwnd, nullptr, FALSE);
                         }
                         return 0;
@@ -1354,9 +1354,12 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     offer.reset();
                     const std::string torrent_task_id = torrent_offer.task_id;
                     try {
-                        std::thread([hwnd, torrent_offer = std::move(torrent_offer)]() mutable {
+                        auto alive = ctx->alive_flag;
+                        auto shared_offer = std::make_shared<OfferNotificationData>(std::move(torrent_offer));
+                        bool posted = ctx->task_runner.Post([hwnd, alive, shared_offer]() {
+                            if (!alive || !alive->load(std::memory_order_acquire)) return;
                             auto* payload = new TorrentFetchPayload;
-                            payload->offer = std::move(torrent_offer);
+                            payload->offer = std::move(*shared_offer);
                             try {
                                 auto fetched = FetchTorrentMetainfo(payload->offer);
                                 if (fetched.ok()) {
@@ -1364,10 +1367,13 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                                 } else {
                                     payload->error_message = fetched.error->message;
                                 }
+                            } catch (const std::exception& ex) {
+                                payload->error_message = ex.what();
                             } catch (...) {
                                 payload->error_message = "Unexpected error while retrieving torrent metadata";
                             }
-                            if (!PostMessageW(hwnd, WM_RADIUM_TORRENT_FETCH_COMPLETE, 0,
+                            if (!alive->load(std::memory_order_acquire) || !IsWindow(hwnd) ||
+                                !PostMessageW(hwnd, WM_RADIUM_TORRENT_FETCH_COMPLETE, 0,
                                               reinterpret_cast<LPARAM>(payload))) {
                                 std::error_code ignored;
                                 if (!payload->metainfo_path.empty()) {
@@ -1375,7 +1381,11 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                                 }
                                 delete payload;
                             }
-                        }).detach();
+                        });
+                        if (!posted) {
+                            ctx->controller->CancelTask(torrent_task_id);
+                            ctx->controller->RemoveTask(torrent_task_id, false);
+                        }
                     } catch (...) {
                         ctx->controller->CancelTask(torrent_task_id);
                         ctx->controller->RemoveTask(torrent_task_id, false);
@@ -1867,10 +1877,10 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             if (ctx && ctx->alive_flag) {
                 ctx->alive_flag->store(false, std::memory_order_release);
             }
-            if (ctx->hEditFont) {
-                DeleteObject(ctx->hEditFont);
-                ctx->hEditFont = nullptr;
+            if (ctx) {
+                ctx->task_runner.RequestStopAndJoin();
             }
+            ctx->hEditFont.reset();
             if (ctx->pUiaProvider) {
                 ctx->pUiaProvider->Release();
                 ctx->pUiaProvider = nullptr;

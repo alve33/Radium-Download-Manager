@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <unordered_map>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -577,51 +578,39 @@ bool ConstantTimeEquals(std::string_view a, std::string_view b) noexcept {
 }
 } // namespace
 
-std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
-    if (raw_json.empty() || raw_json.size() > 1048576) {
-        return MakeRpcError(nullptr, -32600, "Message size out of bounds").dump();
-    }
-    if (LooksLikeHttpRequest(raw_json)) {
-        return MakeRpcError(nullptr, -32600, "ERR_IPC_HTTP_CSRF_REJECTED").dump();
-    }
+struct IpcRpcDispatch {
+    using HandlerFn = std::string(*)(IpcServer&, std::string_view, const json::Value&, const json::Value&);
 
-    json::Value req;
-    try {
-        req = json::Parse(raw_json);
-    } catch (const std::exception& e) {
-        return MakeRpcError(nullptr, -32700, std::string("Parse error: ") + e.what()).dump();
-    }
-
-    if (!req.is_object() || req["jsonrpc"].as_string() != "2.0") {
-        return MakeRpcError(req["id"], -32600, "Invalid JSON-RPC 2.0 envelope").dump();
-    }
-
-    if (m_require_session_token.load(std::memory_order_acquire) && !m_session_token.empty()) {
-        std::string provided = req["authToken"].as_string();
-        if (provided.empty() && req["params"].is_object()) {
-            provided = req["params"]["authToken"].as_string();
+    static bool IsSafeSaveDir(const std::string& sd) {
+        bool safe = !sd.empty() && sd.find("..") == std::string::npos &&
+                    sd.rfind("\\\\", 0) != 0 && sd.rfind("//", 0) != 0;
+#ifdef _WIN32
+        for (size_t i = 0; safe && i < sd.size(); ++i) {
+            if (sd[i] == ':') {
+                if (i != 1 || !std::isalpha(static_cast<unsigned char>(sd[0]))) {
+                    safe = false;
+                }
+            }
         }
-        if (!ConstantTimeEquals(provided, m_session_token)) {
-            return MakeRpcError(req["id"], -32001, "ERR_IPC_UNAUTHORIZED").dump();
+#else
+        if (safe && sd.find(':') != std::string::npos) {
+            safe = false;
         }
+#endif
+        return safe;
     }
 
-    json::Value id = req["id"];
-    std::string method = req["method"].as_string();
-    const json::Value& params = req["params"];
-
-    // 1. system.handshake
-    if (method == "system.handshake") {
+    static std::string HandleSystemHandshake(IpcServer& self, std::string_view, const json::Value& id, const json::Value& params) {
         std::string proto_ver = params["protocolVersion"].as_string("1.0");
         if (proto_ver.rfind("1.", 0) != 0) {
             return MakeRpcError(id, -32001, "ERR_IPC_VERSION_MISMATCH: Expected protocol 1.x, got " + proto_ver).dump();
         }
-        auto s = m_controller.GetSettings();
+        auto s = self.m_controller.GetSettings();
         json::Value res = json::Object{};
         res["appVersion"] = RADIUM_VERSION_STRING;
         res["protocolVersion"] = "1.0";
-        res["captureEnabled"] = m_capture_enabled.load();
-        res["workersAvailable"] = m_controller.AreWorkersAvailable();
+        res["captureEnabled"] = self.m_capture_enabled.load();
+        res["workersAvailable"] = self.m_controller.AreWorkersAvailable();
         res["videoLookup"] = true;
         res["sponsorBlock"] = true;
         res["sidxClipSlicing"] = true;
@@ -645,9 +634,8 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         return MakeRpcResult(id, std::move(res)).dump();
     }
 
-    // 2. download.offer
-    if (method == "download.offer") {
-        if (!m_capture_enabled.load() || params["bypassModifier"].as_bool(false)) {
+    static std::string HandleDownloadOffer(IpcServer& self, std::string_view, const json::Value& id, const json::Value& params) {
+        if (!self.m_capture_enabled.load() || params["bypassModifier"].as_bool(false)) {
             json::Value res = json::Object{};
             res["accepted"] = false;
             res["reason"] = "ERR_IPC_CAPTURE_DISABLED";
@@ -709,22 +697,7 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         }
         if (params.contains("saveDir")) {
             std::string sd = params["saveDir"].as_string();
-            bool safe = !sd.empty() && sd.find("..") == std::string::npos &&
-                        sd.rfind("\\\\", 0) != 0 && sd.rfind("//", 0) != 0;
-#ifdef _WIN32
-            for (size_t i = 0; safe && i < sd.size(); ++i) {
-                if (sd[i] == ':') {
-                    if (i != 1 || !std::isalpha(static_cast<unsigned char>(sd[0]))) {
-                        safe = false;
-                    }
-                }
-            }
-#else
-            if (safe && sd.find(':') != std::string::npos) {
-                safe = false;
-            }
-#endif
-            if (!safe) {
+            if (!IsSafeSaveDir(sd)) {
                 json::Value res = json::Object{};
                 res["accepted"] = false;
                 res["reason"] = "ERR_PATH_TRAVERSAL_REJECTED";
@@ -750,17 +723,13 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
             t.total_bytes = static_cast<uint64_t>(params["fileSize"].as_int64(0));
         }
 
-        // For browser intercepted downloads in GUI mode (desktop app running with a UI):
-        // NEVER auto-start and NEVER create a persistent/visible task before the user resolves
-        // any file conflict or confirms the New Download / Torrent dialog.
-        // In headless daemon / automated test mode (m_is_headless == true), start automatically.
-        const auto& settings = m_controller.GetSettings();
+        const auto& settings = self.m_controller.GetSettings();
         if (t.save_dir.empty()) {
             t.save_dir = !settings.last_download_dir.empty()
                 ? settings.last_download_dir
-                : (settings.default_download_dir.empty() ? m_controller.GetConfig().default_download_dir.string() : settings.default_download_dir);
+                : (settings.default_download_dir.empty() ? self.m_controller.GetConfig().default_download_dir.string() : settings.default_download_dir);
         }
-        bool auto_start = m_is_headless.load();
+        bool auto_start = self.m_is_headless.load();
         uint64_t client_click_ms = static_cast<uint64_t>(params["clientClickTime"].as_int64(0));
         std::string correlation_id = t.correlation_id;
         std::string raw_url = t.url;
@@ -769,17 +738,17 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
 
         if (!auto_start && !correlation_id.empty()) {
             const int64_t now_ms = NowEpochMs();
-            std::lock_guard<std::mutex> lock(m_offer_mutex);
-            for (auto it = m_recent_offer_correlations.begin(); it != m_recent_offer_correlations.end();) {
+            std::lock_guard<std::mutex> lock(self.m_offer_mutex);
+            for (auto it = self.m_recent_offer_correlations.begin(); it != self.m_recent_offer_correlations.end();) {
                 if (now_ms - it->second.created_at_ms > 60000) {
-                    it = m_recent_offer_correlations.erase(it);
+                    it = self.m_recent_offer_correlations.erase(it);
                 } else {
                     ++it;
                 }
             }
-            auto seen_it = m_recent_offer_correlations.find(correlation_id);
-            if (seen_it != m_recent_offer_correlations.end() &&
-                m_gui_pending_offers.count(seen_it->second.task_id) > 0) {
+            auto seen_it = self.m_recent_offer_correlations.find(correlation_id);
+            if (seen_it != self.m_recent_offer_correlations.end() &&
+                self.m_gui_pending_offers.count(seen_it->second.task_id) > 0) {
                 json::Value res = json::Object{};
                 res["accepted"] = true;
                 res["started"] = false;
@@ -806,7 +775,7 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
 
         if (!auto_start) {
             if (t.task_type == TaskType::kHttpFile) {
-                if (auto matched = m_controller.TryMatchFreshLink(t)) {
+                if (auto matched = self.m_controller.TryMatchFreshLink(t)) {
                     json::Value res = json::Object{};
                     res["accepted"] = true;
                     res["started"] = true;
@@ -818,8 +787,6 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
                     return MakeRpcResult(id, std::move(res)).dump();
                 }
             }
-            // Prism capture-deadline fail-open protocol: never open a dialog or accept late
-            // after the browser's capture wait has already expired.
             if (params.contains("deadline") && params["deadline"].is_number()) {
                 const int64_t deadline_ms = static_cast<int64_t>(params["deadline"].as_double());
                 if (deadline_ms > 0 && NowEpochMs() > deadline_ms) {
@@ -835,31 +802,31 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
                 std::string fallback_ext = (t.task_type == TaskType::kHttpFile) ? "" : t.stream_options.output_format;
                 t.file_name = PathSanitizer::ExtractFromUrl(t.url, fallback_ext);
             }
-            SpeculativeDecisionCallback spec_cb;
+            IpcServer::SpeculativeDecisionCallback spec_cb;
             {
-                std::lock_guard<std::mutex> lock(m_offer_mutex);
+                std::lock_guard<std::mutex> lock(self.m_offer_mutex);
                 if (!correlation_id.empty()) {
-                    m_recent_offer_correlations[correlation_id] = {t.task_id, t.file_name, NowEpochMs()};
+                    self.m_recent_offer_correlations[correlation_id] = {t.task_id, t.file_name, NowEpochMs()};
                 }
-                m_gui_pending_offers[t.task_id] = t;
-                spec_cb = m_speculative_cb;
+                self.m_gui_pending_offers[t.task_id] = t;
+                spec_cb = self.m_speculative_cb;
             }
             if (spec_cb) {
-                auto spec_res = m_controller.BeginSpeculativeOffer(t, std::move(spec_cb));
+                auto spec_res = self.m_controller.BeginSpeculativeOffer(t, std::move(spec_cb));
                 if (!spec_res.ok()) {
-                    std::lock_guard<std::mutex> lock(m_offer_mutex);
-                    if (m_offer_cb) {
-                        m_offer_cb(t);
+                    std::lock_guard<std::mutex> lock(self.m_offer_mutex);
+                    if (self.m_offer_cb) {
+                        self.m_offer_cb(t);
                     } else {
-                        m_pending_offers.push_back(t);
+                        self.m_pending_offers.push_back(t);
                     }
                 }
             } else {
-                std::lock_guard<std::mutex> lock(m_offer_mutex);
-                if (m_offer_cb) {
-                    m_offer_cb(t);
+                std::lock_guard<std::mutex> lock(self.m_offer_mutex);
+                if (self.m_offer_cb) {
+                    self.m_offer_cb(t);
                 } else {
-                    m_pending_offers.push_back(t);
+                    self.m_pending_offers.push_back(t);
                 }
             }
             json::Value res = json::Object{};
@@ -873,7 +840,7 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
             return MakeRpcResult(id, std::move(res)).dump();
         }
 
-        auto add_res = m_controller.AddTask(std::move(t), auto_start, false);
+        auto add_res = self.m_controller.AddTask(std::move(t), auto_start, false);
         if (!add_res.ok()) {
             json::Value res = json::Object{};
             res["accepted"] = false;
@@ -893,12 +860,11 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         return MakeRpcResult(id, std::move(res)).dump();
     }
 
-    // 2b. download.getDecision (Query whether user confirmed or cancelled dialog in Radium)
-    if (method == "download.getDecision") {
+    static std::string HandleDownloadGetDecision(IpcServer& self, std::string_view, const json::Value& id, const json::Value& params) {
         std::string tid = params["taskId"].as_string();
         {
-            std::lock_guard<std::mutex> lock(m_offer_mutex);
-            if (m_gui_pending_offers.count(tid) > 0) {
+            std::lock_guard<std::mutex> lock(self.m_offer_mutex);
+            if (self.m_gui_pending_offers.count(tid) > 0) {
                 json::Value res = json::Object{};
                 res["taskId"] = tid;
                 res["decision"] = "PENDING";
@@ -906,11 +872,10 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
                 return MakeRpcResult(id, std::move(res)).dump();
             }
         }
-        auto task_opt = m_controller.GetTask(tid);
+        auto task_opt = self.m_controller.GetTask(tid);
         json::Value res = json::Object{};
         res["taskId"] = tid;
         if (!task_opt.has_value()) {
-            // Task was removed from controller (User clicked Cancel in New Download dialog)
             res["decision"] = "CANCELLED";
             res["state"] = "CANCELLED";
             return MakeRpcResult(id, std::move(res)).dump();
@@ -925,20 +890,17 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
             state == TaskState::kMuxing || state == TaskState::kVerifying ||
             state == TaskState::kFinalizing ||
             state == TaskState::kCompleted || state == TaskState::kFailed) {
-            // User clicked Download in New Download dialog! Task has started
             res["decision"] = "ACCEPTED";
             res["state"] = TaskStateToString(state);
             return MakeRpcResult(id, std::move(res)).dump();
         }
-        // Still awaiting user decision in dialog (kQueued / kPaused)
         res["decision"] = "PENDING";
         res["state"] = TaskStateToString(state);
         return MakeRpcResult(id, std::move(res)).dump();
     }
 
-    // 2c. download.startChunkedTransfer
-    if (method == "download.startChunkedTransfer") {
-        if (!m_capture_enabled.load()) {
+    static std::string HandleStartChunkedTransfer(IpcServer& self, std::string_view, const json::Value& id, const json::Value& params) {
+        if (!self.m_capture_enabled.load()) {
             json::Value res = json::Object{};
             res["accepted"] = false;
             res["reason"] = "ERR_IPC_CAPTURE_DISABLED";
@@ -962,22 +924,7 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         std::string custom_save_dir;
         if (params.contains("saveDir")) {
             std::string sd = params["saveDir"].as_string();
-            bool safe = !sd.empty() && sd.find("..") == std::string::npos &&
-                        sd.rfind("\\\\", 0) != 0 && sd.rfind("//", 0) != 0;
-#ifdef _WIN32
-            for (size_t i = 0; safe && i < sd.size(); ++i) {
-                if (sd[i] == ':') {
-                    if (i != 1 || !std::isalpha(static_cast<unsigned char>(sd[0]))) {
-                        safe = false;
-                    }
-                }
-            }
-#else
-            if (safe && sd.find(':') != std::string::npos) {
-                safe = false;
-            }
-#endif
-            if (!safe) {
+            if (!IsSafeSaveDir(sd)) {
                 json::Value res = json::Object{};
                 res["accepted"] = false;
                 res["reason"] = "ERR_PATH_TRAVERSAL_REJECTED";
@@ -986,7 +933,7 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
             custom_save_dir = sd;
         }
 
-        std::filesystem::path staging_dir = m_controller.GetConfig().temp_root_dir;
+        std::filesystem::path staging_dir = self.m_controller.GetConfig().temp_root_dir;
         std::error_code ec;
         std::filesystem::create_directories(staging_dir, ec);
         std::filesystem::path staging_file = staging_dir / ("staged_" + task_id + ".tmp");
@@ -1000,31 +947,30 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         }
 
         {
-            std::lock_guard<std::mutex> lk(m_staging_mutex);
-            // Periodic purge of stale staging sessions older than 5 minutes
+            std::lock_guard<std::mutex> lk(self.m_staging_mutex);
             int64_t now_ms = NowEpochMs();
-            for (auto sit = m_staging_sessions.begin(); sit != m_staging_sessions.end();) {
+            for (auto sit = self.m_staging_sessions.begin(); sit != self.m_staging_sessions.end();) {
                 if (now_ms - sit->second.created_at_ms > 300000) {
                     if (sit->second.file_stream && sit->second.file_stream->is_open()) {
                         sit->second.file_stream->close();
                     }
                     std::error_code ignore_ec;
                     std::filesystem::remove(sit->second.staging_path, ignore_ec);
-                    sit = m_staging_sessions.erase(sit);
+                    sit = self.m_staging_sessions.erase(sit);
                 } else {
                     ++sit;
                 }
             }
 
-            auto it = m_staging_sessions.find(task_id);
-            if (it != m_staging_sessions.end()) {
+            auto it = self.m_staging_sessions.find(task_id);
+            if (it != self.m_staging_sessions.end()) {
                 if (it->second.file_stream && it->second.file_stream->is_open()) {
                     it->second.file_stream->close();
                 }
                 std::filesystem::remove(it->second.staging_path, ec);
             }
 
-            StagingSession sess;
+            IpcServer::StagingSession sess;
             sess.task_id = task_id;
             sess.filename = filename;
             sess.page_url = page_url;
@@ -1036,7 +982,7 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
             sess.staging_path = staging_file;
             sess.file_stream = stream;
             sess.created_at_ms = now_ms;
-            m_staging_sessions[task_id] = std::move(sess);
+            self.m_staging_sessions[task_id] = std::move(sess);
         }
 
         json::Value res = json::Object{};
@@ -1046,20 +992,17 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         return MakeRpcResult(id, std::move(res)).dump();
     }
 
-    // 2c. download.transferChunk
-    if (method == "download.transferChunk") {
+    static std::string HandleTransferChunk(IpcServer& self, std::string_view, const json::Value& id, const json::Value& params) {
         std::string task_id = params["taskId"].as_string();
         int64_t chunk_index = params["chunkIndex"].as_int64(-1);
         std::string data_b64 = params["dataBase64"].as_string();
-
-        // Decode Base64 payload outside m_staging_mutex so other IPC calls never stall on CPU work.
         std::vector<uint8_t> decoded = Base64Decode(data_b64);
 
         uint64_t bytes_written_total = 0;
         {
-            std::lock_guard<std::mutex> lk(m_staging_mutex);
-            auto it = m_staging_sessions.find(task_id);
-            if (it == m_staging_sessions.end()) {
+            std::lock_guard<std::mutex> lk(self.m_staging_mutex);
+            auto it = self.m_staging_sessions.find(task_id);
+            if (it == self.m_staging_sessions.end()) {
                 json::Value res = json::Object{};
                 res["received"] = false;
                 res["error"] = "ERR_STAGING_SESSION_NOT_FOUND";
@@ -1087,7 +1030,7 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
                     stream->close();
                     std::error_code ec;
                     std::filesystem::remove(it->second.staging_path, ec);
-                    m_staging_sessions.erase(it);
+                    self.m_staging_sessions.erase(it);
                     json::Value res = json::Object{};
                     res["received"] = false;
                     res["error"] = "ERR_DISK_WRITE_FAILED";
@@ -1106,23 +1049,22 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         return MakeRpcResult(id, std::move(res)).dump();
     }
 
-    // 2d. download.completeChunkedTransfer
-    if (method == "download.completeChunkedTransfer") {
+    static std::string HandleCompleteChunkedTransfer(IpcServer& self, std::string_view, const json::Value& id, const json::Value& params) {
         std::string task_id = params["taskId"].as_string();
         int64_t reported_bytes = params["totalBytes"].as_int64(0);
 
-        StagingSession sess;
+        IpcServer::StagingSession sess;
         {
-            std::lock_guard<std::mutex> lk(m_staging_mutex);
-            auto it = m_staging_sessions.find(task_id);
-            if (it == m_staging_sessions.end()) {
+            std::lock_guard<std::mutex> lk(self.m_staging_mutex);
+            auto it = self.m_staging_sessions.find(task_id);
+            if (it == self.m_staging_sessions.end()) {
                 json::Value res = json::Object{};
                 res["success"] = false;
                 res["error"] = "ERR_STAGING_SESSION_NOT_FOUND";
                 return MakeRpcResult(id, std::move(res)).dump();
             }
             sess = std::move(it->second);
-            m_staging_sessions.erase(it);
+            self.m_staging_sessions.erase(it);
         }
 
         if (sess.file_stream && sess.file_stream->is_open()) {
@@ -1158,8 +1100,8 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         t.correlation_id = sess.correlation_id;
         t.total_bytes = sess.bytes_written;
 
-        if (m_is_headless.load()) {
-            auto ingest_res = m_controller.IngestCompletedTask(std::move(t), sess.staging_path);
+        if (self.m_is_headless.load()) {
+            auto ingest_res = self.m_controller.IngestCompletedTask(std::move(t), sess.staging_path);
             if (!ingest_res.ok()) {
                 std::error_code ec;
                 std::filesystem::remove(sess.staging_path, ec);
@@ -1177,25 +1119,23 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
             return MakeRpcResult(id, std::move(res)).dump();
         }
 
-        // In GUI mode, keep the staged blob transfer as a pending UI offer and route through
-        // Conflict ("Download Already Exists") or "New Download" sub-window before committing.
         t.part_path = PathSanitizer::PathToUtf8(sess.staging_path);
         t.downloaded_bytes = 0;
         if (t.save_dir.empty()) {
-            const auto& settings = m_controller.GetSettings();
+            const auto& settings = self.m_controller.GetSettings();
             t.save_dir = !settings.last_download_dir.empty()
                 ? settings.last_download_dir
                 : (settings.default_download_dir.empty()
-                    ? m_controller.GetConfig().default_download_dir.string()
+                    ? self.m_controller.GetConfig().default_download_dir.string()
                     : settings.default_download_dir);
         }
         {
-            std::lock_guard<std::mutex> lock(m_offer_mutex);
-            m_gui_pending_offers[t.task_id] = t;
-            if (m_offer_cb) {
-                m_offer_cb(t);
+            std::lock_guard<std::mutex> lock(self.m_offer_mutex);
+            self.m_gui_pending_offers[t.task_id] = t;
+            if (self.m_offer_cb) {
+                self.m_offer_cb(t);
             } else {
-                m_pending_offers.push_back(t);
+                self.m_pending_offers.push_back(t);
             }
         }
 
@@ -1208,19 +1148,18 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         return MakeRpcResult(id, std::move(res)).dump();
     }
 
-    // 2e. download.abortChunkedTransfer
-    if (method == "download.abortChunkedTransfer") {
+    static std::string HandleAbortChunkedTransfer(IpcServer& self, std::string_view, const json::Value& id, const json::Value& params) {
         std::string task_id = params["taskId"].as_string();
         std::error_code ec;
         {
-            std::lock_guard<std::mutex> lk(m_staging_mutex);
-            auto it = m_staging_sessions.find(task_id);
-            if (it != m_staging_sessions.end()) {
+            std::lock_guard<std::mutex> lk(self.m_staging_mutex);
+            auto it = self.m_staging_sessions.find(task_id);
+            if (it != self.m_staging_sessions.end()) {
                 if (it->second.file_stream && it->second.file_stream->is_open()) {
                     it->second.file_stream->close();
                 }
                 std::filesystem::remove(it->second.staging_path, ec);
-                m_staging_sessions.erase(it);
+                self.m_staging_sessions.erase(it);
             }
         }
         json::Value res = json::Object{};
@@ -1228,8 +1167,7 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         return MakeRpcResult(id, std::move(res)).dump();
     }
 
-    // 3. download.batchAdd
-    if (method == "download.batchAdd") {
+    static std::string HandleDownloadBatchAdd(IpcServer& self, std::string_view, const json::Value& id, const json::Value& params) {
         std::vector<std::string> urls;
         for (const auto& u : params["urls"].as_array()) {
             std::string us = u.as_string();
@@ -1237,7 +1175,7 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         }
         std::map<std::string, std::string> hdrs, auth_hdrs;
         ExtractHeadersMap(params["headers"], hdrs, auth_hdrs);
-        auto batch_res = m_controller.AddBatchTasks(urls, params["tabUrl"].as_string(), hdrs, auth_hdrs);
+        auto batch_res = self.m_controller.AddBatchTasks(urls, params["tabUrl"].as_string(), hdrs, auth_hdrs);
         json::Value res = json::Object{};
         json::Array task_ids;
         if (batch_res.ok()) {
@@ -1250,8 +1188,7 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         return MakeRpcResult(id, std::move(res)).dump();
     }
 
-    // 4a. stream.prewarm (Background resolution of YouTube media formats for near-instant <10ms dispatch)
-    if (method == "stream.prewarm") {
+    static std::string HandleStreamPrewarm(IpcServer&, std::string_view, const json::Value& id, const json::Value& params) {
         std::string vid = params["videoId"].as_string();
         std::string url = params.contains("url") ? params["url"].as_string() : params["watchUrl"].as_string();
         std::string cookies = params.contains("cookies") ? params["cookies"].as_string() : "";
@@ -1262,8 +1199,7 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         return MakeRpcResult(id, std::move(res)).dump();
     }
 
-    // 4b. video.lookup / video.poll (Mister-style capability-gated in-page quality ladder RPC)
-    if (method == "video.lookup" || method == "video.poll") {
+    static std::string HandleVideoLookupOrPoll(IpcServer&, std::string_view method, const json::Value& id, const json::Value& params) {
         std::string url = params.contains("url") ? params["url"].as_string() : params["watchUrl"].as_string();
         std::string vid = params["videoId"].as_string();
         if (vid.empty() && !url.empty()) {
@@ -1274,7 +1210,6 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         }
         std::string cookies = params.contains("cookies") ? params["cookies"].as_string() : "";
         const bool is_private = params["private"].as_bool(false) || params["incognito"].as_bool(false);
-        // Never leak cookies into shared cache for private/incognito lookups
         if (is_private) cookies.clear();
 
         auto& prewarmer = stream::YouTubeStreamPrewarmer::Instance();
@@ -1309,14 +1244,13 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         return MakeRpcResult(id, std::move(res)).dump();
     }
 
-    // 4. stream.probe
-    if (method == "stream.probe") {
+    static std::string HandleStreamProbe(IpcServer& self, std::string_view, const json::Value& id, const json::Value& params) {
         std::string manifest_url = params["manifestUrl"].as_string();
         std::string cached_body = params["cachedManifestBody"].as_string();
         std::map<std::string, std::string> hdrs, auth_hdrs;
         ExtractHeadersMap(params["headers"], hdrs, auth_hdrs);
 
-        auto probe_res = m_controller.ProbeStream(manifest_url, hdrs, auth_hdrs, cached_body);
+        auto probe_res = self.m_controller.ProbeStream(manifest_url, hdrs, auth_hdrs, cached_body);
         if (!probe_res.ok()) {
             return MakeRpcError(id, -32004, probe_res.error->code + ": " + probe_res.error->message).dump();
         }
@@ -1345,8 +1279,7 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         return MakeRpcResult(id, std::move(res)).dump();
     }
 
-    // 5. stream.add
-    if (method == "stream.add") {
+    static std::string HandleStreamAdd(IpcServer& self, std::string_view, const json::Value& id, const json::Value& params) {
         std::string stream_type = params["streamType"].as_string("HLS");
         std::string source_type = params["sourceType"].as_string();
         if (source_type == "YOUTUBE_EXTRACTION") {
@@ -1574,11 +1507,7 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         t.stream_options.custom_hls_key_hex = params["customKeyHex"].as_string("");
         t.stream_options.cached_manifest_body = cached_body;
 
-        // Never auto-start browser-intercepted streams in GUI mode; always route to
-        // the Win32 Conflict ("Download Already Exists") or "New Download" sub-window.
-        bool auto_start = m_is_headless.load();
-
-        // User's conflict_policy is preserved so if destination file exists, the conflict warning shows first
+        bool auto_start = self.m_is_headless.load();
         uint64_t client_click_ms = static_cast<uint64_t>(params["clientClickTime"].as_int64(0));
         t.correlation_id = params["correlationId"].as_string();
         std::string correlation_id = t.correlation_id;
@@ -1589,11 +1518,11 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
 
         if (!auto_start && !correlation_id.empty()) {
             const int64_t now_ms = NowEpochMs();
-            std::lock_guard<std::mutex> lock(m_offer_mutex);
-            auto seen_it = m_recent_offer_correlations.find(correlation_id);
-            if (seen_it != m_recent_offer_correlations.end() &&
+            std::lock_guard<std::mutex> lock(self.m_offer_mutex);
+            auto seen_it = self.m_recent_offer_correlations.find(correlation_id);
+            if (seen_it != self.m_recent_offer_correlations.end() &&
                 now_ms - seen_it->second.created_at_ms <= 60000 &&
-                m_gui_pending_offers.count(seen_it->second.task_id) > 0) {
+                self.m_gui_pending_offers.count(seen_it->second.task_id) > 0) {
                 json::Value res = json::Object{};
                 res["accepted"] = true;
                 res["taskId"] = seen_it->second.task_id;
@@ -1619,36 +1548,36 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
 
         if (!auto_start) {
             if (t.save_dir.empty()) {
-                const auto& settings = m_controller.GetSettings();
+                const auto& settings = self.m_controller.GetSettings();
                 t.save_dir = !settings.last_download_dir.empty()
                     ? settings.last_download_dir
-                    : (settings.default_download_dir.empty() ? m_controller.GetConfig().default_download_dir.string() : settings.default_download_dir);
+                    : (settings.default_download_dir.empty() ? self.m_controller.GetConfig().default_download_dir.string() : settings.default_download_dir);
             }
-            SpeculativeDecisionCallback spec_cb;
+            IpcServer::SpeculativeDecisionCallback spec_cb;
             {
-                std::lock_guard<std::mutex> lock(m_offer_mutex);
+                std::lock_guard<std::mutex> lock(self.m_offer_mutex);
                 if (!correlation_id.empty()) {
-                    m_recent_offer_correlations[correlation_id] = {t.task_id, t.file_name, NowEpochMs()};
+                    self.m_recent_offer_correlations[correlation_id] = {t.task_id, t.file_name, NowEpochMs()};
                 }
-                m_gui_pending_offers[t.task_id] = t;
-                spec_cb = m_speculative_cb;
+                self.m_gui_pending_offers[t.task_id] = t;
+                spec_cb = self.m_speculative_cb;
             }
             if (spec_cb) {
-                auto spec_res = m_controller.BeginSpeculativeOffer(t, std::move(spec_cb));
+                auto spec_res = self.m_controller.BeginSpeculativeOffer(t, std::move(spec_cb));
                 if (!spec_res.ok()) {
-                    std::lock_guard<std::mutex> lock(m_offer_mutex);
-                    if (m_offer_cb) {
-                        m_offer_cb(t);
+                    std::lock_guard<std::mutex> lock(self.m_offer_mutex);
+                    if (self.m_offer_cb) {
+                        self.m_offer_cb(t);
                     } else {
-                        m_pending_offers.push_back(t);
+                        self.m_pending_offers.push_back(t);
                     }
                 }
             } else {
-                std::lock_guard<std::mutex> lock(m_offer_mutex);
-                if (m_offer_cb) {
-                    m_offer_cb(t);
+                std::lock_guard<std::mutex> lock(self.m_offer_mutex);
+                if (self.m_offer_cb) {
+                    self.m_offer_cb(t);
                 } else {
-                    m_pending_offers.push_back(t);
+                    self.m_pending_offers.push_back(t);
                 }
             }
             json::Value res = json::Object{};
@@ -1660,7 +1589,7 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
             return MakeRpcResult(id, std::move(res)).dump();
         }
 
-        auto add_res = m_controller.AddTask(std::move(t), auto_start, false);
+        auto add_res = self.m_controller.AddTask(std::move(t), auto_start, false);
         if (!add_res.ok()) {
             return MakeRpcError(id, -32602, add_res.error->code + ": " + add_res.error->message).dump();
         }
@@ -1674,10 +1603,9 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         return MakeRpcResult(id, std::move(res)).dump();
     }
 
-    // 6. task.list
-    if (method == "task.list") {
+    static std::string HandleTaskList(IpcServer& self, std::string_view, const json::Value& id, const json::Value&) {
         json::Array arr;
-        for (const auto& t : m_controller.ListTasks()) {
+        for (const auto& t : self.m_controller.ListTasks()) {
             arr.push_back(TaskToJson(t));
         }
         json::Value res = json::Object{};
@@ -1685,41 +1613,40 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         return MakeRpcResult(id, std::move(res)).dump();
     }
 
-    // 7. task.control (start, pause, resume, cancel, retry, remove, clearCompleted, pauseAll, resumeAll, refreshUrl)
-    if (method == "task.control") {
+    static std::string HandleTaskControl(IpcServer& self, std::string_view, const json::Value& id, const json::Value& params) {
         std::string tid = params["taskId"].as_string();
         std::string action = params["action"].as_string();
         if (action == "clearCompleted") {
-            auto cr = m_controller.ClearCompletedHistory();
+            auto cr = self.m_controller.ClearCompletedHistory();
             json::Value res = json::Object{};
             res["ok"] = cr.ok();
             res["clearedCount"] = cr.ok() ? static_cast<int64_t>(*cr.value) : 0;
             return MakeRpcResult(id, std::move(res)).dump();
         }
         if (action == "pauseAll") {
-            m_controller.PauseAllTasks();
+            self.m_controller.PauseAllTasks();
             json::Value res = json::Object{};
             res["ok"] = true;
             return MakeRpcResult(id, std::move(res)).dump();
         }
         if (action == "resumeAll" || action == "startAll") {
-            m_controller.StartAllTasks();
+            self.m_controller.StartAllTasks();
             json::Value res = json::Object{};
             res["ok"] = true;
             return MakeRpcResult(id, std::move(res)).dump();
         }
 
         Result<void> r = Result<void>::Err("ERR_INVALID_ACTION", "Unknown action");
-        if (action == "start") r = m_controller.StartTask(tid);
-        else if (action == "pause") r = m_controller.PauseTask(tid);
-        else if (action == "resume") r = m_controller.ResumeTask(tid);
-        else if (action == "cancel") r = m_controller.CancelTask(tid);
-        else if (action == "retry") r = m_controller.RetryTask(tid);
-        else if (action == "remove") r = m_controller.RemoveTask(tid, params["deleteFile"].as_bool(false));
+        if (action == "start") r = self.m_controller.StartTask(tid);
+        else if (action == "pause") r = self.m_controller.PauseTask(tid);
+        else if (action == "resume") r = self.m_controller.ResumeTask(tid);
+        else if (action == "cancel") r = self.m_controller.CancelTask(tid);
+        else if (action == "retry") r = self.m_controller.RetryTask(tid);
+        else if (action == "remove") r = self.m_controller.RemoveTask(tid, params["deleteFile"].as_bool(false));
         else if (action == "refreshUrl") {
             std::map<std::string, std::string> hdrs, auth_hdrs;
             ExtractHeadersMap(params["headers"], hdrs, auth_hdrs);
-            r = m_controller.RefreshTaskUrl(tid, params["newUrl"].as_string(), hdrs, auth_hdrs);
+            r = self.m_controller.RefreshTaskUrl(tid, params["newUrl"].as_string(), hdrs, auth_hdrs);
         }
         if (!r.ok()) {
             return MakeRpcError(id, -32005, r.error->code + ": " + r.error->message).dump();
@@ -1729,7 +1656,67 @@ std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
         return MakeRpcResult(id, std::move(res)).dump();
     }
 
-    return MakeRpcError(id, -32601, "Method not found: " + method).dump();
+    static const std::unordered_map<std::string_view, HandlerFn>& Handlers() {
+        static const std::unordered_map<std::string_view, HandlerFn> kHandlers = {
+            {"system.handshake", &HandleSystemHandshake},
+            {"download.offer", &HandleDownloadOffer},
+            {"download.getDecision", &HandleDownloadGetDecision},
+            {"download.startChunkedTransfer", &HandleStartChunkedTransfer},
+            {"download.transferChunk", &HandleTransferChunk},
+            {"download.completeChunkedTransfer", &HandleCompleteChunkedTransfer},
+            {"download.abortChunkedTransfer", &HandleAbortChunkedTransfer},
+            {"download.batchAdd", &HandleDownloadBatchAdd},
+            {"stream.prewarm", &HandleStreamPrewarm},
+            {"video.lookup", &HandleVideoLookupOrPoll},
+            {"video.poll", &HandleVideoLookupOrPoll},
+            {"stream.probe", &HandleStreamProbe},
+            {"stream.add", &HandleStreamAdd},
+            {"task.list", &HandleTaskList},
+            {"task.control", &HandleTaskControl},
+        };
+        return kHandlers;
+    }
+};
+
+std::string IpcServer::HandleJsonRpcMessage(std::string_view raw_json) {
+    if (raw_json.empty() || raw_json.size() > 1048576) {
+        return MakeRpcError(nullptr, -32600, "Message size out of bounds").dump();
+    }
+    if (LooksLikeHttpRequest(raw_json)) {
+        return MakeRpcError(nullptr, -32600, "ERR_IPC_HTTP_CSRF_REJECTED").dump();
+    }
+
+    json::Value req;
+    try {
+        req = json::Parse(raw_json);
+    } catch (const std::exception& e) {
+        return MakeRpcError(nullptr, -32700, std::string("Parse error: ") + e.what()).dump();
+    }
+
+    if (!req.is_object() || req["jsonrpc"].as_string() != "2.0") {
+        return MakeRpcError(req["id"], -32600, "Invalid JSON-RPC 2.0 envelope").dump();
+    }
+
+    if (m_require_session_token.load(std::memory_order_acquire) && !m_session_token.empty()) {
+        std::string provided = req["authToken"].as_string();
+        if (provided.empty() && req["params"].is_object()) {
+            provided = req["params"]["authToken"].as_string();
+        }
+        if (!ConstantTimeEquals(provided, m_session_token)) {
+            return MakeRpcError(req["id"], -32001, "ERR_IPC_UNAUTHORIZED").dump();
+        }
+    }
+
+    const json::Value id = req["id"];
+    const std::string method = req["method"].as_string();
+    const json::Value& params = req["params"];
+
+    const auto& handlers = IpcRpcDispatch::Handlers();
+    auto it = handlers.find(method);
+    if (it == handlers.end()) {
+        return MakeRpcError(id, -32601, "Method not found: " + method).dump();
+    }
+    return it->second(*this, method, id, params);
 }
 
 } // namespace radium::ipc

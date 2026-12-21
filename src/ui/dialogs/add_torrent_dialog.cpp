@@ -4,6 +4,7 @@
 #include "ui/design/win32_theme_helpers.hpp"
 #include "ui/localization.hpp"
 #include "ui/render_cache.hpp"
+#include "common/win32_raii.hpp"
 #include "ui/startup_log_dialog.hpp"
 #include "ui/extension_setup_dialog.hpp"
 #include "security/admin_check.hpp"
@@ -158,13 +159,13 @@ struct AddTorrentDialogContext {
     HWND hCancelBtn{nullptr};
 
     // Fonts & GDI Resources
-    HFONT hFontTitle{nullptr};
-    HFONT hFontBody{nullptr};
-    HFONT hFontBold{nullptr};
-    HFONT hFontSmall{nullptr};
-    HBRUSH hBgBrush{nullptr};
-    HBRUSH hPanelBrush{nullptr};
-    HBRUSH hEditBrush{nullptr};
+    win32::UniqueHFont hFontTitle;
+    win32::UniqueHFont hFontBody;
+    win32::UniqueHFont hFontBold;
+    win32::UniqueHFont hFontSmall;
+    win32::UniqueHBrush hBgBrush;
+    win32::UniqueHBrush hPanelBrush;
+    win32::UniqueHBrush hEditBrush;
 
     // Tree data
     std::vector<AddTorrentTreeNode> all_nodes;
@@ -387,15 +388,15 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             int f_body_sz  = -DesignSystem::ScaleForDpi(12, ctx->dpi);
             int f_small_sz = -DesignSystem::ScaleForDpi(11, ctx->dpi);
 
-            ctx->hFontTitle = CreateFontW(f_title_sz, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            ctx->hFontBold  = CreateFontW(f_body_sz, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            ctx->hFontBody  = CreateFontW(f_body_sz, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            ctx->hFontSmall = CreateFontW(f_small_sz, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            ctx->hFontTitle.reset(CreateFontW(f_title_sz, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+            ctx->hFontBold.reset(CreateFontW(f_body_sz, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+            ctx->hFontBody.reset(CreateFontW(f_body_sz, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+            ctx->hFontSmall.reset(CreateFontW(f_small_sz, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
 
             const auto& palette = ctx->view->GetPalette();
-            ctx->hBgBrush = CreateSolidBrush(palette.app_background.ToWin32ColorRef());
-            ctx->hPanelBrush = CreateSolidBrush(palette.surface_primary.ToWin32ColorRef());
-            ctx->hEditBrush = CreateSolidBrush(palette.surface_elevated.ToWin32ColorRef());
+            ctx->hBgBrush.reset(CreateSolidBrush(palette.app_background.ToWin32ColorRef()));
+            ctx->hPanelBrush.reset(CreateSolidBrush(palette.surface_primary.ToWin32ColorRef()));
+            ctx->hEditBrush.reset(CreateSolidBrush(palette.surface_elevated.ToWin32ColorRef()));
 
             RECT rcClient{};
             GetClientRect(hwnd, &rcClient);
@@ -416,7 +417,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
                 left_x, DesignSystem::ScaleForDpi(42, ctx->dpi), left_ctrl_w, combo_h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorModeCombo)), hInst, nullptr);
-            SendMessageW(ctx->hModeCombo, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hModeCombo, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             SendMessageW(ctx->hModeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Manual"));
             SendMessageW(ctx->hModeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Automatic"));
             SendMessageW(ctx->hModeCombo, CB_SETCURSEL, 0, 0);
@@ -429,7 +430,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
                 left_x, y_save, edit_w, ctrl_h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorSaveDirEdit)), hInst, nullptr);
-            SendMessageW(ctx->hSaveDirEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hSaveDirEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             InstallModernEditControl(ctx->hSaveDirEdit, ctx->dpi, palette);
 
             ctx->hBrowseBtn = CreateWindowExW(0, L"BUTTON", L"...",
@@ -441,14 +442,14 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
                 left_x, DesignSystem::ScaleForDpi(128, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorIncompleteChk)), hInst, nullptr);
-            SendMessageW(ctx->hIncompleteChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall), TRUE);
+            SendMessageW(ctx->hIncompleteChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall.get()), TRUE);
             InstallModernCheckBox(ctx->hIncompleteChk, ctx->dpi, palette, palette.surface_primary);
 
             ctx->hRememberPathChk = CreateWindowExW(0, L"BUTTON", L"Remember last used save path",
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
                 left_x, DesignSystem::ScaleForDpi(150, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorRememberPathChk)), hInst, nullptr);
-            SendMessageW(ctx->hRememberPathChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall), TRUE);
+            SendMessageW(ctx->hRememberPathChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall.get()), TRUE);
             SendMessageW(ctx->hRememberPathChk, BM_SETCHECK, BST_CHECKED, 0);
             InstallModernCheckBox(ctx->hRememberPathChk, ctx->dpi, palette, palette.surface_primary);
 
@@ -457,7 +458,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
                 left_x, DesignSystem::ScaleForDpi(198, ctx->dpi), left_ctrl_w, combo_h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorCategoryCombo)), hInst, nullptr);
-            SendMessageW(ctx->hCategoryCombo, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hCategoryCombo, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             SendMessageW(ctx->hCategoryCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"(None)"));
             SendMessageW(ctx->hCategoryCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Torrents"));
             SendMessageW(ctx->hCategoryCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Video"));
@@ -470,7 +471,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
                 left_x, DesignSystem::ScaleForDpi(230, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorDefaultCatChk)), hInst, nullptr);
-            SendMessageW(ctx->hDefaultCatChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall), TRUE);
+            SendMessageW(ctx->hDefaultCatChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall.get()), TRUE);
             InstallModernCheckBox(ctx->hDefaultCatChk, ctx->dpi, palette, palette.surface_primary);
 
             // 4. Tags (label at 260, edit at 278)
@@ -478,7 +479,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
                 left_x, DesignSystem::ScaleForDpi(278, ctx->dpi), left_ctrl_w, ctrl_h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorTagsEdit)), hInst, nullptr);
-            SendMessageW(ctx->hTagsEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hTagsEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             SendMessageW(ctx->hTagsEdit, 0x1501 /* EM_SETCUEBANNER */, TRUE, reinterpret_cast<LPARAM>(L"e.g., anime, 1080p, season-1"));
             InstallModernEditControl(ctx->hTagsEdit, ctx->dpi, palette);
 
@@ -487,7 +488,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
                 left_x, DesignSystem::ScaleForDpi(332, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorStartChk)), hInst, nullptr);
-            SendMessageW(ctx->hStartChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold), TRUE);
+            SendMessageW(ctx->hStartChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold.get()), TRUE);
             SendMessageW(ctx->hStartChk, BM_SETCHECK, ctx->start_immediately ? BST_CHECKED : BST_UNCHECKED, 0);
             InstallModernCheckBox(ctx->hStartChk, ctx->dpi, palette, palette.surface_primary);
 
@@ -496,7 +497,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
                 left_x, DesignSystem::ScaleForDpi(378, ctx->dpi), left_ctrl_w, combo_h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorStopCondCombo)), hInst, nullptr);
-            SendMessageW(ctx->hStopCondCombo, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hStopCondCombo, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             SendMessageW(ctx->hStopCondCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"None"));
             SendMessageW(ctx->hStopCondCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Metadata received"));
             SendMessageW(ctx->hStopCondCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Files checked"));
@@ -507,28 +508,28 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
                 left_x, DesignSystem::ScaleForDpi(410, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorQueueTopChk)), hInst, nullptr);
-            SendMessageW(ctx->hQueueTopChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall), TRUE);
+            SendMessageW(ctx->hQueueTopChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall.get()), TRUE);
             InstallModernCheckBox(ctx->hQueueTopChk, ctx->dpi, palette, palette.surface_primary);
 
             ctx->hSkipHashChk = CreateWindowExW(0, L"BUTTON", L"Skip hash check",
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
                 left_x, DesignSystem::ScaleForDpi(432, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorSkipHashChk)), hInst, nullptr);
-            SendMessageW(ctx->hSkipHashChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall), TRUE);
+            SendMessageW(ctx->hSkipHashChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall.get()), TRUE);
             InstallModernCheckBox(ctx->hSkipHashChk, ctx->dpi, palette, palette.surface_primary);
 
             ctx->hSequentialChk = CreateWindowExW(0, L"BUTTON", L"Download in sequential order",
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
                 left_x, DesignSystem::ScaleForDpi(454, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorSequentialChk)), hInst, nullptr);
-            SendMessageW(ctx->hSequentialChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall), TRUE);
+            SendMessageW(ctx->hSequentialChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall.get()), TRUE);
             InstallModernCheckBox(ctx->hSequentialChk, ctx->dpi, palette, palette.surface_primary);
 
             ctx->hFirstLastChk = CreateWindowExW(0, L"BUTTON", L"Download first and last pieces first",
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
                 left_x, DesignSystem::ScaleForDpi(476, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorFirstLastChk)), hInst, nullptr);
-            SendMessageW(ctx->hFirstLastChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall), TRUE);
+            SendMessageW(ctx->hFirstLastChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall.get()), TRUE);
             InstallModernCheckBox(ctx->hFirstLastChk, ctx->dpi, palette, palette.surface_primary);
 
             // 7. Content Layout (label at 504, combo at 522)
@@ -536,7 +537,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
                 left_x, DesignSystem::ScaleForDpi(522, ctx->dpi), left_ctrl_w, combo_h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorLayoutCombo)), hInst, nullptr);
-            SendMessageW(ctx->hLayoutCombo, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hLayoutCombo, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             SendMessageW(ctx->hLayoutCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Original"));
             SendMessageW(ctx->hLayoutCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Create subfolder"));
             SendMessageW(ctx->hLayoutCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Don't create subfolder"));
@@ -551,7 +552,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
                 margin, bot_y + DesignSystem::ScaleForDpi(6, ctx->dpi), DesignSystem::ScaleForDpi(140, ctx->dpi), DesignSystem::ScaleForDpi(22, ctx->dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorNeverShowChk)), hInst, nullptr);
-            SendMessageW(ctx->hNeverShowChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall), TRUE);
+            SendMessageW(ctx->hNeverShowChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall.get()), TRUE);
             InstallModernCheckBox(ctx->hNeverShowChk, ctx->dpi, palette, footer_bg);
 
             ctx->hSaveTorrentBtn = CreateWindowExW(0, L"BUTTON", L"Save .torrent...",
@@ -581,7 +582,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
                 filter_x, r_top, filter_w, DesignSystem::ScaleForDpi(28, ctx->dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorFilterEdit)), hInst, nullptr);
-            SendMessageW(ctx->hFilterEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody), TRUE);
+            SendMessageW(ctx->hFilterEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             SendMessageW(ctx->hFilterEdit, 0x1501 /* EM_SETCUEBANNER */, TRUE, reinterpret_cast<LPARAM>(L"Filter files in torrent..."));
             InstallModernEditControl(ctx->hFilterEdit, ctx->dpi, ctx->view->GetPalette());
 
@@ -600,7 +601,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 WS_CHILD | WS_VISIBLE | SS_LEFT,
                 right_x, sum_y, right_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
                 hwnd, nullptr, hInst, nullptr);
-            SendMessageW(ctx->hSummaryStatic, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold), TRUE);
+            SendMessageW(ctx->hSummaryStatic, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold.get()), TRUE);
 
             // Bottom action buttons
             int btn_h = DesignSystem::ScaleForDpi(34, ctx->dpi);
@@ -634,11 +635,11 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 SetBkMode(hdc, OPAQUE);
                 SetBkColor(hdc, palette.surface_elevated.ToWin32ColorRef());
                 SetTextColor(hdc, palette.text_primary.ToWin32ColorRef());
-                return reinterpret_cast<INT_PTR>(ctx->hEditBrush);
+                return reinterpret_cast<INT_PTR>(ctx->hEditBrush.get());
             }
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, ctx->view->GetPalette().text_secondary.ToWin32ColorRef());
-            return reinterpret_cast<INT_PTR>(ctx->hBgBrush);
+            return reinterpret_cast<INT_PTR>(ctx->hBgBrush.get());
         }
 
         case WM_CTLCOLOREDIT: {
@@ -647,7 +648,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             SetBkMode(hdc, OPAQUE);
             SetBkColor(hdc, palette.surface_elevated.ToWin32ColorRef());
             SetTextColor(hdc, palette.text_primary.ToWin32ColorRef());
-            return reinterpret_cast<INT_PTR>(ctx->hEditBrush);
+            return reinterpret_cast<INT_PTR>(ctx->hEditBrush.get());
         }
 
         case WM_CTLCOLORLISTBOX: {
@@ -656,7 +657,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             SetBkMode(hdc, OPAQUE);
             SetBkColor(hdc, palette.surface_primary.ToWin32ColorRef());
             SetTextColor(hdc, palette.text_primary.ToWin32ColorRef());
-            return reinterpret_cast<INT_PTR>(ctx->hPanelBrush);
+            return reinterpret_cast<INT_PTR>(ctx->hPanelBrush.get());
         }
 
         case WM_SIZE: {
@@ -718,7 +719,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             HDC hdc = BeginPaint(hwnd, &ps);
             RECT rcClient{};
             GetClientRect(hwnd, &rcClient);
-            FillRect(hdc, &rcClient, ctx->hBgBrush);
+            FillRect(hdc, &rcClient, ctx->hBgBrush.get());
 
             const auto& pal = ctx->view ? ctx->view->GetPalette() : DesignSystem::GetRedesignPalette();
             int left_w = DesignSystem::ScaleForDpi(330, ctx->dpi);
@@ -732,7 +733,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                               pal.surface_primary, pal.border_subtle, 1);
 
             // Group labels on left pane (exact match to WM_CREATE control positions)
-            SelectObject(hdc, ctx->hFontBold);
+            SelectObject(hdc, ctx->hFontBold.get());
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, pal.text_secondary.ToWin32ColorRef());
 
@@ -766,7 +767,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 FillRectSolid(hdc, footer_line, hairline);
             }
 
-            SelectObject(hdc, ctx->hFontBold);
+            SelectObject(hdc, ctx->hFontBold.get());
             SetTextColor(hdc, pal.text_secondary.ToWin32ColorRef());
             TextOutW(hdc, right_x + DesignSystem::ScaleForDpi(38, ctx->dpi), hdr_y + DesignSystem::ScaleForDpi(4, ctx->dpi), L"Name", 4);
 
@@ -797,9 +798,8 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 const ThemePalette pal = ctx->view ? ctx->view->GetPalette() : DesignSystem::GetRedesignPalette();
                 bool is_selected = (dis->itemState & ODS_SELECTED) != 0;
                 ColorRgba row_bg = is_selected ? pal.surface_selected : ((dis->itemID % 2 == 0) ? pal.surface_primary : pal.app_background);
-                HBRUSH brBg = CreateSolidBrush(row_bg.ToWin32ColorRef());
-                FillRect(hdcItem, &rc, brBg);
-                DeleteObject(brBg);
+                win32::UniqueHBrush brBg(CreateSolidBrush(row_bg.ToWin32ColorRef()));
+                FillRect(hdcItem, &rc, brBg.get());
                 if (is_selected) {
                     RECT accent_bar{rc.left, rc.top, rc.left + DesignSystem::ScaleForDpi(3, ctx->dpi), rc.bottom};
                     FillRectSolid(hdcItem, accent_bar, pal.accent_primary);
@@ -856,14 +856,14 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 int prio_x = rc.right - prio_col_w;
 
                 RECT name_rc{name_x, rc.top, size_x - DesignSystem::ScaleForDpi(6, ctx->dpi), rc.bottom};
-                SelectObject(hdcItem, node.is_dir ? ctx->hFontBold : ctx->hFontBody);
+                SelectObject(hdcItem, node.is_dir ? ctx->hFontBold.get() : ctx->hFontBody.get());
                 SetBkMode(hdcItem, TRANSPARENT);
                 SetTextColor(hdcItem, is_selected ? pal.text_primary.ToWin32ColorRef() : (node.is_dir ? pal.text_primary.ToWin32ColorRef() : pal.text_secondary.ToWin32ColorRef()));
                 DrawTextW(hdcItem, node.name.c_str(), -1, &name_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
                 // Size
                 RECT sz_rc{size_x, rc.top, prio_x - DesignSystem::ScaleForDpi(6, ctx->dpi), rc.bottom};
-                SelectObject(hdcItem, ctx->hFontSmall);
+                SelectObject(hdcItem, ctx->hFontSmall.get());
                 SetTextColor(hdcItem, pal.text_secondary.ToWin32ColorRef());
                 std::wstring sz_txt = Utf8ToW(FormatAddTorrentBytes(node.size));
                 DrawTextW(hdcItem, sz_txt.c_str(), -1, &sz_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -880,13 +880,13 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             RECT rcBtn = dis->rcItem;
             bool is_selected = (dis->itemState & ODS_SELECTED) != 0;
             bool is_focused  = (dis->itemState & ODS_FOCUS) != 0;
-            FillRect(hdcBtn, &rcBtn, ctx->hBgBrush);
+            FillRect(hdcBtn, &rcBtn, ctx->hBgBrush.get());
 
             if (dis->CtlID == kAddTorOkBtn) { // Primary Coral Red
                 const auto& accent = ctx->view->GetPalette().accent_primary;
                 ColorRgba bg_col = is_selected ? accent.Interpolate(ColorRgba{0, 0, 0, 255}, 0.15f) : (is_focused ? accent.Interpolate(ColorRgba{255, 255, 255, 255}, 0.12f) : accent);
                 DrawRoundedBoxGdi(hdcBtn, rcBtn, DesignSystem::ScaleForDpi(8, ctx->dpi), bg_col, bg_col, 0);
-                SelectObject(hdcBtn, ctx->hFontBold);
+                SelectObject(hdcBtn, ctx->hFontBold.get());
                 SetTextColor(hdcBtn, RGB(255, 255, 255));
                 SetBkMode(hdcBtn, TRANSPARENT);
                 DrawTextW(hdcBtn, L"Add Torrent", -1, &rcBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -897,7 +897,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 ColorRgba bg_col = is_selected ? pal.surface_pressed : pal.surface_primary;
                 ColorRgba border_col = is_focused ? pal.border_focus : pal.border_subtle;
                 DrawRoundedBoxGdi(hdcBtn, rcBtn, DesignSystem::ScaleForDpi(6, ctx->dpi), bg_col, border_col, 1);
-                SelectObject(hdcBtn, ctx->hFontBody);
+                SelectObject(hdcBtn, ctx->hFontBody.get());
                 SetTextColor(hdcBtn, pal.text_primary.ToWin32ColorRef());
                 SetBkMode(hdcBtn, TRANSPARENT);
 
@@ -1044,13 +1044,13 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
 
         case WM_DESTROY:
-            if (ctx->hFontTitle) DeleteObject(ctx->hFontTitle);
-            if (ctx->hFontBody) DeleteObject(ctx->hFontBody);
-            if (ctx->hFontBold) DeleteObject(ctx->hFontBold);
-            if (ctx->hFontSmall) DeleteObject(ctx->hFontSmall);
-            if (ctx->hBgBrush) DeleteObject(ctx->hBgBrush);
-            if (ctx->hPanelBrush) DeleteObject(ctx->hPanelBrush);
-            if (ctx->hEditBrush) DeleteObject(ctx->hEditBrush);
+            ctx->hFontTitle.reset();
+            ctx->hFontBody.reset();
+            ctx->hFontBold.reset();
+            ctx->hFontSmall.reset();
+            ctx->hBgBrush.reset();
+            ctx->hPanelBrush.reset();
+            ctx->hEditBrush.reset();
             return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
