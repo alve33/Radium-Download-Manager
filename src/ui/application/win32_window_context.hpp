@@ -160,6 +160,7 @@ constexpr int IDM_CTX_THEME_PICKER_BASE   = 3060; // 3060..3069 (10 curated pres
 constexpr int IDM_CTX_THEME_PICKER_END    = 3069;
 constexpr int IDM_CTX_COPY_FILE_DROP      = 3070;
 constexpr int IDM_CTX_LOAD_THEME_JSON     = 3071;
+constexpr int IDM_CTX_FIRST_RUN_WIZARD    = 3072;
 constexpr int IDHOT_SHOW_RADIUM           = 9001;
 
 struct Win32WindowContext {

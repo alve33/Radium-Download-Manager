@@ -1386,6 +1386,35 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                     }
                     MessageBoxW(hwnd, wss.str().c_str(), L"Task Details", MB_OK | MB_ICONINFORMATION);
                 }
+            } else if (cmd == IDM_CTX_FIRST_RUN_WIZARD) {
+                auto s = ctx->controller->GetSettings();
+                std::wstring dir_w;
+                if (ShowSimpleInputDialogWin32(hwnd, L"Setup Wizard (1/3) — Download Folder",
+                        L"Choose your default download directory:", Utf8ToW(s.default_download_dir), dir_w) &&
+                    !dir_w.empty()) {
+                    s.default_download_dir = WToUtf8(dir_w);
+                }
+                std::wstring preset_w;
+                if (ShowSimpleInputDialogWin32(hwnd, L"Setup Wizard (2/3) — Theme Preset",
+                        L"Preset id (dark, light, classic, high_contrast, metro, fluent_slate, emerald, aero, nord, solarized):",
+                        Utf8ToW(s.theme_preset), preset_w) && !preset_w.empty()) {
+                    s.theme_preset = WToUtf8(preset_w);
+                    s.theme = s.theme_preset;
+                    ApplyThemePresetById(hwnd, s.theme_preset);
+                    ctx->view->SetTheme(s.theme_preset);
+                }
+                std::wstring conc_w;
+                if (ShowSimpleInputDialogWin32(hwnd, L"Setup Wizard (3/3) — Max Concurrent Downloads",
+                        L"Simultaneous active downloads (1–32):",
+                        std::to_wstring(s.max_concurrent_tasks), conc_w)) {
+                    try {
+                        s.max_concurrent_tasks = static_cast<uint32_t>(std::clamp(std::stoi(WToUtf8(conc_w)), 1, 32));
+                    } catch (...) {}
+                }
+                ctx->controller->UpdateSettings(s);
+                ctx->view->SetFeedbackMessage("Setup Wizard saved settings (theme=" + s.theme_preset +
+                    ", max_concurrent=" + std::to_string(s.max_concurrent_tasks) + ").");
+                InvalidateRect(hwnd, nullptr, TRUE);
             } else if (cmd == IDM_CTX_LOAD_THEME_JSON) {
                 wchar_t file_buf[MAX_PATH] = {};
                 OPENFILENAMEW ofn{};
@@ -1538,8 +1567,20 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                                         ++act; bps += t.speed_bps;
                                     }
                                 }
+                                static std::deque<uint64_t> s_spark;
+                                s_spark.push_back(bps);
+                                while (s_spark.size() > 10) s_spark.pop_front();
+                                uint64_t max_bps = 1;
+                                for (uint64_t v : s_spark) if (v > max_bps) max_bps = v;
+                                static const wchar_t kBars[] = L"\u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588";
+                                std::wstring spark;
+                                for (uint64_t v : s_spark) {
+                                    size_t idx = static_cast<size_t>((static_cast<double>(v) / static_cast<double>(max_bps)) * 7.0);
+                                    if (idx > 7) idx = 7;
+                                    spark.push_back(kBars[idx]);
+                                }
                                 std::wstring txt = L"Active: " + std::to_wstring(act) + L" | " +
-                                                   Utf8ToW(DesktopView::FormatSpeed(bps));
+                                                   Utf8ToW(DesktopView::FormatSpeed(bps)) + L"  " + spark;
                                 SetWindowTextW(mini_st.hLabel, txt.c_str());
                             }
                             return 0;

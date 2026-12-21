@@ -1073,6 +1073,7 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 AppendMenuW(hThemeSub, MF_STRING, IDM_CTX_LOAD_THEME_JSON, L"Load Custom Theme JSON...");
                 AppendMenuW(hToolsSub, MF_POPUP, reinterpret_cast<UINT_PTR>(hThemeSub), L"Theme Preset");
             }
+            AppendMenuW(hToolsSub, MF_STRING, IDM_CTX_FIRST_RUN_WIZARD, L"First-Run Setup Wizard...");
             AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_ANTIVIRUS, L"Scan with Antivirus...");
             std::string lower_name = ToLower(sel_task->file_name);
             bool is_zip = (lower_name.size() >= 4 && lower_name.compare(lower_name.size() - 4, 4, ".zip") == 0);
