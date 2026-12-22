@@ -16,7 +16,7 @@ jobs:
     if: ${{ !github.event.release.prerelease && !github.event.release.draft }}
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Determine Version
         id: ver

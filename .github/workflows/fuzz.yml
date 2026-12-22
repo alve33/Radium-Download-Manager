@@ -9,7 +9,7 @@ jobs:
   windows-fuzz-smoke:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure CMake (with vcpkg toolchain when available)
         shell: pwsh
         run: |
@@ -28,7 +28,7 @@ jobs:
   linux-asan-ubsan-fuzz:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Clang & libFuzzer
         run: sudo apt-get update && sudo apt-get install -y clang
       - name: Compile Pure-Logic Fuzz Targets with ASan + UBSan + libFuzzer
