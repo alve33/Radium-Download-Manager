@@ -1244,6 +1244,7 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
     int captured_retry_after_sec = 0;
     bool single_stream_resuming = false;
     bool restart_from_zero = false;
+    bool force_range_zero_on_403 = false;
     std::string captured_server_digest_algo;
     std::string captured_server_digest_hex;
     uint64_t seg0_owner_gen = 0;
@@ -1307,10 +1308,11 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         uint32_t pending_secondary_workers = 0;
         std::vector<uint8_t> overlap_rx_buf;
 
-        // Plain GET on fresh downloads; Range only on resume.
+        // Plain GET on fresh downloads; Range on resume or after a 403 retry.
         std::optional<uint64_t> req_start = single_stream_resuming
             ? std::optional<uint64_t>(single_stream_written)
-            : (is_resume ? std::optional<uint64_t>(resume_start - overlap_bytes) : std::nullopt);
+            : (is_resume ? std::optional<uint64_t>(resume_start - overlap_bytes)
+                         : (force_range_zero_on_403 ? std::optional<uint64_t>(0) : std::nullopt));
         std::optional<uint64_t> req_end = (!single_stream_resuming && is_resume) ? resume_end : std::nullopt;
 
         initial_res = HttpClient::PerformGet(
@@ -1879,6 +1881,18 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                 std::error_code ec_rm;
                 std::filesystem::remove(part_path, ec_rm);
             }
+            continue;
+        }
+
+        // Some video CDNs (e.g. BunnyCDN/KVS) return HTTP 403 to plain GET without Range,
+        // while serving 206 Partial Content to browser-style Range: bytes=0- requests.
+        if (!initial_res.ok() && initial_res.error &&
+            initial_res.error->code == "ERR_HTTP_403_EXPIRED_OR_AUTH" &&
+            !req_start.has_value() && !force_range_zero_on_403 &&
+            !cancel_requested.load() && !pause_requested.load()) {
+            force_range_zero_on_403 = true;
+            RADIUM_LOG_WARN("HttpEngine", "Task " + task.task_id +
+                ": Initial plain GET returned HTTP 403; retrying once with Range: bytes=0-");
             continue;
         }
 
