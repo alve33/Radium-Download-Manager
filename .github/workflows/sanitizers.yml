@@ -35,7 +35,6 @@ jobs:
         uses: lukka/run-vcpkg@v11
         with:
           vcpkgGitCommitId: "9e799487976f5069a32f9c0f4d8e5f9a6e8b5c1a"
-        continue-on-error: true
 
       - name: Configure CMake with MSVC ASan
         shell: pwsh
@@ -58,7 +57,10 @@ jobs:
             radium_fuzz_smoke_tests `
             radium_brisk_repair_route_tests `
             radium_zip_selective_extract_tests `
-            radium_remote_security_tests
+            radium_remote_security_tests `
+            radium_http_engine_tests `
+            radium_ipc_tests `
+            radium_storage_tests
 
       - name: Run ASan test targets
         shell: pwsh
@@ -66,4 +68,4 @@ jobs:
           ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1:check_initialization_order=1:strict_init_order=1"
         run: |
           ctest --test-dir build-asan -C RelWithDebInfo --output-on-failure `
-            -R "^(RadiumFuzzSmokeTests|RadiumBriskRepairRouteTests|RadiumZipSelectiveExtractTests|RadiumRemoteSecurityTests)$"
+            -R "^(RadiumFuzzSmokeTests|RadiumBriskRepairRouteTests|RadiumZipSelectiveExtractTests|RadiumRemoteSecurityTests|RadiumHttpEngineTests|RadiumIpcTests|RadiumStorageTests)$"

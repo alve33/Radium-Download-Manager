@@ -137,7 +137,25 @@ private:
         std::chrono::steady_clock::time_point first_append{};
     };
 
+    struct WriterIoState;
     void WriterLoop();
+    void InitWriterIoState(WriterIoState& state);
+    void DestroyWriterIoState(WriterIoState& state);
+    void ReleasePendingBuffers(std::map<int, CoalesceBuf>& pending);
+    void FinishInFlightSlot(WriterIoState& state, void* slot_ptr, bool ok);
+#ifdef _WIN32
+    bool CompleteInFlightSlot(WriterIoState& state, void* slot_ptr, int wait_flag);
+    bool DrainOneOldest(WriterIoState& state);
+    void ReapCompletedWrites(WriterIoState& state);
+    bool DrainAllInFlight(WriterIoState& state);
+#endif
+    bool SubmitPendingBuffer(WriterIoState& state, int segment_id, CoalesceBuf& buf);
+    bool SubmitAllPending(WriterIoState& state, std::map<int, CoalesceBuf>& pending);
+    void FlushLargestPending(WriterIoState& state, std::map<int, CoalesceBuf>& pending);
+    bool DequeueNextWriteOp(WriterIoState& state, std::map<int, CoalesceBuf>& pending,
+                            WriteOp& op, bool& has_op, bool& timed_out, bool& stop_requested);
+    void HandleWriterDataOp(WriterIoState& state, std::map<int, CoalesceBuf>& pending, WriteOp& op);
+    void MaybeSyncDiskCheckpoint();
     bool FlushBuffer(int segment_id, CoalesceBuf& buf);
     bool FlushAllBuffers(std::map<int, CoalesceBuf>& pending);
     bool WriteAllAt(uint64_t offset, const uint8_t* data, size_t size);

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Radium Download Manager -- Reproducible Windows 10 / 11 x64 Portable Build, PE32+ Verification & Test Pipeline
 # Detects MSVC / Windows SDK / CMake, compiles radium.exe (WIN32 GUI subsystem),
-# radium-nmh.exe (CUI subsystem), radium_unit_tests.exe, and radium_core_tests.exe, validates PE32+ x64 headers,
+# radium-nmh.exe (CUI subsystem), split C++20 unit test executables, and radium_core_tests.exe, validates PE32+ x64 headers,
 # provisions stream workers, runs automated unit/extension/integration tests, and stages
 # the portable application at dist/Radium.exe with the loadable browser extension in extension/.
 # Note: Does NOT create an installer, setup executable, or MSI by default (Release Requirement 6).
@@ -89,8 +89,8 @@ if ($LASTEXITCODE -ne 0) { throw "CMake configuration failed with exit code $LAS
 # -----------------------------------------------------------------------------
 # 3. Compile Windows x64 Targets
 # -----------------------------------------------------------------------------
-Write-Host "`n==> [3/7] Compiling Windows x64 targets (radium, radium-nmh, radium_unit_tests, radium_core_tests, N_m3u8DL-RE)..."
-$BuildTargets = @("sqlite3", "radium", "radium-nmh", "N_m3u8DL-RE", "radium_unit_tests", "radium_core_tests")
+Write-Host "`n==> [3/7] Compiling Windows x64 targets (radium, radium-nmh, split C++20 unit tests, radium_core_tests, N_m3u8DL-RE)..."
+$BuildTargets = @("sqlite3", "radium", "radium-nmh", "N_m3u8DL-RE", "radium_http_engine_tests", "radium_stream_engine_tests", "radium_torrent_engine_tests", "radium_ipc_tests", "radium_storage_tests", "radium_ui_model_tests", "radium_core_tests")
 foreach ($bt in $BuildTargets) {
     & $CMakeCmd --build $BuildDir --config Release --target $bt
     if ($LASTEXITCODE -ne 0) { throw "CMake compilation of target $bt failed with exit code $LASTEXITCODE" }
@@ -101,7 +101,7 @@ if (Test-Path (Join-Path $BuildDir "Release\radium.exe")) {
     $BuiltDir = Join-Path $BuildDir "Release"
 }
 
-$Targets = @("radium.exe", "radium-nmh.exe", "radium_unit_tests.exe", "radium_core_tests.exe", "N_m3u8DL-RE.exe")
+$Targets = @("radium.exe", "radium-nmh.exe", "radium_http_engine_tests.exe", "radium_stream_engine_tests.exe", "radium_torrent_engine_tests.exe", "radium_ipc_tests.exe", "radium_storage_tests.exe", "radium_ui_model_tests.exe", "radium_core_tests.exe", "N_m3u8DL-RE.exe")
 foreach ($t in $Targets) {
     $srcPath = Join-Path $BuiltDir $t
     if (Test-Path $srcPath) {
@@ -156,7 +156,9 @@ function Verify-PeBinary([string]$FilePath, [int]$ExpectedSubsystem, [string]$Su
 
 Verify-PeBinary (Join-Path $BuildDir "radium.exe") 2 "IMAGE_SUBSYSTEM_WINDOWS_GUI"
 Verify-PeBinary (Join-Path $BuildDir "radium-nmh.exe") 3 "IMAGE_SUBSYSTEM_WINDOWS_CUI"
-Verify-PeBinary (Join-Path $BuildDir "radium_unit_tests.exe") 3 "IMAGE_SUBSYSTEM_WINDOWS_CUI"
+foreach ($unitExe in @("radium_http_engine_tests.exe", "radium_stream_engine_tests.exe", "radium_torrent_engine_tests.exe", "radium_ipc_tests.exe", "radium_storage_tests.exe", "radium_ui_model_tests.exe")) {
+    Verify-PeBinary (Join-Path $BuildDir $unitExe) 3 "IMAGE_SUBSYSTEM_WINDOWS_CUI"
+}
 Verify-PeBinary (Join-Path $BuildDir "radium_core_tests.exe") 3 "IMAGE_SUBSYSTEM_WINDOWS_CUI"
 Verify-PeBinary (Join-Path $BuildDir "N_m3u8DL-RE.exe") 3 "IMAGE_SUBSYSTEM_WINDOWS_CUI"
 
@@ -342,9 +344,12 @@ if (-not $SkipTests) {
     & (Join-Path $BuildDir "radium_core_tests.exe")
     if ($LASTEXITCODE -ne 0) { throw "C++20 core unit test suite failed!" }
 
-    Write-Host "  --> [A2] C++20 Unit and Regression Tests..."
-    & (Join-Path $BuildDir "radium_unit_tests.exe")
-    if ($LASTEXITCODE -ne 0) { throw "C++20 unit test suite failed!" }
+    Write-Host "  --> [A2] C++20 Unit and Regression Tests (6 split domain suites)..."
+    foreach ($unitExe in @("radium_http_engine_tests.exe", "radium_stream_engine_tests.exe", "radium_torrent_engine_tests.exe", "radium_ipc_tests.exe", "radium_storage_tests.exe", "radium_ui_model_tests.exe")) {
+        Write-Host "      Running $unitExe..."
+        & (Join-Path $BuildDir $unitExe)
+        if ($LASTEXITCODE -ne 0) { throw "C++20 unit test suite $unitExe failed!" }
+    }
 
     if (Get-Command "node" -ErrorAction SilentlyContinue) {
         Write-Host "  --> [B] Browser Extension Media Detection Tests..."

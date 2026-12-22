@@ -1079,19 +1079,11 @@ void PaintTableHeaderRegion(const PaintFrameContext& pf) {
 
 }
 
-std::vector<FormattedTaskRow> PaintTaskRowsRegion(const PaintFrameContext& pf) {
+void PaintEmptyTaskListState(const PaintFrameContext& pf) {
     HDC hdc = pf.hdc; DesktopView& view = pf.view; const auto& pal = pf.pal;
     const auto& geom = pf.geom; const auto& m = pf.m;
-    Win32WindowContext* ctx = pf.ctx; (void)ctx;
     HFONT hFontTitle = pf.hFontTitle; HFONT hFontBody = pf.hFontBody; HFONT hFontBold = pf.hFontBold; HFONT hFontSmall = pf.hFontSmall; HFONT hFontSmallBold = pf.hFontSmallBold;
     (void)hFontTitle; (void)hFontBody; (void)hFontBold; (void)hFontSmall; (void)hFontSmallBold;
-    PAINTSTRUCT ps{}; ps.rcPaint = pf.paint_rc;
-    // 3. Task Rows
-    RECT table_body_winrc = ToWinRect(geom.table_body_rect);
-    RECT clip_check_rc{};
-    bool needs_rows = (IntersectRect(&clip_check_rc, &ps.rcPaint, &table_body_winrc) != 0);
-    auto rows = needs_rows ? view.BuildVisibleTaskRows(view.GetScrollOffset(), geom.task_rows.size()) : std::vector<FormattedTaskRow>{};
-    if (needs_rows && rows.empty()) {
         RECT empty_rc = ToWinRect(geom.table_body_rect);
         int empty_h = empty_rc.bottom - empty_rc.top;
         int empty_w = empty_rc.right - empty_rc.left;
@@ -1131,7 +1123,22 @@ std::vector<FormattedTaskRow> PaintTaskRowsRegion(const PaintFrameContext& pf) {
         SelectObject(hdc, hFontSmallBold);
         SetTextColor(hdc, pal.accent_primary.ToWin32ColorRef());
         DrawTextW(hdc, L"Press Ctrl+N to Add URL", -1, &hint_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    } else {
+}
+
+std::vector<FormattedTaskRow> PaintTaskRowsRegion(const PaintFrameContext& pf) {
+    HDC hdc = pf.hdc; DesktopView& view = pf.view; const auto& pal = pf.pal;
+    const auto& geom = pf.geom; const auto& m = pf.m;
+    Win32WindowContext* ctx = pf.ctx; (void)ctx;
+    HFONT hFontTitle = pf.hFontTitle; HFONT hFontBody = pf.hFontBody; HFONT hFontBold = pf.hFontBold; HFONT hFontSmall = pf.hFontSmall; HFONT hFontSmallBold = pf.hFontSmallBold;
+    (void)hFontTitle; (void)hFontBody; (void)hFontBold; (void)hFontSmall; (void)hFontSmallBold;
+    PAINTSTRUCT ps{}; ps.rcPaint = pf.paint_rc;
+    // 3. Task Rows
+    RECT table_body_winrc = ToWinRect(geom.table_body_rect);
+    RECT clip_check_rc{};
+    bool needs_rows = (IntersectRect(&clip_check_rc, &ps.rcPaint, &table_body_winrc) != 0);
+    auto rows = needs_rows ? view.BuildVisibleTaskRows(view.GetScrollOffset(), geom.task_rows.size()) : std::vector<FormattedTaskRow>{};
+    if (needs_rows && rows.empty()) { PaintEmptyTaskListState(pf); }
+    else if (needs_rows) {
         Gdiplus::Graphics gStat(hdc);
         gStat.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         for (size_t i = 0; i < rows.size() && i < geom.task_rows.size(); ++i) {

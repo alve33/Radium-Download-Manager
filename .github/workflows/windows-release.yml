@@ -134,7 +134,7 @@ jobs:
 
       - name: Build Windows Targets
         run: |
-          cmake --build build --config Release --target radium radium-cli radium-nmh radium_unit_tests radium_core_tests radium_fault_injection_tests radium_mega_tests radium_architecture_tests radium_remote_security_tests radium_brisk_repair_route_tests radium_stream_prefetch_proxy_tests radium_zip_selective_extract_tests radium_mdm_parity_tests radium_fuzz_smoke_tests N_m3u8DL-RE
+          cmake --build build --config Release --target radium radium-cli radium-nmh radium_http_engine_tests radium_stream_engine_tests radium_torrent_engine_tests radium_ipc_tests radium_storage_tests radium_ui_model_tests radium_core_tests radium_fault_injection_tests radium_mega_tests radium_architecture_tests radium_remote_security_tests radium_brisk_repair_route_tests radium_stream_prefetch_proxy_tests radium_zip_selective_extract_tests radium_mdm_parity_tests radium_fuzz_smoke_tests N_m3u8DL-RE
 
       - name: Provision Upstream Stream Workers (N_m3u8DL-RE & FFmpeg)
         shell: powershell
@@ -168,7 +168,12 @@ jobs:
           $bins = @(
             @{ Path = "build/Release/radium.exe"; ExpectedSubsystem = 2 },
             @{ Path = "build/Release/radium-nmh.exe"; ExpectedSubsystem = 3 },
-            @{ Path = "build/Release/radium_unit_tests.exe"; ExpectedSubsystem = 3 }
+            @{ Path = "build/Release/radium_http_engine_tests.exe"; ExpectedSubsystem = 3 },
+            @{ Path = "build/Release/radium_stream_engine_tests.exe"; ExpectedSubsystem = 3 },
+            @{ Path = "build/Release/radium_torrent_engine_tests.exe"; ExpectedSubsystem = 3 },
+            @{ Path = "build/Release/radium_ipc_tests.exe"; ExpectedSubsystem = 3 },
+            @{ Path = "build/Release/radium_storage_tests.exe"; ExpectedSubsystem = 3 },
+            @{ Path = "build/Release/radium_ui_model_tests.exe"; ExpectedSubsystem = 3 }
           )
           foreach ($b in $bins) {
             if (-not (Test-Path $b.Path)) {
@@ -499,7 +504,7 @@ jobs:
 
       - name: Build Native ARM64 Targets
         run: |
-          cmake --build build --config Release --target radium radium-cli radium-nmh radium_unit_tests radium_core_tests radium_fault_injection_tests radium_mega_tests radium_architecture_tests radium_remote_security_tests radium_brisk_repair_route_tests radium_stream_prefetch_proxy_tests radium_zip_selective_extract_tests radium_mdm_parity_tests radium_fuzz_smoke_tests N_m3u8DL-RE
+          cmake --build build --config Release --target radium radium-cli radium-nmh radium_http_engine_tests radium_stream_engine_tests radium_torrent_engine_tests radium_ipc_tests radium_storage_tests radium_ui_model_tests radium_core_tests radium_fault_injection_tests radium_mega_tests radium_architecture_tests radium_remote_security_tests radium_brisk_repair_route_tests radium_stream_prefetch_proxy_tests radium_zip_selective_extract_tests radium_mdm_parity_tests radium_fuzz_smoke_tests N_m3u8DL-RE
 
       - name: Provision Upstream Stream Workers
         shell: powershell
@@ -512,7 +517,12 @@ jobs:
           $bins = @(
             @{ Path = "build/Release/radium.exe"; ExpectedSubsystem = 2 },
             @{ Path = "build/Release/radium-nmh.exe"; ExpectedSubsystem = 3 },
-            @{ Path = "build/Release/radium_unit_tests.exe"; ExpectedSubsystem = 3 },
+            @{ Path = "build/Release/radium_http_engine_tests.exe"; ExpectedSubsystem = 3 },
+            @{ Path = "build/Release/radium_stream_engine_tests.exe"; ExpectedSubsystem = 3 },
+            @{ Path = "build/Release/radium_torrent_engine_tests.exe"; ExpectedSubsystem = 3 },
+            @{ Path = "build/Release/radium_ipc_tests.exe"; ExpectedSubsystem = 3 },
+            @{ Path = "build/Release/radium_storage_tests.exe"; ExpectedSubsystem = 3 },
+            @{ Path = "build/Release/radium_ui_model_tests.exe"; ExpectedSubsystem = 3 },
             @{ Path = "build/Release/N_m3u8DL-RE.exe"; ExpectedSubsystem = 3 }
           )
           foreach ($b in $bins) {

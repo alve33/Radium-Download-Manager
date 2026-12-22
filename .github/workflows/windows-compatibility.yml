@@ -71,7 +71,7 @@ jobs:
 
       - name: Build Windows Targets
         run: |
-          cmake --build build --config Release --target radium radium-cli radium-nmh N_m3u8DL-RE radium_unit_tests radium_core_tests radium_fault_injection_tests radium_mega_tests radium_architecture_tests radium_remote_security_tests radium_brisk_repair_route_tests radium_stream_prefetch_proxy_tests radium_zip_selective_extract_tests radium_mdm_parity_tests radium_fuzz_smoke_tests
+          cmake --build build --config Release --target radium radium-cli radium-nmh N_m3u8DL-RE radium_http_engine_tests radium_stream_engine_tests radium_torrent_engine_tests radium_ipc_tests radium_storage_tests radium_ui_model_tests radium_core_tests radium_fault_injection_tests radium_mega_tests radium_architecture_tests radium_remote_security_tests radium_brisk_repair_route_tests radium_stream_prefetch_proxy_tests radium_zip_selective_extract_tests radium_mdm_parity_tests radium_fuzz_smoke_tests
 
       - name: Run Full CTest Suite (Build Runner)
         run: |
@@ -107,7 +107,12 @@ jobs:
             build/Release/radium.exe
             build/Release/radium-cli.exe
             build/Release/radium-nmh.exe
-            build/Release/radium_unit_tests.exe
+            build/Release/radium_http_engine_tests.exe
+            build/Release/radium_stream_engine_tests.exe
+            build/Release/radium_torrent_engine_tests.exe
+            build/Release/radium_ipc_tests.exe
+            build/Release/radium_storage_tests.exe
+            build/Release/radium_ui_model_tests.exe
             build/Release/radium_core_tests.exe
             build/Release/radium_fault_injection_tests.exe
             build/Release/radium_mega_tests.exe
@@ -234,12 +239,25 @@ jobs:
         shell: powershell
         run: |
           $exitCode = 0
-          try {
-            .\build\Release\radium_unit_tests.exe
-            $exitCode = $LASTEXITCODE
-          } catch {
-            $exitCode = 1
-            Write-Host "Exception running radium_unit_tests.exe: $_"
+          $unitSuites = @(
+            "build/Release/radium_http_engine_tests.exe",
+            "build/Release/radium_stream_engine_tests.exe",
+            "build/Release/radium_torrent_engine_tests.exe",
+            "build/Release/radium_ipc_tests.exe",
+            "build/Release/radium_storage_tests.exe",
+            "build/Release/radium_ui_model_tests.exe"
+          )
+          foreach ($suite in $unitSuites) {
+            try {
+              & $suite
+              if ($LASTEXITCODE -ne 0) {
+                $exitCode = $LASTEXITCODE
+                Write-Host "::error::$suite failed with exit code $LASTEXITCODE"
+              }
+            } catch {
+              $exitCode = 1
+              Write-Host "Exception running ${suite}: $_"
+            }
           }
           if ($exitCode -ne 0) {
             "test_failed=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -399,12 +417,25 @@ jobs:
         shell: powershell
         run: |
           $exitCode = 0
-          try {
-            & "build/Release/radium_unit_tests.exe"
-            $exitCode = $LASTEXITCODE
-          } catch {
-            $exitCode = 1
-            Write-Host "Exception running radium_unit_tests.exe: $_"
+          $unitSuites = @(
+            "build/Release/radium_http_engine_tests.exe",
+            "build/Release/radium_stream_engine_tests.exe",
+            "build/Release/radium_torrent_engine_tests.exe",
+            "build/Release/radium_ipc_tests.exe",
+            "build/Release/radium_storage_tests.exe",
+            "build/Release/radium_ui_model_tests.exe"
+          )
+          foreach ($suite in $unitSuites) {
+            try {
+              & $suite
+              if ($LASTEXITCODE -ne 0) {
+                $exitCode = $LASTEXITCODE
+                Write-Host "::error::$suite failed with exit code $LASTEXITCODE"
+              }
+            } catch {
+              $exitCode = 1
+              Write-Host "Exception running ${suite}: $_"
+            }
           }
           if ($exitCode -ne 0) {
             "test_failed=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

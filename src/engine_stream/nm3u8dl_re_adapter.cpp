@@ -234,26 +234,201 @@ bool Nm3u8dlReAdapter::VerifyContainerMagicBytes(const std::filesystem::path& fi
 
 // BuildYtDlpFormatSelector() extracted to src/engine_stream/nm3u8dl_command_builder.cpp
 
+namespace {
+
+bool CaptureMediaProbeOutput(const std::filesystem::path& bin_path,
+                             const std::vector<std::string>& args,
+                             std::string& output_out,
+                             bool& verifier_failed) {
+    verifier_failed = false;
+#ifdef _WIN32
+    if (!radium::security::BinaryVerifier::VerifyBeforeLaunch(bin_path, PathSanitizer::GetExecutableDir()).ok()) {
+        verifier_failed = true;
+        return false;
+    }
+    SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE hRead = nullptr, hWrite = nullptr;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return false;
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hWrite;
+    si.hStdError = hWrite;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+    std::wostringstream wss;
+    wss << L"\"" << bin_path.wstring() << L"\"";
+    for (const auto& a : args) {
+        int sz = MultiByteToWideChar(CP_UTF8, 0, a.data(), static_cast<int>(a.size()), nullptr, 0);
+        std::wstring w(sz, 0);
+        MultiByteToWideChar(CP_UTF8, 0, a.data(), static_cast<int>(a.size()), w.data(), sz);
+        wss << L" \"" << w << L"\"";
+    }
+    std::wstring wcmd = wss.str();
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(hWrite);
+        char buf[4096];
+        DWORD got = 0;
+        while (ReadFile(hRead, buf, sizeof(buf), &got, nullptr) && got > 0) {
+            output_out.append(buf, got);
+        }
+        WaitForSingleObject(pi.hProcess, 15000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else {
+        CloseHandle(hWrite);
+    }
+    CloseHandle(hRead);
+    return true;
+#else
+    int pfd[2];
+    if (pipe(pfd) != 0) return false;
+    pid_t p = fork();
+    if (p == 0) {
+        ::close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        std::string bin_s = bin_path.string();
+        std::vector<char*> argv_ptrs;
+        argv_ptrs.push_back(const_cast<char*>(bin_s.c_str()));
+        for (const auto& a : args) argv_ptrs.push_back(const_cast<char*>(a.c_str()));
+        argv_ptrs.push_back(nullptr);
+        execvp(bin_s.c_str(), argv_ptrs.data());
+        _exit(127);
+    }
+    ::close(pfd[1]);
+    char buf[4096];
+    ssize_t n = 0;
+    while ((n = ::read(pfd[0], buf, sizeof(buf))) > 0) {
+        output_out.append(buf, static_cast<size_t>(n));
+    }
+    ::close(pfd[0]);
+    int st = 0;
+    waitpid(p, &st, 0);
+    return true;
+#endif
+}
+
+void ParseFfprobeJsonOutput(std::string& json_output, MediaQualityResult& qr) {
+    if (json_output.size() >= 3 && static_cast<unsigned char>(json_output[0]) == 0xEF &&
+        static_cast<unsigned char>(json_output[1]) == 0xBB && static_cast<unsigned char>(json_output[2]) == 0xBF) {
+        json_output.erase(0, 3);
+    }
+    auto fbrace = json_output.find('{');
+    auto lbrace = json_output.rfind('}');
+    if (fbrace == std::string::npos || lbrace == std::string::npos || lbrace <= fbrace) return;
+    try {
+        auto root = json::Parse(json_output.substr(fbrace, lbrace - fbrace + 1));
+        if (!root.is_object()) return;
+        if (root["format"].is_object()) {
+            std::string dur_s = root["format"]["duration"].as_string();
+            if (!dur_s.empty()) {
+                try { qr.probed_duration_sec = std::stod(dur_s); } catch (const std::exception&) {}
+            }
+        }
+        if (root["streams"].is_array()) {
+            for (const auto& s : root["streams"].as_array()) {
+                std::string ctype = ToLowerStr(s["codec_type"].as_string());
+                std::string cname = ToLowerStr(s["codec_name"].as_string());
+                if (ctype == "video" && qr.probed_video_codec.empty()) {
+                    qr.probed_video_codec = cname;
+                    qr.probed_width = static_cast<int>(s["width"].as_int64(0));
+                    qr.probed_height = static_cast<int>(s["height"].as_int64(0));
+                    if (qr.probed_duration_sec <= 0.0 && !s["duration"].as_string().empty()) {
+                        try { qr.probed_duration_sec = std::stod(s["duration"].as_string()); } catch (const std::exception&) {}
+                    }
+                } else if (ctype == "audio" && qr.probed_audio_codec.empty()) {
+                    qr.probed_audio_codec = cname;
+                    if (qr.probed_duration_sec <= 0.0 && !s["duration"].as_string().empty()) {
+                        try { qr.probed_duration_sec = std::stod(s["duration"].as_string()); } catch (const std::exception&) {}
+                    }
+                }
+            }
+        }
+    } catch (const std::exception&) {}
+}
+
+void ParseFfmpegTextOutput(const std::string& ffmpeg_output, MediaQualityResult& qr) {
+    std::istringstream iss(ffmpeg_output);
+    std::string line;
+    static const std::regex kDurRe(R"(Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?))");
+    static const std::regex kVideoRe(R"(Stream\s*#\d+:\d+.*?: Video:\s*([a-zA-Z0-9_-]+).*?,\s*(\d{2,5})x(\d{2,5}))");
+    static const std::regex kAudioRe(R"(Stream\s*#\d+:\d+.*?: Audio:\s*([a-zA-Z0-9_-]+))");
+    while (std::getline(iss, line)) {
+        std::smatch m;
+        if (qr.probed_duration_sec <= 0.0 && std::regex_search(line, m, kDurRe)) {
+            try {
+                qr.probed_duration_sec = std::stod(m[1].str()) * 3600.0 + std::stod(m[2].str()) * 60.0 + std::stod(m[3].str());
+            } catch (const std::exception&) {}
+        }
+        if (qr.probed_video_codec.empty() && std::regex_search(line, m, kVideoRe)) {
+            qr.probed_video_codec = ToLowerStr(m[1].str());
+            try {
+                qr.probed_width = std::stoi(m[2].str());
+                qr.probed_height = std::stoi(m[3].str());
+            } catch (const std::exception&) {}
+        }
+        if (qr.probed_audio_codec.empty() && std::regex_search(line, m, kAudioRe)) {
+            qr.probed_audio_codec = ToLowerStr(m[1].str());
+        }
+    }
+}
+
+Result<MediaQualityResult> EvaluateMediaExpectations(MediaQualityResult& qr,
+                                                     const MediaQualityExpectations& expectations,
+                                                     const std::filesystem::path& probe_bin) {
+    if (expectations.expect_video && !qr.probed_video_codec.empty() &&
+        qr.probed_width > 0 && qr.probed_height > 0 && expectations.expected_height > 0) {
+        bool matches = false;
+        const int eh = expectations.expected_height;
+        if (eh == 1080) matches = (qr.probed_height >= 1050) || (qr.probed_width >= 1800) || (qr.probed_width >= 1050 && qr.probed_height >= 1050);
+        else if (eh == 720) matches = (qr.probed_height >= 690) || (qr.probed_width >= 1200) || (qr.probed_width >= 690 && qr.probed_height >= 690);
+        else if (eh == 480) matches = (qr.probed_height >= 460) || (qr.probed_width >= 800) || (qr.probed_width >= 460 && qr.probed_height >= 460);
+        else if (eh == 1440) matches = (qr.probed_height >= 1400) || (qr.probed_width >= 2400) || (qr.probed_width >= 1400 && qr.probed_height >= 1400);
+        else if (eh == 2160) matches = (qr.probed_height >= 2100) || (qr.probed_width >= 3600) || (qr.probed_width >= 2100 && qr.probed_height >= 2100);
+        else matches = (qr.probed_height >= eh - 30) || (std::min(qr.probed_width, qr.probed_height) >= eh - 30);
+        if (!matches && !expectations.allow_resolution_mismatch) {
+            return Result<MediaQualityResult>::Err(
+                "ERR_STREAM_QUALITY_MISMATCH",
+                "Probed stream resolution (" + std::to_string(qr.probed_width) + "x" +
+                std::to_string(qr.probed_height) + ") differs from requested " + std::to_string(eh) + "p");
+        }
+    }
+    if (expectations.expect_audio && !probe_bin.empty() && qr.probed_audio_codec.empty() && !qr.probed_video_codec.empty()) {
+        return Result<MediaQualityResult>::Err("ERR_STREAM_NO_AUDIO", "Verified output media file is silent (missing audio stream)");
+    }
+    if (expectations.expected_duration_sec > 5.0 && qr.probed_duration_sec > 0.0 &&
+        qr.probed_duration_sec < expectations.expected_duration_sec * 0.85) {
+        return Result<MediaQualityResult>::Err(
+            "ERR_STREAM_TRUNCATED_DURATION",
+            "Downloaded media is severely truncated: duration is " +
+            std::to_string(static_cast<int>(qr.probed_duration_sec)) + "s (expected " +
+            std::to_string(static_cast<int>(expectations.expected_duration_sec)) + "s)");
+    }
+    qr.ok = true;
+    return Result<MediaQualityResult>::Ok(std::move(qr));
+}
+
+} // namespace
+
 Result<MediaQualityResult> Nm3u8dlReAdapter::VerifyMediaQuality(
     const std::filesystem::path& file_path,
     const MediaQualityExpectations& expectations,
     const std::filesystem::path& ffprobe_path) {
-
     std::error_code ec;
     if (!std::filesystem::exists(file_path, ec)) {
         return Result<MediaQualityResult>::Err("ERR_STREAM_FILE_MISSING", "Output media file does not exist: " + PathSanitizer::PathToUtf8(file_path));
     }
-    uint64_t disk_sz = std::filesystem::file_size(file_path, ec);
-    if (disk_sz == 0) {
-        return Result<MediaQualityResult>::Err("ERR_STREAM_EMPTY_FILE", "Output media file is empty (0 bytes)");
-    }
+    const uint64_t disk_sz = std::filesystem::file_size(file_path, ec);
+    if (disk_sz == 0) return Result<MediaQualityResult>::Err("ERR_STREAM_EMPTY_FILE", "Output media file is empty (0 bytes)");
     if (expectations.expected_min_bytes > 0 && disk_sz < expectations.expected_min_bytes) {
         return Result<MediaQualityResult>::Err(
             "ERR_STREAM_TRUNCATED",
             "Output file size (" + std::to_string(disk_sz) + " bytes) is smaller than expected minimum (" +
             std::to_string(expectations.expected_min_bytes) + " bytes)");
     }
-
     std::string fmt_hint = expectations.expected_container;
     if (fmt_hint.empty()) {
         std::string ext = file_path.extension().string();
@@ -263,307 +438,44 @@ Result<MediaQualityResult> Nm3u8dlReAdapter::VerifyMediaQuality(
     if (!VerifyContainerMagicBytes(file_path, fmt_hint)) {
         bool alt_magic = false;
         for (const auto& alt : {"mp4", "mkv", "webm", "m4a", "mov", "ts"}) {
-            if (VerifyContainerMagicBytes(file_path, alt)) {
-                alt_magic = true;
-                break;
-            }
+            if (VerifyContainerMagicBytes(file_path, alt)) { alt_magic = true; break; }
         }
         if (!alt_magic) {
             return Result<MediaQualityResult>::Err("ERR_STREAM_CORRUPT_CONTAINER", "File container header is corrupt or unrecognized magic bytes");
         }
     }
-
     std::filesystem::path probe_bin = ffprobe_path;
     if (probe_bin.empty() || !std::filesystem::exists(probe_bin, ec)) {
         probe_bin = PathSanitizer::FindWorkerBinary("ffprobe", PathSanitizer::GetExecutableDir());
     }
-
     std::filesystem::path ffmpeg_bin;
     if (probe_bin.empty() || !std::filesystem::exists(probe_bin, ec)) {
         ffmpeg_bin = PathSanitizer::FindWorkerBinary("ffmpeg", PathSanitizer::GetExecutableDir());
     }
-
     MediaQualityResult qr;
     qr.probed_file_size = disk_sz;
-
     if (!probe_bin.empty() && std::filesystem::exists(probe_bin, ec)) {
         std::vector<std::string> args = {
-            "-v", "error",
-            "-show_entries", "stream=codec_type,codec_name,width,height,duration",
-            "-show_entries", "format=duration,size",
-            "-of", "json",
-            PathSanitizer::PathToUtf8(file_path)
+            "-v", "error", "-show_entries", "stream=codec_type,codec_name,width,height,duration",
+            "-show_entries", "format=duration,size", "-of", "json", PathSanitizer::PathToUtf8(file_path)
         };
-
         std::string json_output;
-#ifdef _WIN32
-        if (!radium::security::BinaryVerifier::VerifyBeforeLaunch(probe_bin, PathSanitizer::GetExecutableDir()).ok()) {
+        bool verifier_failed = false;
+        if (CaptureMediaProbeOutput(probe_bin, args, json_output, verifier_failed)) {
+            ParseFfprobeJsonOutput(json_output, qr);
+        } else if (verifier_failed) {
             return Result<MediaQualityResult>::Err("ERR_SEC_BINARY_TAMPERED", "ffprobe failed BinaryVerifier check");
         }
-        SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-        HANDLE hRead = nullptr, hWrite = nullptr;
-        if (CreatePipe(&hRead, &hWrite, &sa, 0)) {
-            SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
-            STARTUPINFOW si{};
-            si.cb = sizeof(si);
-            si.dwFlags = STARTF_USESTDHANDLES;
-            si.hStdOutput = hWrite;
-            si.hStdError = hWrite;
-            si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-
-            std::wostringstream wss;
-            wss << L"\"" << probe_bin.wstring() << L"\"";
-            for (const auto& a : args) {
-                int sz = MultiByteToWideChar(CP_UTF8, 0, a.data(), static_cast<int>(a.size()), nullptr, 0);
-                std::wstring w(sz, 0);
-                MultiByteToWideChar(CP_UTF8, 0, a.data(), static_cast<int>(a.size()), w.data(), sz);
-                wss << L" \"" << w << L"\"";
-            }
-            std::wstring wcmd = wss.str();
-            PROCESS_INFORMATION pi{};
-            if (CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-                CloseHandle(hWrite);
-                char buf[4096];
-                DWORD got = 0;
-                while (ReadFile(hRead, buf, sizeof(buf), &got, nullptr) && got > 0) {
-                    json_output.append(buf, got);
-                }
-                WaitForSingleObject(pi.hProcess, 15000);
-                CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
-            } else {
-                CloseHandle(hWrite);
-            }
-            CloseHandle(hRead);
-        }
-#else
-        int pfd[2];
-        if (pipe(pfd) == 0) {
-            pid_t p = fork();
-            if (p == 0) {
-                ::close(pfd[0]);
-                dup2(pfd[1], STDOUT_FILENO);
-                dup2(pfd[1], STDERR_FILENO);
-                std::string bin_s = probe_bin.string();
-                std::vector<char*> argv_ptrs;
-                argv_ptrs.push_back(const_cast<char*>(bin_s.c_str()));
-                for (const auto& a : args) argv_ptrs.push_back(const_cast<char*>(a.c_str()));
-                argv_ptrs.push_back(nullptr);
-                execvp(bin_s.c_str(), argv_ptrs.data());
-                _exit(127);
-            }
-            ::close(pfd[1]);
-            char buf[4096];
-            ssize_t n = 0;
-            while ((n = ::read(pfd[0], buf, sizeof(buf))) > 0) {
-                json_output.append(buf, static_cast<size_t>(n));
-            }
-            ::close(pfd[0]);
-            int st = 0;
-            waitpid(p, &st, 0);
-        }
-#endif
-        if (json_output.size() >= 3 && static_cast<unsigned char>(json_output[0]) == 0xEF &&
-            static_cast<unsigned char>(json_output[1]) == 0xBB && static_cast<unsigned char>(json_output[2]) == 0xBF) {
-            json_output.erase(0, 3);
-        }
-
-        auto fbrace = json_output.find('{');
-        auto lbrace = json_output.rfind('}');
-        if (fbrace != std::string::npos && lbrace != std::string::npos && lbrace > fbrace) {
-            std::string clean_json = json_output.substr(fbrace, lbrace - fbrace + 1);
-            try {
-                auto root = json::Parse(clean_json);
-                if (root.is_object()) {
-                    if (root["format"].is_object()) {
-                        std::string dur_s = root["format"]["duration"].as_string();
-                        if (!dur_s.empty()) {
-                            try { qr.probed_duration_sec = std::stod(dur_s); } catch (const std::exception&) {}
-                        }
-                    }
-                    if (root["streams"].is_array()) {
-                        for (const auto& s : root["streams"].as_array()) {
-                            std::string ctype = ToLowerStr(s["codec_type"].as_string());
-                            std::string cname = ToLowerStr(s["codec_name"].as_string());
-                            if (ctype == "video" && qr.probed_video_codec.empty()) {
-                                qr.probed_video_codec = cname;
-                                qr.probed_width = static_cast<int>(s["width"].as_int64(0));
-                                qr.probed_height = static_cast<int>(s["height"].as_int64(0));
-                                if (qr.probed_duration_sec <= 0.0 && !s["duration"].as_string().empty()) {
-                                    try { qr.probed_duration_sec = std::stod(s["duration"].as_string()); } catch (const std::exception&) {}
-                                }
-                            } else if (ctype == "audio" && qr.probed_audio_codec.empty()) {
-                                qr.probed_audio_codec = cname;
-                                if (qr.probed_duration_sec <= 0.0 && !s["duration"].as_string().empty()) {
-                                    try { qr.probed_duration_sec = std::stod(s["duration"].as_string()); } catch (const std::exception&) {}
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch (const std::exception&) {}
-        }
     } else if (!ffmpeg_bin.empty() && std::filesystem::exists(ffmpeg_bin, ec)) {
-        // Fallback: Probe container metadata, dimensions, and codecs via ffmpeg -i <file>
-        std::vector<std::string> args = {
-            "-i", PathSanitizer::PathToUtf8(file_path)
-        };
-
         std::string ffmpeg_output;
-#ifdef _WIN32
-        if (!radium::security::BinaryVerifier::VerifyBeforeLaunch(ffmpeg_bin, PathSanitizer::GetExecutableDir()).ok()) {
-            return {};
-        }
-        SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-        HANDLE hRead = nullptr, hWrite = nullptr;
-        if (CreatePipe(&hRead, &hWrite, &sa, 0)) {
-            SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
-            STARTUPINFOW si{};
-            si.cb = sizeof(si);
-            si.dwFlags = STARTF_USESTDHANDLES;
-            si.hStdOutput = hWrite;
-            si.hStdError = hWrite;
-            si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-
-            std::wostringstream wss;
-            wss << L"\"" << ffmpeg_bin.wstring() << L"\"";
-            for (const auto& a : args) {
-                int sz = MultiByteToWideChar(CP_UTF8, 0, a.data(), static_cast<int>(a.size()), nullptr, 0);
-                std::wstring w(sz, 0);
-                MultiByteToWideChar(CP_UTF8, 0, a.data(), static_cast<int>(a.size()), w.data(), sz);
-                wss << L" \"" << w << L"\"";
-            }
-            std::wstring wcmd = wss.str();
-            PROCESS_INFORMATION pi{};
-            if (CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-                CloseHandle(hWrite);
-                char buf[4096];
-                DWORD got = 0;
-                while (ReadFile(hRead, buf, sizeof(buf), &got, nullptr) && got > 0) {
-                    ffmpeg_output.append(buf, got);
-                }
-                WaitForSingleObject(pi.hProcess, 15000);
-                CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
-            } else {
-                CloseHandle(hWrite);
-            }
-            CloseHandle(hRead);
-        }
-#else
-        int pfd[2];
-        if (pipe(pfd) == 0) {
-            pid_t p = fork();
-            if (p == 0) {
-                ::close(pfd[0]);
-                dup2(pfd[1], STDOUT_FILENO);
-                dup2(pfd[1], STDERR_FILENO);
-                std::string bin_s = ffmpeg_bin.string();
-                std::vector<char*> argv_ptrs;
-                argv_ptrs.push_back(const_cast<char*>(bin_s.c_str()));
-                for (const auto& a : args) argv_ptrs.push_back(const_cast<char*>(a.c_str()));
-                argv_ptrs.push_back(nullptr);
-                execvp(bin_s.c_str(), argv_ptrs.data());
-                _exit(127);
-            }
-            ::close(pfd[1]);
-            char buf[4096];
-            ssize_t n = 0;
-            while ((n = ::read(pfd[0], buf, sizeof(buf))) > 0) {
-                ffmpeg_output.append(buf, static_cast<size_t>(n));
-            }
-            ::close(pfd[0]);
-            int st = 0;
-            waitpid(p, &st, 0);
-        }
-#endif
-
-        // Parse ffmpeg -i textual stderr output:
-        // Duration: 00:00:04.00, start: 0.000000, bitrate: 144 kb/s
-        // Stream #0:0[0x1](und): Video: h264 (avc1 / 0x31637661), yuv420p(progressive), 640x360 [SAR 1:1 DAR 16:9], ...
-        // Stream #0:1[0x2](und): Audio: aac (mp4a / 0x6134706D), 44100 Hz, mono, fltp, 63 kb/s (default)
-        std::istringstream iss(ffmpeg_output);
-        std::string line;
-        static const std::regex kDurRe(R"(Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?))");
-        static const std::regex kVideoRe(R"(Stream\s*#\d+:\d+.*?: Video:\s*([a-zA-Z0-9_-]+).*?,\s*(\d{2,5})x(\d{2,5}))");
-        static const std::regex kAudioRe(R"(Stream\s*#\d+:\d+.*?: Audio:\s*([a-zA-Z0-9_-]+))");
-
-        while (std::getline(iss, line)) {
-            std::smatch m;
-            if (qr.probed_duration_sec <= 0.0 && std::regex_search(line, m, kDurRe)) {
-                try {
-                    double hours = std::stod(m[1].str());
-                    double mins = std::stod(m[2].str());
-                    double secs = std::stod(m[3].str());
-                    qr.probed_duration_sec = hours * 3600.0 + mins * 60.0 + secs;
-                } catch (const std::exception&) {}
-            }
-            if (qr.probed_video_codec.empty() && std::regex_search(line, m, kVideoRe)) {
-                qr.probed_video_codec = ToLowerStr(m[1].str());
-                try {
-                    qr.probed_width = std::stoi(m[2].str());
-                    qr.probed_height = std::stoi(m[3].str());
-                } catch (const std::exception&) {}
-            }
-            if (qr.probed_audio_codec.empty() && std::regex_search(line, m, kAudioRe)) {
-                qr.probed_audio_codec = ToLowerStr(m[1].str());
-            }
+        bool verifier_failed = false;
+        if (!CaptureMediaProbeOutput(ffmpeg_bin, {"-i", PathSanitizer::PathToUtf8(file_path)}, ffmpeg_output, verifier_failed)) {
+            if (verifier_failed) return {};
+        } else {
+            ParseFfmpegTextOutput(ffmpeg_output, qr);
         }
     }
-
-    // Evaluate probed metadata against expectations
-    if (expectations.expect_video) {
-        if (!qr.probed_video_codec.empty() && qr.probed_width > 0 && qr.probed_height > 0) {
-            if (expectations.expected_height > 0) {
-                bool matches = false;
-                if (expectations.expected_height == 1080) {
-                    matches = (qr.probed_height >= 1050) || (qr.probed_width >= 1800) ||
-                             (qr.probed_width >= 1050 && qr.probed_height >= 1050);
-                } else if (expectations.expected_height == 720) {
-                    matches = (qr.probed_height >= 690) || (qr.probed_width >= 1200) ||
-                             (qr.probed_width >= 690 && qr.probed_height >= 690);
-                } else if (expectations.expected_height == 480) {
-                    matches = (qr.probed_height >= 460) || (qr.probed_width >= 800) ||
-                             (qr.probed_width >= 460 && qr.probed_height >= 460);
-                } else if (expectations.expected_height == 1440) {
-                    matches = (qr.probed_height >= 1400) || (qr.probed_width >= 2400) ||
-                             (qr.probed_width >= 1400 && qr.probed_height >= 1400);
-                } else if (expectations.expected_height == 2160) {
-                    matches = (qr.probed_height >= 2100) || (qr.probed_width >= 3600) ||
-                             (qr.probed_width >= 2100 && qr.probed_height >= 2100);
-                } else {
-                    int min_dim = std::min(qr.probed_width, qr.probed_height);
-                    matches = (qr.probed_height >= expectations.expected_height - 30) ||
-                             (min_dim >= expectations.expected_height - 30);
-                }
-                if (!matches && !expectations.allow_resolution_mismatch) {
-                    return Result<MediaQualityResult>::Err(
-                        "ERR_STREAM_QUALITY_MISMATCH",
-                        "Probed stream resolution (" + std::to_string(qr.probed_width) + "x" +
-                        std::to_string(qr.probed_height) + ") differs from requested " +
-                        std::to_string(expectations.expected_height) + "p");
-                }
-            }
-        }
-    }
-
-    if (expectations.expect_audio) {
-        if (!probe_bin.empty() && qr.probed_audio_codec.empty() && !qr.probed_video_codec.empty()) {
-            return Result<MediaQualityResult>::Err("ERR_STREAM_NO_AUDIO", "Verified output media file is silent (missing audio stream)");
-        }
-    }
-
-    if (expectations.expected_duration_sec > 5.0 && qr.probed_duration_sec > 0.0) {
-        if (qr.probed_duration_sec < expectations.expected_duration_sec * 0.85) {
-            std::string err_msg = "Downloaded media is severely truncated: duration is " +
-                std::to_string(static_cast<int>(qr.probed_duration_sec)) + "s (expected " +
-                std::to_string(static_cast<int>(expectations.expected_duration_sec)) + "s)";
-            return Result<MediaQualityResult>::Err("ERR_STREAM_TRUNCATED_DURATION", err_msg);
-        }
-    }
-
-    qr.ok = true;
-    return Result<MediaQualityResult>::Ok(std::move(qr));
+    return EvaluateMediaExpectations(qr, expectations, probe_bin);
 }
 
 namespace {
@@ -1010,30 +922,44 @@ static Result<std::filesystem::path> WaitAndCommitSpeculativeOutput(
     return commit_res;
 }
 
-Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
-    TaskModel& task,
-    std::atomic<bool>& pause_requested,
-    std::atomic<bool>& cancel_requested,
-    uint64_t speed_limit_bps,
-    ProgressCallback on_progress,
-    const SpeculativeHooks* speculative_hooks) {
+namespace {
 
-    const bool is_speculative = (speculative_hooks && speculative_hooks->speculative_mode);
+struct StreamTrackDlState {
+    uint64_t dl_bytes{0};
+    uint64_t tot_bytes{0};
+    uint32_t done_segs{0};
+    uint32_t tot_segs{0};
+};
+
+struct StreamExecContext {
+    StreamAdapterConfig& cfg;
+    TaskModel& task;
+    std::atomic<bool>& pause_requested;
+    std::atomic<bool>& cancel_requested;
+    uint64_t speed_limit_bps;
+    std::function<void(const StreamProgress&)> on_progress;
+    const Nm3u8dlReAdapter::SpeculativeHooks* speculative_hooks;
+    bool is_speculative{false};
     std::error_code ec;
-    bool is_yt = (task.url.find("googlevideo.com") != std::string::npos ||
-                  task.url.find("youtube.com/watch") != std::string::npos ||
-                  task.url.find("youtu.be/") != std::string::npos ||
-                  task.url.find("youtube.com/shorts/") != std::string::npos ||
-                  task.stream_options.cached_manifest_body.find("\"radiumType\":\"YOUTUBE_STREAM\"") != std::string::npos ||
-                  task.stream_options.cached_manifest_body.find("\"radiumType\": \"YOUTUBE_STREAM\"") != std::string::npos ||
-                  task.stream_options.cached_manifest_body.find("\"radiumType\":\"YOUTUBE_STREAM\"") != std::string::npos ||
-                  task.stream_options.cached_manifest_body.find("\"radiumType\": \"YOUTUBE_STREAM\"") != std::string::npos ||
-                  task.stream_options.cached_manifest_body.find("\"fluxType\":\"YOUTUBE_STREAM\"") != std::string::npos ||
-                  task.stream_options.cached_manifest_body.find("\"fluxType\": \"YOUTUBE_STREAM\"") != std::string::npos);
-    if (is_yt) {
-        return ExecuteYouTubeExtraction(task, pause_requested, cancel_requested, speed_limit_bps, on_progress, speculative_hooks);
-    }
+    std::filesystem::path task_tmp_dir;
+    std::string input_target;
+    std::string fmt{"mp4"};
+    std::string base_stem;
+    std::string desired_final_name;
+    std::filesystem::path worker_save_dir;
+    std::string temp_save_name;
+    std::filesystem::path rsp_path;
+    std::string last_error_line;
+    std::map<std::string, StreamTrackDlState> stream_tracks;
+    radium::TransferSpeedMeter stream_speed_meter;
+    uint64_t last_agg_dl{0};
+    int exit_code{-1};
+};
 
+Result<std::filesystem::path> PrepareStreamTaskPreflight(Nm3u8dlReAdapter& adapter, StreamExecContext& sc) {
+    auto& m_cfg = sc.cfg; auto& task = sc.task; auto& ec = sc.ec;
+    const bool is_speculative = sc.is_speculative;
+    std::filesystem::path task_tmp_dir; std::string input_target; std::string fmt; std::string base_stem; std::string desired_final_name;
     if (!std::filesystem::exists(m_cfg.nm3u8dl_binary_path, ec)) {
         if (!m_cfg.fallback_worker_path.empty() && std::filesystem::exists(m_cfg.fallback_worker_path, ec)) {
             m_cfg.nm3u8dl_binary_path = m_cfg.fallback_worker_path;
@@ -1077,7 +1003,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
         }
     }
 
-    auto safety = ValidateManifestSafety(task.url, task.stream_options.cached_manifest_body);
+    auto safety = adapter.ValidateManifestSafety(task.url, task.stream_options.cached_manifest_body);
     if (!safety.ok()) {
         task.state = TaskState::kFailed;
         task.error_code = safety.error->code;
@@ -1095,7 +1021,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
         return Result<std::filesystem::path>::Err(task.error_code, task.error_message, false, true);
     }
 
-    std::filesystem::path task_tmp_dir = m_cfg.temp_root_dir / task.task_id;
+    task_tmp_dir = m_cfg.temp_root_dir / task.task_id;
     std::filesystem::create_directories(task_tmp_dir, ec);
     if (!is_speculative) {
         std::filesystem::create_directories(task.save_dir, ec);
@@ -1109,7 +1035,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
         task.headers["Referer"] = task.page_url;
     }
 
-    std::string input_target = task.url;
+    input_target = task.url;
     bool has_direct_stream_ext = (task.url.find(".m3u8") != std::string::npos ||
                                   task.url.find(".mpd") != std::string::npos ||
                                   task.url.find("/manifest") != std::string::npos);
@@ -1141,16 +1067,16 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
     }
 
     std::string req_fmt = ToLowerStr(task.stream_options.output_format);
-    std::string fmt = "mp4";
+    fmt = "mp4";
     if (req_fmt == "mkv" || req_fmt == "webm" || req_fmt == "m4a" || req_fmt == "mp3" || req_fmt == "ts") {
         fmt = req_fmt;
     }
-    std::string base_stem = PathSanitizer::SanitizeFileName(task.file_name.empty() ? "stream_video" : task.file_name);
+    base_stem = PathSanitizer::SanitizeFileName(task.file_name.empty() ? "stream_video" : task.file_name);
     auto dot = base_stem.find_last_of('.');
     if (dot != std::string::npos) {
         base_stem = base_stem.substr(0, dot);
     }
-    std::string desired_final_name = base_stem + "." + fmt;
+    desired_final_name = base_stem + "." + fmt;
 
     // Preflight conflict check: fail fast BEFORE downloading any stream segments (skipped in speculative mode where dest_thread checks concurrently)
     if (!is_speculative && (task.conflict_policy == ConflictPolicy::kPrompt || task.conflict_policy == ConflictPolicy::kFailIfExists)) {
@@ -1165,6 +1091,20 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
         }
     }
 
+    sc.task_tmp_dir = std::move(task_tmp_dir);
+    sc.input_target = std::move(input_target);
+    sc.fmt = std::move(fmt);
+    sc.base_stem = std::move(base_stem);
+    sc.desired_final_name = std::move(desired_final_name);
+    return Result<std::filesystem::path>::Ok(sc.task_tmp_dir);
+}
+
+Result<std::filesystem::path> BuildStreamResponseFile(StreamExecContext& sc) {
+    auto& m_cfg = sc.cfg; auto& task = sc.task;
+    const bool is_speculative = sc.is_speculative;
+    const auto& task_tmp_dir = sc.task_tmp_dir; const auto& input_target = sc.input_target;
+    const auto& fmt = sc.fmt; const auto& base_stem = sc.base_stem;
+    const uint64_t speed_limit_bps = sc.speed_limit_bps;
     const std::filesystem::path worker_save_dir = is_speculative ? task_tmp_dir : std::filesystem::path(task.save_dir);
     std::string temp_save_name = base_stem + ".radium_mux";
 
@@ -1232,7 +1172,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
         rsp_lines.push_back("-H \"" + EscapeRspArg(k + ": " + v) + "\"");
     }
 
-    auto rsp_res = WriteRestrictedResponseFile(task_tmp_dir, "job.rsp", rsp_lines);
+    auto rsp_res = Nm3u8dlReAdapter::WriteRestrictedResponseFile(task_tmp_dir, "job.rsp", rsp_lines);
     if (!rsp_res.ok()) {
         task.state = TaskState::kFailed;
         task.error_code = rsp_res.error->code;
@@ -1241,23 +1181,17 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
         return Result<std::filesystem::path>::Err(task.error_code, task.error_message);
     }
 
-    task.state = TaskState::kDownloading;
-    task.status_detail = "Starting media stream worker...";
+    sc.worker_save_dir = worker_save_dir;
+    sc.temp_save_name = temp_save_name;
+    sc.rsp_path = *rsp_res.value;
+    return Result<std::filesystem::path>::Ok(sc.rsp_path);
+}
 
+void HandleStreamWorkerLine(StreamExecContext& sc, const std::string& line) {
     static const std::regex kProgressRe(R"((\d+)/(\d+)\s+(\d+(?:\.\d+)?)%\s*\|\s*([0-9.]+)(B|KB|KiB|MB|MiB|GB|GiB)/([0-9.]+)(B|KB|KiB|MB|MiB|GB|GiB)\s*\|\s*([0-9.]+)(B|KB|KiB|MB|MiB|GB|GiB)(?:ps|/s))");
-    std::string last_error_line;
-
-    struct StreamTrackDlState {
-        uint64_t dl_bytes{0};
-        uint64_t tot_bytes{0};
-        uint32_t done_segs{0};
-        uint32_t tot_segs{0};
-    };
-    std::map<std::string, StreamTrackDlState> stream_tracks;
-    radium::TransferSpeedMeter stream_speed_meter;
-    uint64_t last_agg_dl = 0;
-
-    auto process_line = [&](const std::string& line) {
+    auto& task = sc.task; auto& on_progress = sc.on_progress;
+    auto& last_error_line = sc.last_error_line; auto& stream_tracks = sc.stream_tracks;
+    auto& stream_speed_meter = sc.stream_speed_meter; auto& last_agg_dl = sc.last_agg_dl;
         if (line.empty()) return;
         RADIUM_LOG_INFO("StreamWorker", line);
         if (line.find("ERROR") != std::string::npos ||
@@ -1383,8 +1317,14 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
                 on_progress(sp);
             }
         }
-    };
+}
 
+Result<std::filesystem::path> RunStreamWorkerProcess(StreamExecContext& sc) {
+    auto& m_cfg = sc.cfg; auto& task = sc.task; auto& ec = sc.ec;
+    auto& pause_requested = sc.pause_requested; auto& cancel_requested = sc.cancel_requested;
+    const bool is_speculative = sc.is_speculative;
+    Result<std::filesystem::path> rsp_res = Result<std::filesystem::path>::Ok(sc.rsp_path);
+    auto process_line = [&](const std::string& line) { HandleStreamWorkerLine(sc, line); };
     int exit_code = -1;
 
 #ifdef _WIN32
@@ -1624,25 +1564,18 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
     exit_code = WIFEXITED(exit_status) ? WEXITSTATUS(exit_status) : -1;
 #endif
 
-    // Wipe @job.rsp immediately so credentials never linger on disk
-    {
-        std::ofstream wipe(*rsp_res.value, std::ios::binary | std::ios::trunc);
-        wipe << std::string(256, '\0');
-    }
-    std::filesystem::remove(*rsp_res.value, ec);
+    sc.exit_code = exit_code;
+    return Result<std::filesystem::path>::Ok(sc.rsp_path);
+}
 
-    if (cancel_requested.load()) {
-        std::filesystem::remove_all(task_tmp_dir, ec);
-        task.state = TaskState::kCanceled;
-        task.status_detail = "Canceled";
-        return Result<std::filesystem::path>::Err("ERR_CANCELED", "Stream task canceled by user");
-    }
-    if (pause_requested.load()) {
-        task.state = TaskState::kPaused;
-        task.status_detail = "Paused (segments cached)";
-        return Result<std::filesystem::path>::Err("ERR_PAUSED", "Stream task paused by user");
-    }
-
+Result<std::filesystem::path> VerifyAndFinalizeStreamOutput(Nm3u8dlReAdapter& adapter, StreamExecContext& sc) {
+    auto& m_cfg = sc.cfg; auto& task = sc.task; auto& ec = sc.ec;
+    auto& cancel_requested = sc.cancel_requested; auto& on_progress = sc.on_progress;
+    const auto* speculative_hooks = sc.speculative_hooks;
+    const auto& task_tmp_dir = sc.task_tmp_dir; const auto& worker_save_dir = sc.worker_save_dir;
+    const auto& temp_save_name = sc.temp_save_name; const auto& base_stem = sc.base_stem;
+    auto& fmt = sc.fmt; const auto& last_error_line = sc.last_error_line; const int exit_code = sc.exit_code;
+    (void)adapter;
     std::filesystem::path muxed_output = worker_save_dir / (temp_save_name + "." + fmt);
 
     // Fallback: If exact path doesn't exist, search worker_save_dir for matching *.radium_mux.* output produced by the worker
@@ -1662,14 +1595,14 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
 
     bool output_valid = std::filesystem::exists(muxed_output, ec) &&
                         std::filesystem::file_size(muxed_output, ec) > 0 &&
-                        VerifyContainerMagicBytes(muxed_output, fmt);
+                        adapter.VerifyContainerMagicBytes(muxed_output, fmt);
 
     if (!output_valid) {
         // Also check alternative containers in case FFmpeg muxed to mkv, webm, mp4, or ts
         for (const auto& alt : {"mp4", "mkv", "webm", "m4a", "mov", "ts"}) {
             if (std::filesystem::exists(muxed_output, ec) &&
                 std::filesystem::file_size(muxed_output, ec) > 0 &&
-                VerifyContainerMagicBytes(muxed_output, alt)) {
+                adapter.VerifyContainerMagicBytes(muxed_output, alt)) {
                 output_valid = true;
                 fmt = alt;
                 break;
@@ -1740,7 +1673,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
     expectations.expect_audio = true;
     expectations.expected_min_bytes = 1024;
 
-    auto quality_res = VerifyMediaQuality(muxed_output, expectations, m_cfg.ffprobe_binary_path);
+    auto quality_res = adapter.VerifyMediaQuality(muxed_output, expectations, m_cfg.ffprobe_binary_path);
     if (!quality_res.ok()) {
         std::filesystem::remove(muxed_output, ec);
         std::filesystem::remove_all(task_tmp_dir, ec);
@@ -1803,6 +1736,52 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
         on_progress(sp);
     }
     return commit_res;
+}
+
+} // namespace
+
+Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteStreamDownload(
+    TaskModel& task,
+    std::atomic<bool>& pause_requested,
+    std::atomic<bool>& cancel_requested,
+    uint64_t speed_limit_bps,
+    ProgressCallback on_progress,
+    const SpeculativeHooks* speculative_hooks) {
+    bool is_yt = (task.url.find("googlevideo.com") != std::string::npos ||
+                  task.url.find("youtube.com/watch") != std::string::npos ||
+                  task.url.find("youtu.be/") != std::string::npos ||
+                  task.url.find("youtube.com/shorts/") != std::string::npos ||
+                  task.stream_options.cached_manifest_body.find("\"radiumType\":\"YOUTUBE_STREAM\"") != std::string::npos ||
+                  task.stream_options.cached_manifest_body.find("\"radiumType\": \"YOUTUBE_STREAM\"") != std::string::npos ||
+                  task.stream_options.cached_manifest_body.find("\"fluxType\":\"YOUTUBE_STREAM\"") != std::string::npos ||
+                  task.stream_options.cached_manifest_body.find("\"fluxType\": \"YOUTUBE_STREAM\"") != std::string::npos);
+    if (is_yt) {
+        return ExecuteYouTubeExtraction(task, pause_requested, cancel_requested, speed_limit_bps, on_progress, speculative_hooks);
+    }
+    StreamExecContext sc{m_cfg, task, pause_requested, cancel_requested, speed_limit_bps, std::move(on_progress), speculative_hooks};
+    sc.is_speculative = (speculative_hooks && speculative_hooks->speculative_mode);
+    if (auto r = PrepareStreamTaskPreflight(*this, sc); !r.ok()) return r;
+    if (auto r = BuildStreamResponseFile(sc); !r.ok()) return r;
+    task.state = TaskState::kDownloading;
+    task.status_detail = "Starting media stream worker...";
+    if (auto r = RunStreamWorkerProcess(sc); !r.ok()) return r;
+    {
+        std::ofstream wipe(sc.rsp_path, std::ios::binary | std::ios::trunc);
+        wipe << std::string(256, '\0');
+    }
+    std::filesystem::remove(sc.rsp_path, sc.ec);
+    if (cancel_requested.load()) {
+        std::filesystem::remove_all(sc.task_tmp_dir, sc.ec);
+        task.state = TaskState::kCanceled;
+        task.status_detail = "Canceled";
+        return Result<std::filesystem::path>::Err("ERR_CANCELED", "Stream task canceled by user");
+    }
+    if (pause_requested.load()) {
+        task.state = TaskState::kPaused;
+        task.status_detail = "Paused (segments cached)";
+        return Result<std::filesystem::path>::Err("ERR_PAUSED", "Stream task paused by user");
+    }
+    return VerifyAndFinalizeStreamOutput(*this, sc);
 }
 
 // -----------------------------------------------------------------------------
