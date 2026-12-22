@@ -6,6 +6,7 @@
 #include "engine_torrent/torrent_rss_filter.hpp"
 #include "common/crypto_utils.hpp"
 #include "common/json_mini.hpp"
+#include "common/logger.hpp"
 #include "common/path_sanitizer.hpp"
 #include "common/version.hpp"
 
@@ -1036,7 +1037,8 @@ bool RemoteControlServer::Start(uint16_t port, bool allow_lan) {
                         if (ToLowerStr(line).rfind("content-length:", 0) == 0) {
                             try {
                                 content_len = static_cast<size_t>(std::stoull(line.substr(15)));
-                            } catch (...) {
+                            } catch (const std::exception& ex) {
+                                RADIUM_LOG_WARN("RemoteControl", std::string("Invalid Content-Length header value: ") + ex.what());
                                 content_len = 0;
                             }
                         }
@@ -1582,7 +1584,8 @@ bool Aria2RpcServer::Start(uint16_t port) {
                     if (ToLowerStr(line).rfind("content-length:", 0) == 0) {
                         try {
                             content_len = static_cast<size_t>(std::stoull(line.substr(15)));
-                        } catch (...) {
+                        } catch (const std::exception& ex) {
+                            RADIUM_LOG_WARN("RemoteControl", std::string("Invalid Content-Length header value: ") + ex.what());
                             content_len = 0;
                         }
                     }

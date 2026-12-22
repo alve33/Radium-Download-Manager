@@ -2811,6 +2811,7 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
             } catch (const std::exception& ex) {
                 result = Result<void>::Err("ERR_YOUTUBE_TRACK_EXCEPTION", ex.what());
             } catch (...) {
+                RADIUM_LOG_ERROR("StreamAdapter", "Unknown exception while downloading YouTube track " + label);
                 result = Result<void>::Err("ERR_YOUTUBE_TRACK_EXCEPTION", "Unknown exception while downloading a YouTube track");
             }
             if (!result->ok()) {

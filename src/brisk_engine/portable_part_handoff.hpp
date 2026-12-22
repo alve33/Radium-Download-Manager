@@ -181,7 +181,7 @@ inline std::optional<PortablePartManifest> DeserializeManifest(const std::string
     json::Value root;
     try {
         root = json::Parse(json_text);
-    } catch (...) {
+    } catch (const std::exception&) {
         return std::nullopt;
     }
     if (!root.is_object()) return std::nullopt;

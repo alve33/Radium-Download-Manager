@@ -10,6 +10,7 @@
 #include "archive/zip_preview.hpp"
 #include "common/crypto_utils.hpp"
 #include "common/json_mini.hpp"
+#include "common/logger.hpp"
 #include "common/path_sanitizer.hpp"
 #include "common/version.hpp"
 #include "core/download_controller.hpp"
@@ -204,7 +205,8 @@ int main(int argc, char* argv[]) {
                 try {
                     auto n = std::stoul(argv[++i]);
                     connections = static_cast<uint32_t>(std::clamp<unsigned long>(n, 1UL, 32UL));
-                } catch (...) {
+                } catch (const std::exception& ex) {
+                    RADIUM_LOG_WARN("CLI", std::string("Invalid --connections value, defaulting to 8: ") + ex.what());
                     connections = 8;
                 }
             }

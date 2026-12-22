@@ -360,7 +360,7 @@ MegaResult<std::string> MegaCrypto::DecryptNodeName(
     json::Value parsed;
     try {
         parsed = json::Parse(json_str);
-    } catch (...) {
+    } catch (const std::exception&) {
         return MegaResult<std::string>::Err("ERR_MEGA_ATTRS", "Failed to parse decrypted attributes JSON");
     }
     if (!parsed.is_object() || !parsed.contains("n")) {

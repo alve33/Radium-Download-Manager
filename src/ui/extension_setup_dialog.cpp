@@ -7,6 +7,7 @@
 #include "common/win32_raii.hpp"
 #include "common/version.hpp"
 #include "ui/design/win32_theme_helpers.hpp"
+#include "ui/win32_messages.hpp"
 
 #ifdef _WIN32
 #include <commctrl.h>
@@ -149,16 +150,10 @@ void StartDownloadWorker(HWND hwnd, SetupDialogContext* ctx) {
             app_data_dir,
             [hwnd, alive](int pct, const std::string& msg) {
                 if (!alive || !alive->load(std::memory_order_acquire)) return;
-                auto* p = new ExtProgressPayload{pct, msg};
-                if (!IsWindow(hwnd) || !PostMessageW(hwnd, WM_EXT_PROGRESS, 0, reinterpret_cast<LPARAM>(p))) {
-                    delete p;
-                }
+                PostOwnedPayload(hwnd, WM_EXT_PROGRESS, std::make_unique<ExtProgressPayload>(ExtProgressPayload{pct, msg}));
             });
         if (!alive || !alive->load(std::memory_order_acquire)) return;
-        auto* done = new ExtDonePayload{std::move(res)};
-        if (!IsWindow(hwnd) || !PostMessageW(hwnd, WM_EXT_DONE, 0, reinterpret_cast<LPARAM>(done))) {
-            delete done;
-        }
+        PostOwnedPayload(hwnd, WM_EXT_DONE, std::make_unique<ExtDonePayload>(ExtDonePayload{std::move(res)}));
     });
 }
 
@@ -316,7 +311,7 @@ LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             break;
         }
         case WM_EXT_PROGRESS: {
-            std::unique_ptr<ExtProgressPayload> payload(reinterpret_cast<ExtProgressPayload*>(lParam));
+            auto payload = TakeOwnedPayload<ExtProgressPayload>(lParam);
             if (ctx && payload) {
                 ctx->progress_pct = payload->percent;
                 ctx->status_text = Utf8ToW(payload->status);
@@ -326,7 +321,7 @@ LRESULT CALLBACK SetupDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             return 0;
         }
         case WM_EXT_DONE: {
-            std::unique_ptr<ExtDonePayload> payload(reinterpret_cast<ExtDonePayload*>(lParam));
+            auto payload = TakeOwnedPayload<ExtDonePayload>(lParam);
             if (ctx && payload) {
                 ctx->downloading = false;
                 if (payload->result.success) {

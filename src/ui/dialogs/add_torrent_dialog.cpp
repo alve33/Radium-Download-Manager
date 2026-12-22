@@ -125,22 +125,20 @@ struct AddTorrentDialogContext {
     bool remember_save_path{true};
     bool use_incomplete_path{false};
     bool never_show_again{false};
+    int content_layout{0};
     std::string selected_category;
     std::string selected_tags;
     bool accepted{false};
     uint32_t dpi{96};
 
     // Controls
-    HWND hModeCombo{nullptr};
     HWND hSaveDirEdit{nullptr};
     HWND hBrowseBtn{nullptr};
     HWND hIncompleteChk{nullptr};
     HWND hRememberPathChk{nullptr};
     HWND hCategoryCombo{nullptr};
-    HWND hDefaultCatChk{nullptr};
     HWND hTagsEdit{nullptr};
     HWND hStartChk{nullptr};
-    HWND hStopCondCombo{nullptr};
     HWND hQueueTopChk{nullptr};
     HWND hSkipHashChk{nullptr};
     HWND hSequentialChk{nullptr};
@@ -308,11 +306,45 @@ struct AddTorrentDialogContext {
         RebuildVisibleList();
     }
 
+    void CycleNodePriority(int node_id) {
+        if (!info || node_id < 0 || node_id >= static_cast<int>(all_nodes.size())) return;
+        const auto& node = all_nodes[node_id];
+        if (node.is_dir || node.file_idx < 0 || static_cast<size_t>(node.file_idx) >= info->files.size()) return;
+        auto& fe = info->files[static_cast<size_t>(node.file_idx)];
+        if (!fe.selected || fe.priority == 0) {
+            fe.selected = true;
+            fe.priority = 4; // Normal
+        } else if (fe.priority == 4) {
+            fe.priority = 6; // High
+        } else if (fe.priority == 6) {
+            fe.priority = 7; // Top
+        } else {
+            fe.selected = false;
+            fe.priority = 0; // Skip
+        }
+        all_nodes[node_id].checked = fe.selected;
+        all_nodes[node_id].check_state = fe.selected ? 1 : 0;
+        UpdateCheckStatesFromLeaves();
+        if (hFileList && IsWindow(hFileList)) {
+            InvalidateRect(hFileList, nullptr, FALSE);
+        }
+    }
+
+    static const wchar_t* PriorityLabel(uint8_t p, bool selected) {
+        if (!selected || p == 0) return L"Skip";
+        if (p >= 7) return L"Top";
+        if (p >= 6) return L"High";
+        return L"Normal";
+    }
+
     void SyncToFileInfo() {
         if (!info) return;
         for (const auto& node : all_nodes) {
             if (!node.is_dir && node.file_idx >= 0 && static_cast<size_t>(node.file_idx) < info->files.size()) {
-                info->files[static_cast<size_t>(node.file_idx)].selected = (node.check_state == 1);
+                auto& fe = info->files[static_cast<size_t>(node.file_idx)];
+                fe.selected = (node.check_state == 1);
+                if (!fe.selected) fe.priority = 0;
+                else if (fe.priority == 0) fe.priority = 4;
             }
         }
     }
@@ -412,19 +444,8 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             int left_x = margin + DesignSystem::ScaleForDpi(12, ctx->dpi);
             int left_ctrl_w = left_w - DesignSystem::ScaleForDpi(24, ctx->dpi);
 
-            // 1. Management Mode (label at 24, combo at 42)
-            ctx->hModeCombo = CreateWindowExW(0, L"COMBOBOX", L"",
-                WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
-                left_x, DesignSystem::ScaleForDpi(42, ctx->dpi), left_ctrl_w, combo_h,
-                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorModeCombo)), hInst, nullptr);
-            SendMessageW(ctx->hModeCombo, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
-            SendMessageW(ctx->hModeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Manual"));
-            SendMessageW(ctx->hModeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Automatic"));
-            SendMessageW(ctx->hModeCombo, CB_SETCURSEL, 0, 0);
-            InstallModernComboBox(ctx->hModeCombo, ctx->dpi, palette, palette.surface_primary);
-
-            // 2. Save Path (label at 78, edit at 96, checkboxes at 128, 150)
-            int y_save = DesignSystem::ScaleForDpi(96, ctx->dpi);
+            // 1. Save Path (label at 24, edit at 44, checkboxes at 78, 100)
+            int y_save = DesignSystem::ScaleForDpi(44, ctx->dpi);
             int edit_w = left_ctrl_w - DesignSystem::ScaleForDpi(34, ctx->dpi);
             ctx->hSaveDirEdit = CreateWindowExW(0, L"EDIT", Utf8ToW(ctx->target_save_dir).c_str(),
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
@@ -440,23 +461,23 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
             ctx->hIncompleteChk = CreateWindowExW(0, L"BUTTON", L"Use another path for incomplete torrent",
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                left_x, DesignSystem::ScaleForDpi(128, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
+                left_x, DesignSystem::ScaleForDpi(78, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorIncompleteChk)), hInst, nullptr);
             SendMessageW(ctx->hIncompleteChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall.get()), TRUE);
             InstallModernCheckBox(ctx->hIncompleteChk, ctx->dpi, palette, palette.surface_primary);
 
             ctx->hRememberPathChk = CreateWindowExW(0, L"BUTTON", L"Remember last used save path",
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                left_x, DesignSystem::ScaleForDpi(150, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
+                left_x, DesignSystem::ScaleForDpi(100, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorRememberPathChk)), hInst, nullptr);
             SendMessageW(ctx->hRememberPathChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall.get()), TRUE);
             SendMessageW(ctx->hRememberPathChk, BM_SETCHECK, BST_CHECKED, 0);
             InstallModernCheckBox(ctx->hRememberPathChk, ctx->dpi, palette, palette.surface_primary);
 
-            // 3. Category (label at 180, combo at 198, chk at 230)
+            // 2. Category (label at 136, combo at 156)
             ctx->hCategoryCombo = CreateWindowExW(0, L"COMBOBOX", L"",
                 WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
-                left_x, DesignSystem::ScaleForDpi(198, ctx->dpi), left_ctrl_w, combo_h,
+                left_x, DesignSystem::ScaleForDpi(156, ctx->dpi), left_ctrl_w, combo_h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorCategoryCombo)), hInst, nullptr);
             SendMessageW(ctx->hCategoryCombo, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             SendMessageW(ctx->hCategoryCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"(None)"));
@@ -467,75 +488,56 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             SendMessageW(ctx->hCategoryCombo, CB_SETCURSEL, 1, 0);
             InstallModernComboBox(ctx->hCategoryCombo, ctx->dpi, palette, palette.surface_primary);
 
-            ctx->hDefaultCatChk = CreateWindowExW(0, L"BUTTON", L"Set as default category",
-                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                left_x, DesignSystem::ScaleForDpi(230, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
-                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorDefaultCatChk)), hInst, nullptr);
-            SendMessageW(ctx->hDefaultCatChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall.get()), TRUE);
-            InstallModernCheckBox(ctx->hDefaultCatChk, ctx->dpi, palette, palette.surface_primary);
-
-            // 4. Tags (label at 260, edit at 278)
+            // 3. Tags (label at 198, edit at 218)
             ctx->hTagsEdit = CreateWindowExW(0, L"EDIT", L"",
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
-                left_x, DesignSystem::ScaleForDpi(278, ctx->dpi), left_ctrl_w, ctrl_h,
+                left_x, DesignSystem::ScaleForDpi(218, ctx->dpi), left_ctrl_w, ctrl_h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorTagsEdit)), hInst, nullptr);
             SendMessageW(ctx->hTagsEdit, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             SendMessageW(ctx->hTagsEdit, 0x1501 /* EM_SETCUEBANNER */, TRUE, reinterpret_cast<LPARAM>(L"e.g., anime, 1080p, season-1"));
             InstallModernEditControl(ctx->hTagsEdit, ctx->dpi, palette);
 
-            // 5. Transfer & Queue (label at 314, start chk at 332)
+            // 4. Transfer & Queue (label at 262, checkboxes at 284..372)
             ctx->hStartChk = CreateWindowExW(0, L"BUTTON", L"Start torrent",
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                left_x, DesignSystem::ScaleForDpi(332, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
+                left_x, DesignSystem::ScaleForDpi(284, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorStartChk)), hInst, nullptr);
             SendMessageW(ctx->hStartChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold.get()), TRUE);
             SendMessageW(ctx->hStartChk, BM_SETCHECK, ctx->start_immediately ? BST_CHECKED : BST_UNCHECKED, 0);
             InstallModernCheckBox(ctx->hStartChk, ctx->dpi, palette, palette.surface_primary);
 
-            // 6. Stop Condition (label at 360, combo at 378, checkboxes at 410..476)
-            ctx->hStopCondCombo = CreateWindowExW(0, L"COMBOBOX", L"",
-                WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
-                left_x, DesignSystem::ScaleForDpi(378, ctx->dpi), left_ctrl_w, combo_h,
-                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorStopCondCombo)), hInst, nullptr);
-            SendMessageW(ctx->hStopCondCombo, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
-            SendMessageW(ctx->hStopCondCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"None"));
-            SendMessageW(ctx->hStopCondCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Metadata received"));
-            SendMessageW(ctx->hStopCondCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Files checked"));
-            SendMessageW(ctx->hStopCondCombo, CB_SETCURSEL, 0, 0);
-            InstallModernComboBox(ctx->hStopCondCombo, ctx->dpi, palette, palette.surface_primary);
-
             ctx->hQueueTopChk = CreateWindowExW(0, L"BUTTON", L"Add to top of queue",
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                left_x, DesignSystem::ScaleForDpi(410, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
+                left_x, DesignSystem::ScaleForDpi(308, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorQueueTopChk)), hInst, nullptr);
             SendMessageW(ctx->hQueueTopChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall.get()), TRUE);
             InstallModernCheckBox(ctx->hQueueTopChk, ctx->dpi, palette, palette.surface_primary);
 
-            ctx->hSkipHashChk = CreateWindowExW(0, L"BUTTON", L"Skip hash check",
+            ctx->hSkipHashChk = CreateWindowExW(0, L"BUTTON", L"Skip hash check (seed mode)",
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                left_x, DesignSystem::ScaleForDpi(432, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
+                left_x, DesignSystem::ScaleForDpi(330, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorSkipHashChk)), hInst, nullptr);
             SendMessageW(ctx->hSkipHashChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall.get()), TRUE);
             InstallModernCheckBox(ctx->hSkipHashChk, ctx->dpi, palette, palette.surface_primary);
 
             ctx->hSequentialChk = CreateWindowExW(0, L"BUTTON", L"Download in sequential order",
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                left_x, DesignSystem::ScaleForDpi(454, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
+                left_x, DesignSystem::ScaleForDpi(352, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorSequentialChk)), hInst, nullptr);
             SendMessageW(ctx->hSequentialChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall.get()), TRUE);
             InstallModernCheckBox(ctx->hSequentialChk, ctx->dpi, palette, palette.surface_primary);
 
             ctx->hFirstLastChk = CreateWindowExW(0, L"BUTTON", L"Download first and last pieces first",
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-                left_x, DesignSystem::ScaleForDpi(476, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
+                left_x, DesignSystem::ScaleForDpi(374, ctx->dpi), left_ctrl_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorFirstLastChk)), hInst, nullptr);
             SendMessageW(ctx->hFirstLastChk, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontSmall.get()), TRUE);
             InstallModernCheckBox(ctx->hFirstLastChk, ctx->dpi, palette, palette.surface_primary);
 
-            // 7. Content Layout (label at 504, combo at 522)
+            // 5. Content Layout (label at 416, combo at 436)
             ctx->hLayoutCombo = CreateWindowExW(0, L"COMBOBOX", L"",
                 WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
-                left_x, DesignSystem::ScaleForDpi(522, ctx->dpi), left_ctrl_w, combo_h,
+                left_x, DesignSystem::ScaleForDpi(436, ctx->dpi), left_ctrl_w, combo_h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorLayoutCombo)), hInst, nullptr);
             SendMessageW(ctx->hLayoutCombo, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBody.get()), TRUE);
             SendMessageW(ctx->hLayoutCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Original"));
@@ -629,8 +631,7 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_CTLCOLORSTATIC: {
             HDC hdc = reinterpret_cast<HDC>(wParam);
             HWND hCtl = reinterpret_cast<HWND>(lParam);
-            if (hCtl == ctx->hModeCombo || hCtl == ctx->hCategoryCombo ||
-                hCtl == ctx->hStopCondCombo || hCtl == ctx->hLayoutCombo) {
+            if (hCtl == ctx->hCategoryCombo || hCtl == ctx->hLayoutCombo) {
                 const auto& palette = ctx->view->GetPalette();
                 SetBkMode(hdc, OPAQUE);
                 SetBkColor(hdc, palette.surface_elevated.ToWin32ColorRef());
@@ -738,13 +739,11 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             SetTextColor(hdc, pal.text_secondary.ToWin32ColorRef());
 
             int lbl_x = margin + DesignSystem::ScaleForDpi(12, ctx->dpi);
-            TextOutW(hdc, lbl_x, DesignSystem::ScaleForDpi(24, ctx->dpi), L"Management Mode", 15);
-            TextOutW(hdc, lbl_x, DesignSystem::ScaleForDpi(78, ctx->dpi), L"Save Path", 9);
-            TextOutW(hdc, lbl_x, DesignSystem::ScaleForDpi(180, ctx->dpi), L"Category", 8);
-            TextOutW(hdc, lbl_x, DesignSystem::ScaleForDpi(260, ctx->dpi), L"Tags", 4);
-            TextOutW(hdc, lbl_x, DesignSystem::ScaleForDpi(314, ctx->dpi), L"Transfer & Queue", 16);
-            TextOutW(hdc, lbl_x, DesignSystem::ScaleForDpi(360, ctx->dpi), L"Stop Condition", 14);
-            TextOutW(hdc, lbl_x, DesignSystem::ScaleForDpi(504, ctx->dpi), L"Content Layout", 14);
+            TextOutW(hdc, lbl_x, DesignSystem::ScaleForDpi(24, ctx->dpi), L"Save Path", 9);
+            TextOutW(hdc, lbl_x, DesignSystem::ScaleForDpi(136, ctx->dpi), L"Category", 8);
+            TextOutW(hdc, lbl_x, DesignSystem::ScaleForDpi(198, ctx->dpi), L"Tags", 4);
+            TextOutW(hdc, lbl_x, DesignSystem::ScaleForDpi(262, ctx->dpi), L"Transfer & Queue", 16);
+            TextOutW(hdc, lbl_x, DesignSystem::ScaleForDpi(416, ctx->dpi), L"Content Layout", 14);
 
             // Header for file list on right pane
             int right_x = margin + left_w + DesignSystem::ScaleForDpi(12, ctx->dpi);
@@ -870,7 +869,13 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
                 // Priority
                 RECT prio_rc{prio_x, rc.top, rc.right - DesignSystem::ScaleForDpi(6, ctx->dpi), rc.bottom};
-                DrawTextW(hdcItem, node.is_dir ? L"" : L"Normal", -1, &prio_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                const wchar_t* prio_txt = L"";
+                if (!node.is_dir && ctx->info && node.file_idx >= 0 &&
+                    static_cast<size_t>(node.file_idx) < ctx->info->files.size()) {
+                    const auto& fe = ctx->info->files[static_cast<size_t>(node.file_idx)];
+                    prio_txt = AddTorrentDialogContext::PriorityLabel(fe.priority, fe.selected);
+                }
+                DrawTextW(hdcItem, prio_txt, -1, &prio_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
                 return TRUE;
             }
@@ -978,7 +983,18 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 LRESULT cur = SendMessageW(ctx->hFileList, LB_GETCURSEL, 0, 0);
                 if (cur >= 0 && static_cast<size_t>(cur) < ctx->visible_node_indices.size()) {
                     int node_id = ctx->visible_node_indices[static_cast<size_t>(cur)];
-                    ctx->ToggleNode(node_id);
+                    POINT pt{};
+                    RECT list_rc{};
+                    bool clicked_prio_col = false;
+                    if (GetCursorPos(&pt) && ScreenToClient(ctx->hFileList, &pt) && GetClientRect(ctx->hFileList, &list_rc)) {
+                        const int prio_col_w = DesignSystem::ScaleForDpi(90, ctx->dpi);
+                        clicked_prio_col = (!ctx->all_nodes[node_id].is_dir && pt.x >= list_rc.right - prio_col_w);
+                    }
+                    if (clicked_prio_col) {
+                        ctx->CycleNodePriority(node_id);
+                    } else {
+                        ctx->ToggleNode(node_id);
+                    }
                     SetWindowTextW(ctx->hSummaryStatic, ctx->GetSummaryText().c_str());
                 }
                 return 0;
@@ -1019,6 +1035,11 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 ctx->remember_save_path = (SendMessageW(ctx->hRememberPathChk, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 ctx->use_incomplete_path = (SendMessageW(ctx->hIncompleteChk, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 ctx->never_show_again = (SendMessageW(ctx->hNeverShowChk, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                const LRESULT layout_idx = SendMessageW(ctx->hLayoutCombo, CB_GETCURSEL, 0, 0);
+                ctx->content_layout = (layout_idx >= 0 && layout_idx <= 2) ? static_cast<int>(layout_idx) : 0;
+                wchar_t tags_buf[256]{};
+                GetWindowTextW(ctx->hTagsEdit, tags_buf, 255);
+                ctx->selected_tags = WToUtf8(tags_buf);
                 wchar_t category_buf[64]{};
                 const LRESULT category_index = SendMessageW(ctx->hCategoryCombo, CB_GETCURSEL, 0, 0);
                 if (category_index >= 0) {
@@ -1066,7 +1087,8 @@ bool ShowAddTorrentDialogWin32(
     bool start_immediately,
     std::string* selected_save_dir,
     bool* selected_start_immediately,
-    std::string* selected_category) {
+    std::string* selected_category,
+    AddTorrentDialogResult* out_result) {
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     static bool class_registered = false;
@@ -1175,6 +1197,26 @@ bool ShowAddTorrentDialogWin32(
         if (selected_save_dir) *selected_save_dir = ctx.target_save_dir;
         if (selected_start_immediately) *selected_start_immediately = ctx.start_immediately;
         if (selected_category) *selected_category = ctx.selected_category;
+        if (out_result) {
+            out_result->save_dir = ctx.target_save_dir;
+            out_result->use_incomplete_path = ctx.use_incomplete_path;
+            out_result->remember_save_path = ctx.remember_save_path;
+            out_result->category = ctx.selected_category;
+            out_result->tags = ctx.selected_tags;
+            out_result->start_immediately = ctx.start_immediately;
+            out_result->add_to_queue_top = ctx.add_to_queue_top;
+            out_result->skip_hash_check = ctx.skip_hash_check;
+            out_result->sequential_download = ctx.sequential_download;
+            out_result->first_last_piece_priority = ctx.first_last_piece_priority;
+            out_result->content_layout = ctx.content_layout;
+            out_result->never_show_again = ctx.never_show_again;
+            out_result->file_priorities.clear();
+            if (ctx.info) {
+                for (const auto& fe : ctx.info->files) {
+                    out_result->file_priorities.push_back(fe.selected ? fe.priority : 0);
+                }
+            }
+        }
     }
 
     return ctx.accepted;

@@ -223,8 +223,18 @@ target_link_libraries(radium PRIVATE radium_desktop_core)
 add_executable(radium-cli src/app/cli_main.cpp ${RADIUM_RC_SOURCES})
 target_link_libraries(radium-cli PRIVATE radium_headless_core)
 add_executable(radium-nmh src/nmh/main.cpp ${RADIUM_RC_SOURCES})
-add_executable(radium_unit_tests tests/cpp/unit_tests.cpp)
-target_link_libraries(radium_unit_tests PRIVATE radium_desktop_core)
+add_executable(radium_http_engine_tests tests/cpp/http_engine_tests.cpp)
+target_link_libraries(radium_http_engine_tests PRIVATE radium_desktop_core)
+add_executable(radium_stream_engine_tests tests/cpp/stream_engine_tests.cpp)
+target_link_libraries(radium_stream_engine_tests PRIVATE radium_desktop_core)
+add_executable(radium_torrent_engine_tests tests/cpp/torrent_engine_tests.cpp)
+target_link_libraries(radium_torrent_engine_tests PRIVATE radium_desktop_core)
+add_executable(radium_ipc_tests tests/cpp/ipc_tests.cpp)
+target_link_libraries(radium_ipc_tests PRIVATE radium_desktop_core)
+add_executable(radium_storage_tests tests/cpp/storage_tests.cpp)
+target_link_libraries(radium_storage_tests PRIVATE radium_desktop_core)
+add_executable(radium_ui_model_tests tests/cpp/ui_model_tests.cpp)
+target_link_libraries(radium_ui_model_tests PRIVATE radium_desktop_core)
 add_executable(radium_core_tests tests/unit/core_unit_tests.cpp)
 target_link_libraries(radium_core_tests PRIVATE radium_desktop_core)
 add_executable(radium_mega_tests tests/unit/mega_unit_tests.cpp)
@@ -246,8 +256,16 @@ add_executable(N_m3u8DL-RE src/worker_stream/nm3u8dl_re_worker.cpp)
 target_link_libraries(N_m3u8DL-RE PRIVATE radium_engines radium_common)
 
 # Build prerequisite: unit tests expect worker binary to be available
-add_dependencies(radium_unit_tests N_m3u8DL-RE)
-add_dependencies(radium_core_tests N_m3u8DL-RE)
+foreach(t
+    radium_http_engine_tests
+    radium_stream_engine_tests
+    radium_torrent_engine_tests
+    radium_ipc_tests
+    radium_storage_tests
+    radium_ui_model_tests
+    radium_core_tests)
+    add_dependencies(${t} N_m3u8DL-RE)
+endforeach()
 
 add_executable(radium_fault_injection_tests tests/cpp/fault_injection_tests.cpp)
 target_link_libraries(radium_fault_injection_tests PRIVATE radium_ipc radium_application)
@@ -284,7 +302,7 @@ else()
     target_link_libraries(N_m3u8DL-RE PRIVATE OpenSSL::SSL OpenSSL::Crypto pthread)
 endif()
 
-foreach(target radium radium_unit_tests radium_core_tests)
+foreach(target radium radium_ui_model_tests radium_storage_tests radium_core_tests)
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${target}>/translations"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -296,7 +314,12 @@ endforeach()
 enable_testing()
 add_test(NAME RadiumArchitectureTests COMMAND radium_architecture_tests)
 add_test(NAME RadiumCoreUnitTests COMMAND radium_core_tests)
-add_test(NAME RadiumCppUnitTests COMMAND radium_unit_tests WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME RadiumHttpEngineTests COMMAND radium_http_engine_tests WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME RadiumStreamEngineTests COMMAND radium_stream_engine_tests WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME RadiumTorrentEngineTests COMMAND radium_torrent_engine_tests WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME RadiumIpcTests COMMAND radium_ipc_tests WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME RadiumStorageTests COMMAND radium_storage_tests WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME RadiumUiModelTests COMMAND radium_ui_model_tests WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME RadiumMegaUnitTests COMMAND radium_mega_tests)
 add_test(NAME RadiumBriskRepairRouteTests COMMAND radium_brisk_repair_route_tests)
 add_test(NAME RadiumStreamPrefetchProxyTests COMMAND radium_stream_prefetch_proxy_tests)
@@ -307,4 +330,5 @@ add_test(NAME RadiumFaultInjectionTests COMMAND radium_fault_injection_tests WOR
 add_test(NAME RadiumFuzzSmokeTests COMMAND radium_fuzz_smoke_tests)
 if(Python3_FOUND)
     add_test(NAME RadiumVersionAndConfigValidation COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_config.py" --check)
+    add_test(NAME RadiumFunctionLengthGuard COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_function_lengths.py" --report-only)
 endif()

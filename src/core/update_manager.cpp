@@ -4,6 +4,7 @@
 #include "core/update_manager.hpp"
 #include "common/central_config.hpp"
 #include "common/crypto_utils.hpp"
+#include "common/logger.hpp"
 #include "common/semver.hpp"
 #include <algorithm>
 #include <cctype>
@@ -252,7 +253,8 @@ GitHubUpdateEvaluation UpdateManager::EvaluateGitHubReleaseResponse(
             "Release notes:\n" + notes +
             "\n\nAutomatic installation is disabled: this repository has no published Ed25519-signed update manifest/public key or configured Authenticode publisher identity. You can open the official release page and install manually.";
         return eval;
-    } catch (...) {
+    } catch (const std::exception& ex) {
+        RADIUM_LOG_WARN("UpdateManager", std::string("Invalid GitHub release JSON response: ") + ex.what());
         eval.message = "GitHub returned an invalid release response.";
         return eval;
     }
@@ -314,7 +316,8 @@ radium::Result<UpdatePackageInfo> UpdateManager::ParseReleaseManifest(std::strin
         }
 
         return radium::Result<UpdatePackageInfo>::Ok(std::move(info));
-    } catch (...) {
+    } catch (const std::exception& ex) {
+        RADIUM_LOG_WARN("UpdateManager", std::string("Malformed release manifest JSON: ") + ex.what());
         return radium::Result<UpdatePackageInfo>::Err("ERR_INVALID_MANIFEST", "Release manifest JSON is malformed");
     }
 }

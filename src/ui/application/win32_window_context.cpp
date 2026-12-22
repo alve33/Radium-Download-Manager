@@ -58,7 +58,7 @@ UINT g_msgTaskbarButtonCreated = 0;
 void StartGitHubUpdateCheck(HWND hwnd, UiTaskRunner& runner, std::shared_ptr<std::atomic<bool>> alive_flag) {
     runner.Post([hwnd, alive_flag] {
         if (!alive_flag || !alive_flag->load(std::memory_order_acquire)) return;
-        auto* result = new UpdateCheckPayload;
+        auto result = std::make_unique<UpdateCheckPayload>();
         result->title = L"Radium Update Check";
         std::atomic<bool> canceled{false};
         std::string response;
@@ -122,17 +122,17 @@ void StartGitHubUpdateCheck(HWND hwnd, UiTaskRunner& runner, std::shared_ptr<std
                                 result->message = Utf8ToW(
                                     "A new version of Radium (" + tag + ") is available!\n\nOpen the official release page to download?");
                             }
-                            if (!IsWindow(hwnd) || !PostMessageW(hwnd, WM_RADIUM_UPDATE_CHECK_COMPLETE, 0, reinterpret_cast<LPARAM>(result))) delete result;
+                            PostOwnedPayload(hwnd, WM_RADIUM_UPDATE_CHECK_COMPLETE, std::move(result));
                             return;
                         }
                     } else if (final_url.find("/releases") != std::string::npos) {
                         result->message = L"No published GitHub releases were found for alve33/Radium-Download-Manager yet.";
-                        if (!IsWindow(hwnd) || !PostMessageW(hwnd, WM_RADIUM_UPDATE_CHECK_COMPLETE, 0, reinterpret_cast<LPARAM>(result))) delete result;
+                        PostOwnedPayload(hwnd, WM_RADIUM_UPDATE_CHECK_COMPLETE, std::move(result));
                         return;
                     }
                 } else if (web_status == 404) {
                     result->message = L"No published GitHub releases were found for alve33/Radium-Download-Manager yet.";
-                    if (!IsWindow(hwnd) || !PostMessageW(hwnd, WM_RADIUM_UPDATE_CHECK_COMPLETE, 0, reinterpret_cast<LPARAM>(result))) delete result;
+                    PostOwnedPayload(hwnd, WM_RADIUM_UPDATE_CHECK_COMPLETE, std::move(result));
                     return;
                 }
             }
@@ -145,8 +145,9 @@ void StartGitHubUpdateCheck(HWND hwnd, UiTaskRunner& runner, std::shared_ptr<std
         } else {
             result->message = L"GitHub returned an unexpected empty response.";
         }
-        if (!alive_flag->load(std::memory_order_acquire) || !IsWindow(hwnd) ||
-            !PostMessageW(hwnd, WM_RADIUM_UPDATE_CHECK_COMPLETE, 0, reinterpret_cast<LPARAM>(result))) delete result;
+        if (alive_flag->load(std::memory_order_acquire)) {
+            PostOwnedPayload(hwnd, WM_RADIUM_UPDATE_CHECK_COMPLETE, std::move(result));
+        }
     });
 }
 
@@ -400,7 +401,7 @@ void ActivatePendingConflict(Win32WindowContext& ctx, const Win32WindowContext::
     auto open = stem.rfind(L" (");
     if (open != std::wstring::npos && !stem.empty() && stem.back() == L')') {
         try { ctx.conflict_dialog_rename_number = std::stoi(stem.substr(open + 2, stem.size() - open - 3)); }
-        catch (...) { ctx.conflict_dialog_rename_number = 1; }
+        catch (const std::exception&) { ctx.conflict_dialog_rename_number = 1; }
     }
     SyncConflictRenameEdit(ctx, suggested);
 }
@@ -552,17 +553,28 @@ bool ResolveConflictDialog(Win32WindowContext& ctx, ConflictPolicy choice) {
         bool start_torrent = item.start_immediately;
         std::string selected_category = resolved.category;
         finish_item();
+        AddTorrentDialogResult dlg_res;
         if (ShowAddTorrentDialogWin32(ctx.hwnd, *ctx.view, *ctx.controller, tinfo,
                                       resolved.url, target_dir, start_torrent,
-                                      &target_dir, &start_torrent, &selected_category)) {
+                                      &target_dir, &start_torrent, &selected_category, &dlg_res)) {
             resolved.save_dir = target_dir;
             resolved.category = selected_category.empty() ? "Torrents" : selected_category;
             resolved.total_bytes = tinfo.selected_bytes();
+            resolved.torrent_sequential = dlg_res.sequential_download;
+            resolved.torrent_first_last_priority = dlg_res.first_last_piece_priority;
+            resolved.torrent_skip_hash_check = dlg_res.skip_hash_check;
+            resolved.torrent_content_layout = dlg_res.content_layout;
+            if (dlg_res.add_to_queue_top) resolved.queue_order = -1;
             resolved.torrent_file_paths.clear();
             resolved.torrent_file_selection.clear();
+            resolved.torrent_file_priorities.clear();
             for (const auto& f : tinfo.files) {
                 resolved.torrent_file_paths.push_back(f.relative_path.generic_string());
                 resolved.torrent_file_selection.push_back(f.selected ? 1 : 0);
+                resolved.torrent_file_priorities.push_back(f.selected ? f.priority : 0);
+            }
+            if (dlg_res.remember_save_path) {
+                ctx.controller->RememberDownloadDirectory(target_dir);
             }
             auto add_res = ctx.controller->AddTask(std::move(resolved), start_torrent, true);
             if (add_res.ok()) {
@@ -593,7 +605,7 @@ bool ResolveConflictDialog(Win32WindowContext& ctx, ConflictPolicy choice) {
     try {
         bool posted = ctx.task_runner.Post([target_hwnd, ctrl, alive_flag, resolved = std::move(resolved), choice, remember_choice, is_existing_task, start_immediately]() mutable {
             if (!alive_flag || !alive_flag->load(std::memory_order_acquire)) return;
-            auto* payload = new ConflictCommitPayload;
+            auto payload = std::make_unique<ConflictCommitPayload>();
             try {
                 if (remember_choice) {
                     auto settings = ctrl->GetSettings();
@@ -637,13 +649,13 @@ bool ResolveConflictDialog(Win32WindowContext& ctx, ConflictPolicy choice) {
                 payload->success = false;
                 payload->error_message = ex.what();
             } catch (...) {
+                RADIUM_LOG_ERROR("UI", "Unknown exception while applying conflict resolution.");
                 payload->success = false;
                 payload->error_message = "Unexpected error while applying conflict resolution.";
             }
 
-            if (!alive_flag->load(std::memory_order_acquire) || !IsWindow(target_hwnd) ||
-                !PostMessageW(target_hwnd, WM_RADIUM_CONFLICT_COMMIT_COMPLETE, 0, reinterpret_cast<LPARAM>(payload))) {
-                delete payload;
+            if (alive_flag->load(std::memory_order_acquire)) {
+                PostOwnedPayload(target_hwnd, WM_RADIUM_CONFLICT_COMMIT_COMPLETE, std::move(payload));
             }
         });
         if (!posted) {
@@ -653,6 +665,7 @@ bool ResolveConflictDialog(Win32WindowContext& ctx, ConflictPolicy choice) {
         }
         return true;
     } catch (...) {
+        RADIUM_LOG_ERROR("UI", "Unknown exception starting conflict resolution worker.");
         ctx.conflict_dialog_processing = false;
         ctx.conflict_validation_error = "Could not start background worker for conflict resolution.";
         return false;

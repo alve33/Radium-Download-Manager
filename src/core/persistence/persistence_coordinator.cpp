@@ -150,6 +150,19 @@ void DownloadController::LoadPersistedSettingsLocked() {
         m_settings.torrent_max_seed_minutes = static_cast<uint32_t>(std::clamp<int64_t>(val["torrentMaxSeedMinutes"].as_int64(0), 0, 525600));
         m_settings.torrent_sequential_default = val["torrentSequentialDefault"].as_bool(false);
         m_settings.torrent_ip_blocklist_path = val["torrentIpBlocklistPath"].as_string("");
+        m_settings.torrent_listen_port = static_cast<uint16_t>(std::clamp<int64_t>(val["torrentListenPort"].as_int64(6881), 0, 65535));
+        m_settings.torrent_max_peers = static_cast<uint32_t>(std::clamp<int64_t>(val["torrentMaxPeers"].as_int64(64), 8, 1000));
+        m_settings.torrent_global_upload_limit_bps = static_cast<uint64_t>(std::max<int64_t>(0, val["torrentGlobalUploadLimitBps"].as_int64(0)));
+        {
+            const std::string pt = val["torrentProxyType"].as_string("none");
+            m_settings.torrent_proxy_type = (pt == "none" || pt == "socks5" || pt == "http") ? pt : "none";
+        }
+        m_settings.torrent_proxy_hostname = val["torrentProxyHostname"].as_string("");
+        m_settings.torrent_proxy_port = static_cast<uint16_t>(std::clamp<int64_t>(val["torrentProxyPort"].as_int64(1080), 0, 65535));
+        m_settings.torrent_proxy_username = val["torrentProxyUsername"].as_string("");
+        m_settings.torrent_proxy_password_encrypted = val["torrentProxyPasswordEncrypted"].as_string("");
+        m_settings.torrent_outgoing_interface = val["torrentOutgoingInterface"].as_string("");
+        m_settings.torrent_anonymous_mode = val["torrentAnonymousMode"].as_bool(false);
         {
             const std::string sb = val["sponsorblockMode"].as_string("off");
             m_settings.sponsorblock_mode = (sb == "off" || sb == "mark" || sb == "skip") ? sb : "off";

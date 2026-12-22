@@ -2136,6 +2136,10 @@ Result<void> DownloadController::AddTrackersToTask(const std::string& task_id, c
     return torrent::TorrentEngine::AddTrackersToTask(task_id, new_trackers);
 }
 
+Result<void> DownloadController::AddWebSeedsToTask(const std::string& task_id, const std::vector<std::string>& web_seeds) {
+    return torrent::TorrentEngine::AddWebSeedsToTask(task_id, web_seeds);
+}
+
 Result<torrent::TorrentSwarmDetails> DownloadController::GetTorrentSwarmDetails(const std::string& task_id) {
     return torrent::TorrentEngine::GetSwarmDetails(task_id);
 }
@@ -2298,7 +2302,33 @@ void DownloadController::SyncFeatureModulesFromSettings() {
     m_remote_module = rc_mod.get();
     m_features.Register(std::move(rc_mod));
 
-    // Apply persisted BitTorrent IP blocklist (T4) live on init and settings updates.
+    // Apply persisted BitTorrent IP blocklist (T4) and networking settings live on init and settings updates.
+    {
+        torrent::TorrentSessionSettings tns;
+        int64_t global_ul_limit = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            tns.listen_port = m_settings.torrent_listen_port;
+            tns.proxy_type = m_settings.torrent_proxy_type;
+            tns.proxy_hostname = m_settings.torrent_proxy_hostname;
+            tns.proxy_port = m_settings.torrent_proxy_port;
+            tns.proxy_username = m_settings.torrent_proxy_username;
+            tns.outgoing_interface = m_settings.torrent_outgoing_interface;
+            tns.anonymous_mode = m_settings.torrent_anonymous_mode;
+            if (!m_settings.torrent_proxy_password_encrypted.empty()) {
+                auto blob = CryptoUtils::Base64Decode(m_settings.torrent_proxy_password_encrypted);
+                if (!blob.empty()) {
+                    auto dec = CryptoUtils::UnprotectSecret(blob);
+                    if (dec.ok()) {
+                        tns.proxy_password = *dec.value;
+                    }
+                }
+            }
+            global_ul_limit = static_cast<int64_t>(m_settings.torrent_global_upload_limit_bps);
+        }
+        radium::torrent::TorrentEngine::SetGlobalUploadLimitBps(global_ul_limit);
+        radium::torrent::TorrentEngine::ApplySessionSettings(tns);
+    }
     if (!blocklist_path.empty()) {
         std::error_code bl_ec;
         if (std::filesystem::exists(blocklist_path, bl_ec) && std::filesystem::is_regular_file(blocklist_path, bl_ec)) {

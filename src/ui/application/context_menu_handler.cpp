@@ -62,10 +62,12 @@
 
 namespace radium::ui {
 
-void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel> sel_task) {
-    if (!ctx || !ctx->view || !ctx->controller) return;
-    const bool has_sel = sel_task.has_value();
-    const std::string sel = has_sel ? sel_task->task_id : "";
+namespace {
+
+using ContextCmdHandler = bool(*)(HWND, Win32WindowContext*, int, std::optional<TaskModel>&, bool, const std::string&);
+
+bool HandleCtxLifecycleAndFile(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel>& sel_task, bool has_sel, const std::string& sel) {
+    (void)hwnd; (void)ctx; (void)cmd; (void)sel_task; (void)has_sel; (void)sel;
             if (cmd == IDM_CTX_START) ctx->view->ActionStartSelected();
             else if (cmd == IDM_CTX_PAUSE) ctx->view->ActionPauseSelected();
             else if (cmd == IDM_CTX_RESUME) ctx->view->ActionResumeSelected();
@@ -277,12 +279,19 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                             } else {
                                 MessageBoxW(hwnd, Utf8ToW(r.error->message).c_str(), L"Speed Limit Failed", MB_OK | MB_ICONWARNING);
                             }
-                        } catch (...) {
+                        } catch (const std::exception& ex) {
+                            RADIUM_LOG_WARN("UI", std::string("Invalid speed limit input: ") + ex.what());
                             MessageBoxW(hwnd, L"Invalid speed limit number entered.", L"Invalid Input", MB_OK | MB_ICONWARNING);
                         }
                     }
                 }
-            } else if (cmd == IDM_CTX_SCHEDULE) {
+    }
+    return true;
+}
+
+bool HandleCtxMediaAndArchive(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel>& sel_task, bool has_sel, const std::string& sel) {
+    (void)hwnd; (void)ctx; (void)cmd; (void)sel_task; (void)has_sel; (void)sel;
+            if (cmd == IDM_CTX_SCHEDULE) {
                 if (has_sel) {
                     std::wstring init_t = sel_task->schedule_time_local.empty() ? L"23:00" : Utf8ToW(sel_task->schedule_time_local);
                     std::wstring time_w;
@@ -416,7 +425,13 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                         }
                     }
                 }
-            } else if (cmd == IDM_CTX_PREVIEW_DOWNLOAD) {
+    }
+    return true;
+}
+
+bool HandleCtxTorrent(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel>& sel_task, bool has_sel, const std::string& sel) {
+    (void)hwnd; (void)ctx; (void)cmd; (void)sel_task; (void)has_sel; (void)sel;
+            if (cmd == IDM_CTX_PREVIEW_DOWNLOAD) {
                 if (!sel.empty()) {
                     const std::string preview_url = ctx->controller->GetPreviewUrl(sel);
                     if (!preview_url.empty()) {
@@ -578,7 +593,13 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                         MessageBoxW(hwnd, L"Torrent task is not currently active in the swarm.", L"Torrent Swarm", MB_OK | MB_ICONINFORMATION);
                     }
                 }
-            } else if (cmd == IDM_CTX_TORRENT_ADD_TRACKER) {
+    }
+    return true;
+}
+
+bool HandleCtxBatchAndQueue(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel>& sel_task, bool has_sel, const std::string& sel) {
+    (void)hwnd; (void)ctx; (void)cmd; (void)sel_task; (void)has_sel; (void)sel;
+            if (cmd == IDM_CTX_TORRENT_ADD_TRACKER) {
                 if (has_sel) {
                     std::wstring tr_w;
                     if (ShowSimpleInputDialogWin32(hwnd, L"Add Torrent Tracker", L"Enter tracker URL (http/udp):", L"", tr_w)) {
@@ -587,6 +608,21 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                             auto res = ctx->controller->AddTrackersToTask(sel, {tr_url});
                             if (!res.ok() && res.error) {
                                 MessageBoxW(hwnd, Utf8ToW(res.error->message).c_str(), L"Add Tracker", MB_OK | MB_ICONWARNING);
+                            }
+                        }
+                    }
+                }
+            } else if (cmd == IDM_CTX_TORRENT_ADD_WEBSEED) {
+                if (has_sel) {
+                    std::wstring ws_w;
+                    if (ShowSimpleInputDialogWin32(hwnd, L"Add WebSeed (BEP 19)", L"Enter HTTP/HTTPS WebSeed URL:", L"", ws_w)) {
+                        std::string ws_url = WToUtf8(ws_w);
+                        if (!ws_url.empty()) {
+                            auto res = ctx->controller->AddWebSeedsToTask(sel, {ws_url});
+                            if (res.ok()) {
+                                ctx->view->SetFeedbackMessage("Added WebSeed URL to torrent task.");
+                            } else if (res.error) {
+                                MessageBoxW(hwnd, Utf8ToW(res.error->message).c_str(), L"Add WebSeed", MB_OK | MB_ICONWARNING);
                             }
                         }
                     }
@@ -708,7 +744,13 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                         });
                     }
                 }
-            } else if (cmd == IDM_CTX_TRAY_PROGRESS) {
+    }
+    return true;
+}
+
+bool HandleCtxToolsAndLinks(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel>& sel_task, bool has_sel, const std::string& sel) {
+    (void)hwnd; (void)ctx; (void)cmd; (void)sel_task; (void)has_sel; (void)sel;
+            if (cmd == IDM_CTX_TRAY_PROGRESS) {
                 auto tasks = ctx->controller->ListTasks();
                 size_t active_n = 0;
                 uint64_t total_bps = 0;
@@ -986,7 +1028,13 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                     SetForegroundWindow(hwnd);
                     if (st.accepted) ctx->view->SetFeedbackMessage("Added selected Link Grabber URLs to queue");
                 }
-            } else if (cmd == IDM_CTX_MEGA_FOLDER_PICKER) {
+    }
+    return true;
+}
+
+bool HandleCtxSettingsAndAdvanced(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel>& sel_task, bool has_sel, const std::string& sel) {
+    (void)hwnd; (void)ctx; (void)cmd; (void)sel_task; (void)has_sel; (void)sel;
+            if (cmd == IDM_CTX_MEGA_FOLDER_PICKER) {
                 struct MegaDlgState {
                     DownloadController* controller{nullptr};
                     HWND hUrl{nullptr};
@@ -1311,21 +1359,21 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                     if (!gres.ok() || xml.empty()) {
                         MessageBoxW(hwnd, L"Failed to fetch RSS feed XML.", L"Torrent RSS Error", MB_OK | MB_ICONWARNING);
                     } else {
-                        auto items = torrent::rss::ParseRssFeed(xml);
-                        torrent::rss::RssFilterRule rule;
-                        if (!inc.empty()) rule.include_terms.push_back(inc);
+                        auto items = torrent::RssTorrentFeedParser::ParseFeedXml(xml);
                         const auto seen_path = PathSanitizer::GetDefaultDownloadDir() / ".radium_rss_seen_guids.txt";
-                        auto seen_rss_guids = torrent::rss::LoadSeenGuids(seen_path);
-                        auto matched = torrent::rss::SelectNewMatchingItems(items, rule, seen_rss_guids);
+                        auto seen_rss_guids = torrent::RssTorrentFeedParser::LoadSeenGuids(seen_path);
+                        auto matched = torrent::RssTorrentFeedParser::FilterNewArticles(items, inc, "", "", seen_rss_guids);
                         int added = 0;
                         for (const auto& it : matched) {
+                            if (it.torrent_url.empty()) continue;
                             TaskModel t;
-                            t.url = it.url;
+                            t.url = it.torrent_url;
+                            t.file_name = PathSanitizer::SanitizeFileName(it.title);
                             t.task_type = TaskType::kTorrent;
                             if (ctx->controller->AddTask(std::move(t), true).ok()) ++added;
                         }
                         if (!matched.empty()) {
-                            torrent::rss::SaveSeenGuids(seen_path, seen_rss_guids);
+                            torrent::RssTorrentFeedParser::SaveSeenGuids(seen_path, seen_rss_guids);
                         }
                         std::wstring summary = L"Parsed " + std::to_wstring(items.size()) +
                                                L" feed item(s); queued " + std::to_wstring(added) + L" new match(es).";
@@ -1505,7 +1553,8 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                             } else {
                                 ctx->view->SetFeedbackMessage(res.error ? res.error->message : "Failed to apply limits.");
                             }
-                        } catch (...) {
+                        } catch (const std::exception& ex) {
+                            RADIUM_LOG_WARN("UI", std::string("Invalid torrent limits input: ") + ex.what());
                             MessageBoxW(hwnd, L"Invalid format. Use: max_peers,down_kib_s,up_kib_s", L"Torrent Limits", MB_OK | MB_ICONWARNING);
                         }
                     }
@@ -1523,7 +1572,8 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
                                 : "Seed limit: global/unlimited";
                             ctx->controller->UpdateTask(updated);
                             ctx->view->SetFeedbackMessage(updated.status_detail);
-                        } catch (...) {
+                        } catch (const std::exception& ex) {
+                            RADIUM_LOG_WARN("UI", std::string("Invalid torrent seed ratio input: ") + ex.what());
                             MessageBoxW(hwnd, L"Invalid ratio value.", L"Torrent Seed Limit", MB_OK | MB_ICONWARNING);
                         }
                     }
@@ -1636,6 +1686,89 @@ void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std
             else if (cmd == IDM_CTX_STARTUP_LOG) ShowStartupLogDialogWin32(hwnd, *ctx->controller, ctx->view->GetPalette());
             else if (cmd == IDM_CTX_ABOUT) ctx->view->OpenSettingsCenter(SettingsCategory::kAboutAndDiagnostics);
             InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
+}
+
+const std::unordered_map<int, ContextCmdHandler>& GetContextCommandTable() {
+    static const std::unordered_map<int, ContextCmdHandler> kTable = {
+        {IDM_CTX_START, &HandleCtxLifecycleAndFile},
+        {IDM_CTX_PAUSE, &HandleCtxLifecycleAndFile},
+        {IDM_CTX_RESUME, &HandleCtxLifecycleAndFile},
+        {IDM_CTX_RETRY, &HandleCtxLifecycleAndFile},
+        {IDM_CTX_CANCEL, &HandleCtxLifecycleAndFile},
+        {IDM_CTX_OPEN_FILE, &HandleCtxLifecycleAndFile},
+        {IDM_CTX_OPEN_FOLDER, &HandleCtxLifecycleAndFile},
+        {IDM_CTX_PRIORITY_HIGH, &HandleCtxLifecycleAndFile},
+        {IDM_CTX_PRIORITY_NORMAL, &HandleCtxLifecycleAndFile},
+        {IDM_CTX_PRIORITY_LOW, &HandleCtxLifecycleAndFile},
+        {IDM_CTX_RENAME, &HandleCtxLifecycleAndFile},
+        {IDM_CTX_MOVE_TO, &HandleCtxLifecycleAndFile},
+        {IDM_CTX_COPY_URL, &HandleCtxLifecycleAndFile},
+        {IDM_CTX_COPY_FILE_DROP, &HandleCtxLifecycleAndFile},
+        {IDM_CTX_REFRESH_URL, &HandleCtxLifecycleAndFile},
+        {IDM_CTX_ADD_MIRROR, &HandleCtxLifecycleAndFile},
+        {IDM_CTX_SPEED_LIMIT, &HandleCtxLifecycleAndFile},
+        {IDM_CTX_SCHEDULE, &HandleCtxMediaAndArchive},
+        {IDM_CTX_FILE_INTEGRITY, &HandleCtxMediaAndArchive},
+        {IDM_CTX_REMOVE_LIST, &HandleCtxMediaAndArchive},
+        {IDM_CTX_DELETE_DISK, &HandleCtxMediaAndArchive},
+        {IDM_CTX_ANTIVIRUS, &HandleCtxMediaAndArchive},
+        {IDM_CTX_ZIP_PREVIEW, &HandleCtxMediaAndArchive},
+        {IDM_CTX_EXTRACT_ARCHIVE, &HandleCtxMediaAndArchive},
+        {IDM_CTX_TRIM_VIDEO, &HandleCtxMediaAndArchive},
+        {IDM_CTX_PREVIEW_DOWNLOAD, &HandleCtxTorrent},
+        {IDM_CTX_RETRY_DEBRID, &HandleCtxTorrent},
+        {IDM_CTX_VERIFY_REPAIR, &HandleCtxTorrent},
+        {IDM_CTX_EXPORT_TASKS, &HandleCtxTorrent},
+        {IDM_CTX_OPEN_TORRENT, &HandleCtxTorrent},
+        {IDM_CTX_TORRENT_SWARM, &HandleCtxTorrent},
+        {IDM_CTX_TORRENT_ADD_TRACKER, &HandleCtxBatchAndQueue},
+        {IDM_CTX_TORRENT_ADD_WEBSEED, &HandleCtxBatchAndQueue},
+        {IDM_CTX_TORRENT_SEQUENTIAL, &HandleCtxBatchAndQueue},
+        {IDM_CTX_CREATE_TORRENT, &HandleCtxBatchAndQueue},
+        {IDM_CTX_SITE_GRABBER, &HandleCtxBatchAndQueue},
+        {IDM_CTX_BATCH_URL, &HandleCtxBatchAndQueue},
+        {IDM_CTX_QUEUE_MANAGER, &HandleCtxBatchAndQueue},
+        {IDM_CTX_DROP_TARGET, &HandleCtxBatchAndQueue},
+        {IDM_CTX_TRAY_PROGRESS, &HandleCtxToolsAndLinks},
+        {IDM_CTX_EXPORT_EF2, &HandleCtxToolsAndLinks},
+        {IDM_CTX_IMPORT_EF2, &HandleCtxToolsAndLinks},
+        {IDM_CTX_IMPORT_TASKS, &HandleCtxToolsAndLinks},
+        {IDM_CTX_SUBTITLES_ONLY, &HandleCtxToolsAndLinks},
+        {IDM_CTX_HELPER_TOOLS, &HandleCtxToolsAndLinks},
+        {IDM_CTX_REPORT_BUG_DIAG, &HandleCtxToolsAndLinks},
+        {IDM_CTX_LINK_GRABBER, &HandleCtxToolsAndLinks},
+        {IDM_CTX_MEGA_FOLDER_PICKER, &HandleCtxSettingsAndAdvanced},
+        {IDM_CTX_MANAGE_DEVICES, &HandleCtxSettingsAndAdvanced},
+        {IDM_CTX_TORRENT_BLOCKLIST, &HandleCtxSettingsAndAdvanced},
+        {IDM_CTX_TORRENT_RSS, &HandleCtxSettingsAndAdvanced},
+        {IDM_CTX_STATISTICS, &HandleCtxSettingsAndAdvanced},
+        {IDM_CTX_TASK_DETAILS, &HandleCtxSettingsAndAdvanced},
+        {IDM_CTX_FIRST_RUN_WIZARD, &HandleCtxSettingsAndAdvanced},
+        {IDM_CTX_LOAD_THEME_JSON, &HandleCtxSettingsAndAdvanced},
+        {IDM_CTX_EXTRACT_7ZIP, &HandleCtxSettingsAndAdvanced},
+        {IDM_CTX_TORRENT_FIRST_LAST, &HandleCtxSettingsAndAdvanced},
+        {IDM_CTX_TORRENT_LIMITS, &HandleCtxSettingsAndAdvanced},
+        {IDM_CTX_TORRENT_SEED_LIMIT, &HandleCtxSettingsAndAdvanced},
+        {IDM_CTX_MINI_MODE, &HandleCtxSettingsAndAdvanced},
+        {IDM_CTX_SETTINGS, &HandleCtxSettingsAndAdvanced},
+        {IDM_CTX_BROWSER_STAT, &HandleCtxSettingsAndAdvanced},
+        {IDM_CTX_STARTUP_LOG, &HandleCtxSettingsAndAdvanced},
+        {IDM_CTX_ABOUT, &HandleCtxSettingsAndAdvanced},
+    };
+    return kTable;
+}
+
+} // namespace
+
+void ExecuteContextCommandWin32(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel> sel_task) {
+    if (!ctx || !ctx->view || !ctx->controller) return;
+    const bool has_sel = sel_task.has_value();
+    const std::string sel = has_sel ? sel_task->task_id : "";
+    const auto& table = GetContextCommandTable();
+    if (auto it = table.find(cmd); it != table.end()) {
+        it->second(hwnd, ctx, cmd, sel_task, has_sel, sel);
+    }
 }
 
 void ShowGlobalToolsMenuWin32(HWND hwnd, Win32WindowContext* ctx, POINT screen_pt) {
@@ -1661,8 +1794,9 @@ void ShowGlobalToolsMenuWin32(HWND hwnd, Win32WindowContext* ctx, POINT screen_p
     HMENU hTorrentTools = CreatePopupMenu();
     AppendMenuW(hTorrentTools, MF_STRING, IDM_CTX_OPEN_TORRENT, L"Open Torrent File...");
     AppendMenuW(hTorrentTools, MF_STRING, IDM_CTX_CREATE_TORRENT, L"Create Torrent File...");
-    AppendMenuW(hTorrentTools, MF_STRING, IDM_CTX_TORRENT_BLOCKLIST, L"Load IP Blocklist (P2P / .dat)...");
+    AppendMenuW(hTorrentTools, MF_STRING, IDM_CTX_TORRENT_BLOCKLIST, L"Load IP Blocklist (P2P / .dat / CIDR)...");
     AppendMenuW(hTorrentTools, MF_STRING, IDM_CTX_TORRENT_RSS, L"Fetch Torrent RSS Feed...");
+    AppendMenuW(hTorrentTools, MF_STRING, IDM_CTX_TORRENT_ADD_WEBSEED, L"Add WebSeed (BEP 19)...");
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hTorrentTools), L"Torrent Tools");
 
     HMENU hDiag = CreatePopupMenu();

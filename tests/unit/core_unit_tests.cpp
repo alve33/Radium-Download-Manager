@@ -1438,10 +1438,12 @@ bool TestPhase4TorrentArchiveAndPacks() {
             "# comment\n"
             "BadISP:1.2.3.0-1.2.3.255\n"
             "005.006.007.000 - 005.006.007.010 , 000 , Blocked\n"
-            "008.008.008.008 - 008.008.008.008 , 200 , Allowed\n");
-        TEST_ASSERT(bl.RangeCount() == 2, "Blocklist must load 2 blocked ranges (ignoring level > 127)");
+            "008.008.008.008 - 008.008.008.008 , 200 , Allowed\n"
+            "10.0.0.0/8\n");
+        TEST_ASSERT(bl.RangeCount() == 3, "Blocklist must load 3 blocked ranges (P2P + eMule + CIDR, ignoring level > 127)");
         TEST_ASSERT(bl.IsBlocked("1.2.3.42"), "1.2.3.42 must be blocked");
         TEST_ASSERT(bl.IsBlocked("5.6.7.8"), "Zero-padded eMule IP range must block 5.6.7.8");
+        TEST_ASSERT(bl.IsBlocked("10.1.2.3"), "CIDR 10.0.0.0/8 must block 10.1.2.3");
         TEST_ASSERT(!bl.IsBlocked("8.8.8.8"), "eMule level > 127 must not be blocked");
         bl.Clear();
     }

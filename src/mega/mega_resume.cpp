@@ -81,7 +81,7 @@ std::optional<MegaResumeState> MegaResumeStore::LoadAndValidate(
     json::Value parsed;
     try {
         parsed = json::Parse(ss.str());
-    } catch (...) {
+    } catch (const std::exception&) {
         return std::nullopt;
     }
     if (!parsed.is_object()) return std::nullopt;

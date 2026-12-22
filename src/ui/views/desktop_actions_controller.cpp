@@ -62,8 +62,9 @@ Result<TaskModel> DesktopView::SubmitAddDownloadDialog(const AddDownloadDialogIn
                     ? (saved_settings.last_download_dir.empty() ? saved_settings.default_download_dir : saved_settings.last_download_dir)
                     : input.save_dir;
                 bool start_torrent = input.start_immediately;
+                AddTorrentDialogResult dlg_res;
                 if (!ShowAddTorrentDialogWin32(m_hwnd, *this, m_controller, tinfo, input.url, target_save, start_torrent,
-                                               &target_save, &start_torrent)) {
+                                               &target_save, &start_torrent, nullptr, &dlg_res)) {
                     m_last_feedback_message = "Torrent file selection canceled";
                     return Result<TaskModel>::Err("ERR_TORRENT_SELECTION_CANCELED", "Torrent file selection canceled");
                 }
@@ -72,14 +73,23 @@ Result<TaskModel> DesktopView::SubmitAddDownloadDialog(const AddDownloadDialogIn
                 t.url = input.url;
                 t.file_name = tinfo.name.empty() ? std::filesystem::path(input.url).filename().string() : tinfo.name;
                 t.save_dir = target_save;
+                t.category = dlg_res.category.empty() ? "Torrents" : dlg_res.category;
                 t.total_bytes = tinfo.selected_bytes();
+                t.torrent_sequential = dlg_res.sequential_download;
+                t.torrent_first_last_priority = dlg_res.first_last_piece_priority;
+                t.torrent_skip_hash_check = dlg_res.skip_hash_check;
+                t.torrent_content_layout = dlg_res.content_layout;
+                if (dlg_res.add_to_queue_top) t.queue_order = -1;
                 for (const auto& file : tinfo.files) {
                     t.torrent_file_paths.push_back(file.relative_path.generic_string());
                     t.torrent_file_selection.push_back(file.selected ? 1 : 0);
+                    t.torrent_file_priorities.push_back(file.selected ? file.priority : 0);
                 }
                 auto res = m_controller.AddTask(std::move(t), start_torrent, false);
                 if (res.ok()) {
-                    m_controller.RememberDownloadDirectory(target_save);
+                    if (dlg_res.remember_save_path) {
+                        m_controller.RememberDownloadDirectory(target_save);
+                    }
                     m_selected_task_id = res.value->task_id;
                     ScrollTaskIntoView(res.value->task_id, true);
                     m_last_feedback_message = "Added download: " + res.value->file_name;

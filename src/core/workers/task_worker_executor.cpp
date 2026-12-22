@@ -447,6 +447,9 @@ void DownloadController::ExecuteTorrentTask(
                 for (size_t i = 0; i < tinfo.files.size() && i < local_task.torrent_file_selection.size(); ++i) {
                     if (tinfo.files[i].relative_path.generic_string() == local_task.torrent_file_paths[i]) {
                         tinfo.files[i].selected = local_task.torrent_file_selection[i] != 0;
+                        if (i < local_task.torrent_file_priorities.size()) {
+                            tinfo.files[i].priority = local_task.torrent_file_priorities[i];
+                        }
                     }
                 }
             }
@@ -521,16 +524,24 @@ void DownloadController::ExecuteTorrentTask(
             },
             m_global_limiter,
             &m_global_speed_limit_bps,
-            32,
+            std::clamp<uint32_t>(m_settings.torrent_max_peers, 8u, 1000u),
             (m_settings.torrent_max_seed_ratio_x100 > 0 || m_settings.torrent_max_seed_minutes > 0),
             static_cast<double>(m_settings.torrent_max_seed_ratio_x100) / 100.0,
             m_settings.torrent_max_seed_minutes * 60u,
             std::move(metadata_selection),
-            m_settings.torrent_sequential_default,
+            local_task.torrent_sequential || m_settings.torrent_sequential_default,
             &ctrl->task_priority,
-            &ctrl->priority_speed_limit_bps) : Result<void>::Err(local_task.error_code, local_task.error_message);
+            &ctrl->priority_speed_limit_bps,
+            0,
+            local_task.torrent_skip_hash_check,
+            local_task.torrent_first_last_priority,
+            local_task.torrent_content_layout) : Result<void>::Err(local_task.error_code, local_task.error_message);
         if (!tor_dl.ok() && parse_res.ok()) {
-            if (ctrl->pause_requested.load() || tor_dl.error->code == "ERR_TORRENT_SELECTION_CANCELED") {
+            if (ctrl->cancel_requested.load()) {
+                local_task.state = TaskState::kCanceled;
+                local_task.pause_reason = PauseReason::kNone;
+                local_task.status_detail = "Canceled";
+            } else if (ctrl->pause_requested.load() || tor_dl.error->code == "ERR_TORRENT_SELECTION_CANCELED") {
                 local_task.state = TaskState::kPaused;
                 local_task.pause_reason = PauseReason::kUser;
                 local_task.status_detail = "Paused";

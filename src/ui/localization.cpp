@@ -106,7 +106,7 @@ bool LocalizationManager::LoadCatalog(std::string_view locale, std::map<std::str
             if (value.is_string()) out.emplace(key, value.as_string());
         }
         return true;
-    } catch (...) {
+    } catch (const std::exception&) {
         return false;
     }
 }

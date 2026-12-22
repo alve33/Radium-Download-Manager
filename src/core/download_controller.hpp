@@ -313,6 +313,7 @@ public:
         const torrent::TorrentCreatorOptions& options = torrent::TorrentCreatorOptions{});
 
     Result<void> AddTrackersToTask(const std::string& task_id, const std::vector<std::string>& new_trackers);
+    Result<void> AddWebSeedsToTask(const std::string& task_id, const std::vector<std::string>& web_seeds);
     Result<torrent::TorrentSwarmDetails> GetTorrentSwarmDetails(const std::string& task_id);
     Result<void> SetTorrentSequentialMode(const std::string& task_id, bool enable);
 

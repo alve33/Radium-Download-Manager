@@ -72,18 +72,10 @@
 
 namespace radium::ui {
 
-LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    auto* ctx = reinterpret_cast<Win32WindowContext*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    if (msg == WM_NCCREATE) {
-        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
-        ctx = static_cast<Win32WindowContext*>(cs->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ctx));
-        return DefWindowProcW(hwnd, msg, wParam, lParam);
-    }
-    if (!ctx || !ctx->view) {
-        return DefWindowProcW(hwnd, msg, wParam, lParam);
-    }
+namespace {
 
+LRESULT HandleLifecycleMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
+    (void)hwnd; (void)wParam; (void)lParam; (void)ctx;
     switch (msg) {
         case WM_CREATE: {
             if (g_msgTaskbarButtonCreated == 0) {
@@ -175,6 +167,87 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             }
             return 0;
         }
+        case WM_SHOWWINDOW: {
+            bool shown = (wParam != FALSE);
+            ctx->view->SetWindowVisibility(shown, IsIconic(hwnd) != FALSE);
+            return 0;
+        }
+        case WM_QUERYENDSESSION: {
+            return TRUE;
+        }
+        case WM_ENDSESSION: {
+            if (wParam == TRUE && ctx && ctx->controller) {
+                ctx->controller->Shutdown();
+            }
+            return 0;
+        }
+        case WM_CLOSE: {
+            if (ctx->controller->GetSettings().close_to_tray && ctx->tray_added) {
+                ShowWindow(hwnd, SW_HIDE);
+                ctx->view->SetWindowVisibility(false, false);
+                return 0;
+            }
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        case WM_DESTROY: {
+            if (ctx && ctx->alive_flag) {
+                ctx->alive_flag->store(false, std::memory_order_release);
+            }
+            if (ctx) {
+                ctx->task_runner.RequestStopAndJoin();
+            }
+            ctx->hEditFont.reset();
+            if (ctx->pUiaProvider) {
+                ctx->pUiaProvider->Release();
+                ctx->pUiaProvider = nullptr;
+            }
+            if (ctx->clipboard_listener_added) {
+                RemoveClipboardFormatListener(hwnd);
+                ctx->clipboard_listener_added = false;
+            }
+            if (ctx->hotkey_registered) {
+                UnregisterHotKey(hwnd, IDHOT_SHOW_RADIUM);
+                ctx->hotkey_registered = false;
+            }
+            if (ctx->hDropTargetWnd && IsWindow(ctx->hDropTargetWnd)) {
+                platform::WindowsIntegrations::RevokeWindowDropTarget(ctx->hDropTargetWnd);
+                DestroyWindow(ctx->hDropTargetWnd);
+                ctx->hDropTargetWnd = nullptr;
+            }
+            platform::WindowsIntegrations::RevokeWindowDropTarget(hwnd);
+            KillTimer(hwnd, IDT_UI_REFRESH);
+            // Clear taskbar progress and release COM
+            if (ctx->pTaskbarList) {
+                ctx->pTaskbarList->SetProgressState(hwnd, TBPF_NOPROGRESS);
+                ctx->pTaskbarList->Release();
+                ctx->pTaskbarList = nullptr;
+            }
+            ctx->taskbar_info_initialized = false;
+            ctx->last_taskbar_info = {};
+            if (ctx->ole_initialized) {
+                OleUninitialize();
+                ctx->ole_initialized = false;
+                ctx->com_initialized = false;
+            } else if (ctx->com_initialized) {
+                CoUninitialize();
+                ctx->com_initialized = false;
+            }
+            if (ctx->tray_added) {
+                Shell_NotifyIconW(NIM_DELETE, &ctx->nid);
+                ctx->tray_added = false;
+            }
+            PostQuitMessage(0);
+            return 0;
+        }
+    }
+    handled = false;
+    return 0;
+}
+
+LRESULT HandleCommandMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
+    (void)hwnd; (void)wParam; (void)lParam; (void)ctx;
+    switch (msg) {
         case WM_CTLCOLOREDIT:
         case WM_CTLCOLORSTATIC: {
             HDC hdcEdit = reinterpret_cast<HDC>(wParam);
@@ -207,6 +280,171 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             }
             return 0;
         }
+        case WM_CONTEXTMENU: {
+            if (ctx->view->IsSettingsCenterOpen()) return 0;
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const bool from_keyboard = (pt.x == -1 && pt.y == -1);
+            if (!from_keyboard) {
+                POINT client_pt = pt;
+                ScreenToClient(hwnd, &client_pt);
+                size_t scroll_offset = ctx->view->GetScrollOffset();
+                auto hit = ctx->view->HitTestPoint(client_pt.x, client_pt.y, scroll_offset);
+                if (hit.type == HitTargetType::kTaskRow || hit.type == HitTargetType::kTaskRowActionButton) {
+                    ctx->view->SelectTask(hit.task_id);
+                } else {
+                    ShowGlobalToolsMenuWin32(hwnd, ctx, pt);
+                    return 0;
+                }
+            }
+
+            std::string sel = ctx->view->GetSelectedTaskId();
+            auto sel_task = sel.empty() ? std::nullopt : ctx->controller->GetTask(sel);
+            if (!sel_task.has_value()) {
+                if (from_keyboard) {
+                    RECT wr{};
+                    GetWindowRect(hwnd, &wr);
+                    pt = {wr.left + 80, wr.top + 80};
+                }
+                ShowGlobalToolsMenuWin32(hwnd, ctx, pt);
+                return 0;
+            }
+            if (from_keyboard) {
+                RECT wr{};
+                GetWindowRect(hwnd, &wr);
+                pt = {wr.left + 140, wr.top + 140};
+            }
+
+            auto tb = ctx->view->ComputeToolbarState();
+            bool is_completed = (sel_task->state == TaskState::kCompleted);
+
+            HMENU hMenu = CreatePopupMenu();
+
+            // 1. Primary Open Actions
+            AppendMenuW(hMenu, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_OPEN_FILE, L"Open File (Enter)");
+            AppendMenuW(hMenu, tb.can_open_folder ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_OPEN_FOLDER, L"Show in Folder");
+
+            // 1b. Priority Submenu
+            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+            HMENU hPriorityMenu = CreatePopupMenu();
+            AppendMenuW(hPriorityMenu, MF_STRING | (sel_task->priority == TaskPriority::kHigh ? MF_CHECKED : 0), IDM_CTX_PRIORITY_HIGH, L"High");
+            AppendMenuW(hPriorityMenu, MF_STRING | (sel_task->priority == TaskPriority::kNormal ? MF_CHECKED : 0), IDM_CTX_PRIORITY_NORMAL, L"Normal");
+            AppendMenuW(hPriorityMenu, MF_STRING | (sel_task->priority == TaskPriority::kLow ? MF_CHECKED : 0), IDM_CTX_PRIORITY_LOW, L"Low");
+            AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hPriorityMenu), L"Set priority");
+
+            // 2. State-Relevant Transfer Controls
+            if (tb.can_start || tb.can_resume || tb.can_pause || tb.can_retry || tb.can_cancel) {
+                AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+                if (tb.can_start)  AppendMenuW(hMenu, MF_STRING, IDM_CTX_START, L"Start Download");
+                if (tb.can_resume) AppendMenuW(hMenu, MF_STRING, IDM_CTX_RESUME, L"Resume Download");
+                if (tb.can_pause)  AppendMenuW(hMenu, MF_STRING, IDM_CTX_PAUSE, L"Pause Download");
+                if (tb.can_retry)  AppendMenuW(hMenu, MF_STRING, IDM_CTX_RETRY, L"Retry Download (F5)");
+            if (sel_task->state == TaskState::kFailed &&
+                (sel_task->error_code.rfind("ERR_DEBRID_", 0) == 0 || !sel_task->page_url.empty())) {
+                AppendMenuW(hMenu, MF_STRING, IDM_CTX_RETRY_DEBRID, L"Retry Debrid Resolution");
+            }
+                if (tb.can_cancel) AppendMenuW(hMenu, MF_STRING, IDM_CTX_CANCEL, L"Cancel Download");
+            }
+
+            // 3. File & URL Actions
+            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(hMenu, MF_STRING, IDM_CTX_RENAME, L"Rename File...");
+            AppendMenuW(hMenu, MF_STRING, IDM_CTX_MOVE_TO, L"Move To Folder...");
+            AppendMenuW(hMenu, MF_STRING, IDM_CTX_COPY_URL, L"Copy URL to Clipboard");
+            AppendMenuW(hMenu, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_COPY_FILE_DROP, L"Copy File (Paste in Explorer)");
+            AppendMenuW(hMenu, MF_STRING, IDM_CTX_REFRESH_URL, L"Change / Refresh URL...");
+            AppendMenuW(hMenu, MF_STRING, IDM_CTX_ADD_MIRROR, L"Add Mirror URL...");
+
+            HMENU hSchedMenu = CreatePopupMenu();
+            AppendMenuW(hSchedMenu, MF_STRING, IDM_CTX_SCHEDULE, L"Schedule Download...");
+            AppendMenuW(hSchedMenu, MF_STRING, IDM_CTX_SPEED_LIMIT, L"Set Speed Limit...");
+            AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hSchedMenu), L"Schedule && Speed Limit");
+
+            // 4. More Tools Submenu
+            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+            HMENU hToolsSub = CreatePopupMenu();
+            AppendMenuW(hToolsSub, MF_STRING, IDM_CTX_TASK_DETAILS, L"Task Details && Segments...");
+            AppendMenuW(hToolsSub, is_completed ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_FILE_INTEGRITY, L"File Integrity (SHA-256)...");
+            AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_VERIFY_REPAIR, L"Verify && Repair Damaged Ranges...");
+            AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_EXTRACT_7ZIP, L"Extract Archive (7-Zip)...");
+            {
+                HMENU hThemeSub = CreatePopupMenu();
+                const std::string cur_preset = ctx->controller->GetSettings().theme_preset;
+                for (size_t i = 0; i < radium::ui::themes::kThemePresets.size(); ++i) {
+                    const auto& p = radium::ui::themes::kThemePresets[i];
+                    const UINT flags = MF_STRING | (cur_preset == p.id ? MF_CHECKED : MF_UNCHECKED);
+                    AppendMenuW(hThemeSub, flags, IDM_CTX_THEME_PICKER_BASE + static_cast<int>(i),
+                                Utf8ToW(p.display_name).c_str());
+                }
+                AppendMenuW(hThemeSub, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(hThemeSub, MF_STRING, IDM_CTX_LOAD_THEME_JSON, L"Load Custom Theme JSON...");
+                AppendMenuW(hToolsSub, MF_POPUP, reinterpret_cast<UINT_PTR>(hThemeSub), L"Theme Preset");
+            }
+            AppendMenuW(hToolsSub, MF_STRING, IDM_CTX_FIRST_RUN_WIZARD, L"First-Run Setup Wizard...");
+            AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_ANTIVIRUS, L"Scan with Antivirus...");
+            std::string lower_name = ToLower(sel_task->file_name);
+            bool is_zip = (lower_name.size() >= 4 && lower_name.compare(lower_name.size() - 4, 4, ".zip") == 0);
+            bool is_archive = is_zip ||
+                              (lower_name.size() >= 3 && lower_name.compare(lower_name.size() - 3, 3, ".7z") == 0) ||
+                              (lower_name.size() >= 4 && lower_name.compare(lower_name.size() - 4, 4, ".rar") == 0) ||
+                              (lower_name.size() >= 4 && lower_name.compare(lower_name.size() - 4, 4, ".tar") == 0) ||
+                              (lower_name.size() >= 7 && lower_name.compare(lower_name.size() - 7, 7, ".tar.gz") == 0) ||
+                              (lower_name.size() >= 4 && lower_name.compare(lower_name.size() - 4, 4, ".tgz") == 0);
+            if (is_zip) {
+                AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_ZIP_PREVIEW, L"Preview Archive Contents (ZIP)...");
+            }
+            if (is_archive) {
+                AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_EXTRACT_ARCHIVE, L"Extract Archive Here...");
+            }
+            bool is_video = (lower_name.size() >= 4 && (lower_name.compare(lower_name.size() - 4, 4, ".mp4") == 0 ||
+                                                       lower_name.compare(lower_name.size() - 4, 4, ".mkv") == 0 ||
+                                                       lower_name.compare(lower_name.size() - 4, 4, ".mov") == 0)) ||
+                            (lower_name.size() >= 5 && lower_name.compare(lower_name.size() - 5, 5, ".webm") == 0);
+            if (is_video) {
+                AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_TRIM_VIDEO, L"Trim Video Segment (FFmpeg)...");
+                AppendMenuW(hToolsSub, MF_STRING, IDM_CTX_SUBTITLES_ONLY, L"Download Subtitles Only (SRT/VTT)");
+                AppendMenuW(hToolsSub, MF_STRING, IDM_CTX_PREVIEW_DOWNLOAD, L"Preview While Downloading...");
+            }
+            AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hToolsSub), L"More Tools");
+
+            // 5. Conditional Torrent Submenu (only for BitTorrent tasks)
+            std::string lower_url = ToLower(sel_task->url);
+            bool is_torrent = (sel_task->task_type == TaskType::kTorrent ||
+                               lower_url.rfind("magnet:?", 0) == 0 ||
+                               lower_url.find(".torrent") != std::string::npos ||
+                               (lower_name.size() >= 8 && lower_name.compare(lower_name.size() - 8, 8, ".torrent") == 0));
+            if (is_torrent) {
+                HMENU hTorrentSub = CreatePopupMenu();
+                AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_TORRENT_SWARM, L"Torrent Swarm && Trackers...");
+                AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_TORRENT_ADD_TRACKER, L"Add Torrent Tracker...");
+                AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_TORRENT_SEQUENTIAL, L"Toggle Sequential Torrent Mode");
+                AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_TORRENT_FIRST_LAST, L"Prioritize First && Last Pieces");
+                AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_TORRENT_LIMITS, L"Set Peer && Rate Limits...");
+                AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_TORRENT_SEED_LIMIT, L"Set Per-Torrent Seed Limit...");
+                AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_PREVIEW_DOWNLOAD, L"Preview Torrent Video While Downloading...");
+                AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hTorrentSub), L"Torrent");
+            }
+
+            // 6. Removal
+            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(hMenu, tb.can_remove ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_REMOVE_LIST, L"Remove from List (Delete)");
+            AppendMenuW(hMenu, tb.can_delete_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_DELETE_DISK, L"Delete File... (Shift+Delete)");
+
+            int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
+            DestroyMenu(hMenu);
+            if (cmd != 0) {
+                ExecuteContextCommandWin32(hwnd, ctx, cmd, sel_task);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+    }
+    handled = false;
+    return 0;
+}
+
+LRESULT HandlePointerAndKeyboard(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
+    (void)hwnd; (void)wParam; (void)lParam; (void)ctx;
+    switch (msg) {
         case WM_SETCURSOR: {
             if (LOWORD(lParam) == HTCLIENT) {
                 POINT pt{};
@@ -218,55 +456,6 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 }
             }
             break;
-        }
-        case WM_GETMINMAXINFO: {
-            auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            mmi->ptMinTrackSize.x = ctx->view->GetMetrics().min_window_width;
-            mmi->ptMinTrackSize.y = ctx->view->GetMetrics().min_window_height;
-            return 0;
-        }
-        case WM_DPICHANGED: {
-            UINT new_dpi = HIWORD(wParam);
-            const auto* suggested = reinterpret_cast<const RECT*>(lParam);
-            ctx->view->SetWindowDimensions(
-                suggested->right - suggested->left,
-                suggested->bottom - suggested->top,
-                new_dpi);
-            SetWindowPos(
-                hwnd, nullptr,
-                suggested->left, suggested->top,
-                suggested->right - suggested->left,
-                suggested->bottom - suggested->top,
-                SWP_NOZORDER | SWP_NOACTIVATE);
-            SyncSearchEditLayout(ctx);
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
-        }
-        case WM_SHOWWINDOW: {
-            bool shown = (wParam != FALSE);
-            ctx->view->SetWindowVisibility(shown, IsIconic(hwnd) != FALSE);
-            return 0;
-        }
-        case WM_SIZE: {
-            if (wParam == SIZE_MINIMIZED) {
-                ctx->view->SetWindowVisibility(true, true);
-                return 0;
-            }
-            ctx->view->SetWindowVisibility(IsWindowVisible(hwnd) != FALSE, false);
-            UINT dpi = GetDpiForWindow(hwnd);
-            ctx->view->SetWindowDimensions(LOWORD(lParam), HIWORD(lParam), dpi > 0 ? dpi : 96);
-            auto geom = ctx->view->ComputeLayoutGeometry(ctx->view->GetScrollOffset());
-            if (ctx->hThemeTooltip) {
-                TOOLINFOW tool{};
-                tool.cbSize = sizeof(tool);
-                tool.hwnd = hwnd;
-                tool.uId = 1;
-                tool.rect = ToWinRect(geom.theme_button_rect);
-                SendMessageW(ctx->hThemeTooltip, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&tool));
-            }
-            SyncSearchEditLayout(ctx);
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
         }
         case WM_MOUSEMOVE: {
             int x = GET_X_LPARAM(lParam);
@@ -984,163 +1173,176 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        case WM_CONTEXTMENU: {
-            if (ctx->view->IsSettingsCenterOpen()) return 0;
-            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            const bool from_keyboard = (pt.x == -1 && pt.y == -1);
-            if (!from_keyboard) {
-                POINT client_pt = pt;
-                ScreenToClient(hwnd, &client_pt);
-                size_t scroll_offset = ctx->view->GetScrollOffset();
-                auto hit = ctx->view->HitTestPoint(client_pt.x, client_pt.y, scroll_offset);
-                if (hit.type == HitTargetType::kTaskRow || hit.type == HitTargetType::kTaskRowActionButton) {
-                    ctx->view->SelectTask(hit.task_id);
-                } else {
-                    ShowGlobalToolsMenuWin32(hwnd, ctx, pt);
-                    return 0;
-                }
-            }
-
-            std::string sel = ctx->view->GetSelectedTaskId();
-            auto sel_task = sel.empty() ? std::nullopt : ctx->controller->GetTask(sel);
-            if (!sel_task.has_value()) {
-                if (from_keyboard) {
-                    RECT wr{};
-                    GetWindowRect(hwnd, &wr);
-                    pt = {wr.left + 80, wr.top + 80};
-                }
-                ShowGlobalToolsMenuWin32(hwnd, ctx, pt);
+        case WM_KEYDOWN: {
+            bool ctrl_down = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            bool shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (wParam == VK_ESCAPE && !ctx->conflict_dialog_task_id.empty()) {
+                ResolveConflictDialog(*ctx, ConflictPolicy::kFailIfExists);
+                InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
-            if (from_keyboard) {
-                RECT wr{};
-                GetWindowRect(hwnd, &wr);
-                pt = {wr.left + 140, wr.top + 140};
+            if (wParam == VK_ESCAPE && ctx->view->IsSettingsCenterOpen()) {
+                ctx->view->CloseSettingsCenter(true);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
             }
-
-            auto tb = ctx->view->ComputeToolbarState();
-            bool is_completed = (sel_task->state == TaskState::kCompleted);
-
-            HMENU hMenu = CreatePopupMenu();
-
-            // 1. Primary Open Actions
-            AppendMenuW(hMenu, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_OPEN_FILE, L"Open File (Enter)");
-            AppendMenuW(hMenu, tb.can_open_folder ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_OPEN_FOLDER, L"Show in Folder");
-
-            // 1b. Priority Submenu
-            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-            HMENU hPriorityMenu = CreatePopupMenu();
-            AppendMenuW(hPriorityMenu, MF_STRING | (sel_task->priority == TaskPriority::kHigh ? MF_CHECKED : 0), IDM_CTX_PRIORITY_HIGH, L"High");
-            AppendMenuW(hPriorityMenu, MF_STRING | (sel_task->priority == TaskPriority::kNormal ? MF_CHECKED : 0), IDM_CTX_PRIORITY_NORMAL, L"Normal");
-            AppendMenuW(hPriorityMenu, MF_STRING | (sel_task->priority == TaskPriority::kLow ? MF_CHECKED : 0), IDM_CTX_PRIORITY_LOW, L"Low");
-            AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hPriorityMenu), L"Set priority");
-
-            // 2. State-Relevant Transfer Controls
-            if (tb.can_start || tb.can_resume || tb.can_pause || tb.can_retry || tb.can_cancel) {
-                AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-                if (tb.can_start)  AppendMenuW(hMenu, MF_STRING, IDM_CTX_START, L"Start Download");
-                if (tb.can_resume) AppendMenuW(hMenu, MF_STRING, IDM_CTX_RESUME, L"Resume Download");
-                if (tb.can_pause)  AppendMenuW(hMenu, MF_STRING, IDM_CTX_PAUSE, L"Pause Download");
-                if (tb.can_retry)  AppendMenuW(hMenu, MF_STRING, IDM_CTX_RETRY, L"Retry Download (F5)");
-            if (sel_task->state == TaskState::kFailed &&
-                (sel_task->error_code.rfind("ERR_DEBRID_", 0) == 0 || !sel_task->page_url.empty())) {
-                AppendMenuW(hMenu, MF_STRING, IDM_CTX_RETRY_DEBRID, L"Retry Debrid Resolution");
-            }
-                if (tb.can_cancel) AppendMenuW(hMenu, MF_STRING, IDM_CTX_CANCEL, L"Cancel Download");
-            }
-
-            // 3. File & URL Actions
-            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(hMenu, MF_STRING, IDM_CTX_RENAME, L"Rename File...");
-            AppendMenuW(hMenu, MF_STRING, IDM_CTX_MOVE_TO, L"Move To Folder...");
-            AppendMenuW(hMenu, MF_STRING, IDM_CTX_COPY_URL, L"Copy URL to Clipboard");
-            AppendMenuW(hMenu, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_COPY_FILE_DROP, L"Copy File (Paste in Explorer)");
-            AppendMenuW(hMenu, MF_STRING, IDM_CTX_REFRESH_URL, L"Change / Refresh URL...");
-            AppendMenuW(hMenu, MF_STRING, IDM_CTX_ADD_MIRROR, L"Add Mirror URL...");
-
-            HMENU hSchedMenu = CreatePopupMenu();
-            AppendMenuW(hSchedMenu, MF_STRING, IDM_CTX_SCHEDULE, L"Schedule Download...");
-            AppendMenuW(hSchedMenu, MF_STRING, IDM_CTX_SPEED_LIMIT, L"Set Speed Limit...");
-            AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hSchedMenu), L"Schedule && Speed Limit");
-
-            // 4. More Tools Submenu
-            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-            HMENU hToolsSub = CreatePopupMenu();
-            AppendMenuW(hToolsSub, MF_STRING, IDM_CTX_TASK_DETAILS, L"Task Details && Segments...");
-            AppendMenuW(hToolsSub, is_completed ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_FILE_INTEGRITY, L"File Integrity (SHA-256)...");
-            AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_VERIFY_REPAIR, L"Verify && Repair Damaged Ranges...");
-            AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_EXTRACT_7ZIP, L"Extract Archive (7-Zip)...");
-            {
-                HMENU hThemeSub = CreatePopupMenu();
-                const std::string cur_preset = ctx->controller->GetSettings().theme_preset;
-                for (size_t i = 0; i < radium::ui::themes::kThemePresets.size(); ++i) {
-                    const auto& p = radium::ui::themes::kThemePresets[i];
-                    const UINT flags = MF_STRING | (cur_preset == p.id ? MF_CHECKED : MF_UNCHECKED);
-                    AppendMenuW(hThemeSub, flags, IDM_CTX_THEME_PICKER_BASE + static_cast<int>(i),
-                                Utf8ToW(p.display_name).c_str());
+            if (ctrl_down && (wParam == 'K' || wParam == 'F')) {
+                if (ctx->hSearchEdit) {
+                    SetFocus(ctx->hSearchEdit);
+                    SendMessageW(ctx->hSearchEdit, EM_SETSEL, 0, -1);
                 }
-                AppendMenuW(hThemeSub, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(hThemeSub, MF_STRING, IDM_CTX_LOAD_THEME_JSON, L"Load Custom Theme JSON...");
-                AppendMenuW(hToolsSub, MF_POPUP, reinterpret_cast<UINT_PTR>(hThemeSub), L"Theme Preset");
-            }
-            AppendMenuW(hToolsSub, MF_STRING, IDM_CTX_FIRST_RUN_WIZARD, L"First-Run Setup Wizard...");
-            AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_ANTIVIRUS, L"Scan with Antivirus...");
-            std::string lower_name = ToLower(sel_task->file_name);
-            bool is_zip = (lower_name.size() >= 4 && lower_name.compare(lower_name.size() - 4, 4, ".zip") == 0);
-            bool is_archive = is_zip ||
-                              (lower_name.size() >= 3 && lower_name.compare(lower_name.size() - 3, 3, ".7z") == 0) ||
-                              (lower_name.size() >= 4 && lower_name.compare(lower_name.size() - 4, 4, ".rar") == 0) ||
-                              (lower_name.size() >= 4 && lower_name.compare(lower_name.size() - 4, 4, ".tar") == 0) ||
-                              (lower_name.size() >= 7 && lower_name.compare(lower_name.size() - 7, 7, ".tar.gz") == 0) ||
-                              (lower_name.size() >= 4 && lower_name.compare(lower_name.size() - 4, 4, ".tgz") == 0);
-            if (is_zip) {
-                AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_ZIP_PREVIEW, L"Preview Archive Contents (ZIP)...");
-            }
-            if (is_archive) {
-                AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_EXTRACT_ARCHIVE, L"Extract Archive Here...");
-            }
-            bool is_video = (lower_name.size() >= 4 && (lower_name.compare(lower_name.size() - 4, 4, ".mp4") == 0 ||
-                                                       lower_name.compare(lower_name.size() - 4, 4, ".mkv") == 0 ||
-                                                       lower_name.compare(lower_name.size() - 4, 4, ".mov") == 0)) ||
-                            (lower_name.size() >= 5 && lower_name.compare(lower_name.size() - 5, 5, ".webm") == 0);
-            if (is_video) {
-                AppendMenuW(hToolsSub, tb.can_open_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_TRIM_VIDEO, L"Trim Video Segment (FFmpeg)...");
-                AppendMenuW(hToolsSub, MF_STRING, IDM_CTX_SUBTITLES_ONLY, L"Download Subtitles Only (SRT/VTT)");
-                AppendMenuW(hToolsSub, MF_STRING, IDM_CTX_PREVIEW_DOWNLOAD, L"Preview While Downloading...");
-            }
-            AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hToolsSub), L"More Tools");
-
-            // 5. Conditional Torrent Submenu (only for BitTorrent tasks)
-            std::string lower_url = ToLower(sel_task->url);
-            bool is_torrent = (sel_task->task_type == TaskType::kTorrent ||
-                               lower_url.rfind("magnet:?", 0) == 0 ||
-                               lower_url.find(".torrent") != std::string::npos ||
-                               (lower_name.size() >= 8 && lower_name.compare(lower_name.size() - 8, 8, ".torrent") == 0));
-            if (is_torrent) {
-                HMENU hTorrentSub = CreatePopupMenu();
-                AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_TORRENT_SWARM, L"Torrent Swarm && Trackers...");
-                AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_TORRENT_ADD_TRACKER, L"Add Torrent Tracker...");
-                AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_TORRENT_SEQUENTIAL, L"Toggle Sequential Torrent Mode");
-                AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_TORRENT_FIRST_LAST, L"Prioritize First && Last Pieces");
-                AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_TORRENT_LIMITS, L"Set Peer && Rate Limits...");
-                AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_TORRENT_SEED_LIMIT, L"Set Per-Torrent Seed Limit...");
-                AppendMenuW(hTorrentSub, MF_STRING, IDM_CTX_PREVIEW_DOWNLOAD, L"Preview Torrent Video While Downloading...");
-                AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hTorrentSub), L"Torrent");
-            }
-
-            // 6. Removal
-            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(hMenu, tb.can_remove ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_REMOVE_LIST, L"Remove from List (Delete)");
-            AppendMenuW(hMenu, tb.can_delete_file ? MF_STRING : MF_STRING | MF_GRAYED, IDM_CTX_DELETE_DISK, L"Delete File... (Shift+Delete)");
-
-            int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-            DestroyMenu(hMenu);
-            if (cmd != 0) {
-                ExecuteContextCommandWin32(hwnd, ctx, cmd, sel_task);
-            }
+                return 0;
+            } else if (ctrl_down && wParam == 'N') {
+                ShowAddUrlQuickDialogWin32(hwnd, *ctx->view, *ctx->controller);
+            } else if (ctrl_down && wParam == VK_OEM_COMMA) {
+                ctx->view->OpenSettingsCenter(SettingsCategory::kGeneral);
+            } else if (wParam == VK_DOWN) ctx->view->HandleKeyShortcut("VK_DOWN");
+            else if (wParam == VK_UP) ctx->view->HandleKeyShortcut("VK_UP");
+            else if (wParam == VK_HOME) ctx->view->HandleKeyShortcut("VK_HOME");
+            else if (wParam == VK_END) ctx->view->HandleKeyShortcut("VK_END");
+            else if (wParam == VK_SPACE) ctx->view->HandleKeyShortcut("VK_SPACE");
+            else if (wParam == VK_DELETE) {
+                if (shift_down) {
+                    ctx->view->HandleKeyShortcut("Shift+Delete");
+                } else {
+                    ctx->view->HandleKeyShortcut("VK_DELETE");
+                }
+            } else if (wParam == VK_F5) ctx->view->HandleKeyShortcut("VK_F5");
+            else if (wParam == VK_RETURN) ctx->view->ActionOpenCompletedFile(false);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+    }
+    handled = false;
+    return 0;
+}
+
+LRESULT HandleDpiAndLayout(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
+    (void)hwnd; (void)wParam; (void)lParam; (void)ctx;
+    switch (msg) {
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+            mmi->ptMinTrackSize.x = ctx->view->GetMetrics().min_window_width;
+            mmi->ptMinTrackSize.y = ctx->view->GetMetrics().min_window_height;
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            UINT new_dpi = HIWORD(wParam);
+            const auto* suggested = reinterpret_cast<const RECT*>(lParam);
+            ctx->view->SetWindowDimensions(
+                suggested->right - suggested->left,
+                suggested->bottom - suggested->top,
+                new_dpi);
+            SetWindowPos(
+                hwnd, nullptr,
+                suggested->left, suggested->top,
+                suggested->right - suggested->left,
+                suggested->bottom - suggested->top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+            SyncSearchEditLayout(ctx);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_SIZE: {
+            if (wParam == SIZE_MINIMIZED) {
+                ctx->view->SetWindowVisibility(true, true);
+                return 0;
+            }
+            ctx->view->SetWindowVisibility(IsWindowVisible(hwnd) != FALSE, false);
+            UINT dpi = GetDpiForWindow(hwnd);
+            ctx->view->SetWindowDimensions(LOWORD(lParam), HIWORD(lParam), dpi > 0 ? dpi : 96);
+            auto geom = ctx->view->ComputeLayoutGeometry(ctx->view->GetScrollOffset());
+            if (ctx->hThemeTooltip) {
+                TOOLINFOW tool{};
+                tool.cbSize = sizeof(tool);
+                tool.hwnd = hwnd;
+                tool.uId = 1;
+                tool.rect = ToWinRect(geom.theme_button_rect);
+                SendMessageW(ctx->hThemeTooltip, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&tool));
+            }
+            SyncSearchEditLayout(ctx);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_POWERBROADCAST: {
+            if (wParam == PBT_APMSUSPEND) {
+                if (ctx && ctx->controller) {
+                    ctx->controller->OnSystemSuspend();
+                }
+                return TRUE;
+            } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+                if (ctx && ctx->controller) {
+                    ctx->controller->OnSystemResume();
+                }
+                return TRUE;
+            }
+            break;
+        }
+        case WM_SETTINGCHANGE:
+        case WM_THEMECHANGED: {
+            if (ctx && ctx->view && ctx->controller) {
+                const bool is_theme_setting = (msg == WM_THEMECHANGED) ||
+                    (lParam == 0) ||
+                    (_wcsicmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0);
+                if (is_theme_setting) {
+                    if (ctx->controller->GetSettings().theme == "system") {
+                        ctx->view->RefreshSystemTheme(IsWindowsAppThemeLight());
+                    }
+                    ApplyNativeWindowTheme(hwnd, ctx->view->GetPalette());
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                }
+            }
+            break;
+        }
+    }
+    handled = false;
+    return 0;
+}
+
+LRESULT HandleAccessibility(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
+    (void)hwnd; (void)wParam; (void)lParam; (void)ctx;
+    switch (msg) {
+        case WM_GETOBJECT: {
+            if (static_cast<long>(lParam) == UiaRootObjectId) {
+                if (!ctx->pUiaProvider) {
+                    auto* uia = new RadiumTaskListUiaProvider(hwnd, ctx->view);
+                    if (ctx->view) {
+                        auto* view_ptr = ctx->view;
+                        uia->SetCallbacks(
+                            [view_ptr]() {
+                                std::vector<UiaRowSnapshot> out;
+                                const auto rows = view_ptr->BuildVisibleTaskRows(view_ptr->GetScrollOffset(), 100);
+                                out.reserve(rows.size());
+                                for (size_t i = 0; i < rows.size(); ++i) {
+                                    UiaRowSnapshot snap;
+                                    snap.task_id = rows[i].task_id;
+                                    snap.name = Utf8ToW(rows[i].display_filename);
+                                    snap.status = Utf8ToW(rows[i].status_text);
+                                    snap.bounds = ToWinRect(view_ptr->GetRowRect(i));
+                                    snap.selected = rows[i].selected;
+                                    out.push_back(std::move(snap));
+                                }
+                                return out;
+                            },
+                            [view_ptr, hwnd](const std::string& tid) {
+                                view_ptr->SelectTask(tid);
+                                InvalidateRect(hwnd, nullptr, FALSE);
+                            });
+                    }
+                    ctx->pUiaProvider = uia;
+                }
+                return UiaReturnRawElementProvider(hwnd, wParam, lParam, ctx->pUiaProvider);
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+    }
+    handled = false;
+    return 0;
+}
+
+LRESULT HandleCustomAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
+    (void)hwnd; (void)wParam; (void)lParam; (void)ctx;
+    switch (msg) {
         case WM_DROPFILES: {
             HDROP hDrop = reinterpret_cast<HDROP>(wParam);
             UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
@@ -1212,8 +1414,7 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
         case WM_RADIUM_SHOW_CONFLICT: {
             if (lParam != 0) {
-                std::unique_ptr<Win32WindowContext::PendingConflictItem> incoming(
-                    reinterpret_cast<Win32WindowContext::PendingConflictItem*>(lParam));
+                auto incoming = TakeOwnedPayload<Win32WindowContext::PendingConflictItem>(lParam);
                 EnqueueConflictPrompt(*ctx, std::move(*incoming));
             } else {
                 RefreshConflictDialog(*ctx);
@@ -1231,7 +1432,7 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return 0;
         }
         case WM_RADIUM_CONFLICT_COMMIT_COMPLETE: {
-            std::unique_ptr<ConflictCommitPayload> payload(reinterpret_cast<ConflictCommitPayload*>(lParam));
+            auto payload = TakeOwnedPayload<ConflictCommitPayload>(lParam);
             ctx->conflict_dialog_processing = false;
             ctx->conflict_dialog_processing_choice = ConflictPolicy::kPrompt;
             if (!payload) {
@@ -1271,7 +1472,7 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return 0;
         }
         case WM_RADIUM_TASK_NOTIFICATION: {
-            std::unique_ptr<TaskNotificationPayload> notice(reinterpret_cast<TaskNotificationPayload*>(lParam));
+            auto notice = TakeOwnedPayload<TaskNotificationPayload>(lParam);
             if (notice && ctx->tray_added) {
                 if (!notice->success && !notice->task_id.empty() &&
                     !ctx->notified_failure_task_ids.insert(notice->task_id).second) {
@@ -1303,7 +1504,7 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 ctx->view->SetUpdateCheckInProgress(false);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
-            std::unique_ptr<UpdateCheckPayload> update(reinterpret_cast<UpdateCheckPayload*>(lParam));
+            auto update = TakeOwnedPayload<UpdateCheckPayload>(lParam);
             if (!update) return 0;
             const int choice = MessageBoxW(hwnd, update->message.c_str(), update->title.c_str(),
                 update->available && update->matching_installer ? MB_YESNO | MB_ICONINFORMATION : MB_OK | MB_ICONINFORMATION);
@@ -1328,7 +1529,7 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             if (ctx && ctx->view) {
                 ctx->view->SetFirstLaunchOnboardingEligible(false);
             }
-            std::unique_ptr<OfferNotificationData> offer(reinterpret_cast<OfferNotificationData*>(lParam));
+            auto offer = TakeOwnedPayload<OfferNotificationData>(lParam);
             if (offer) {
                 RADIUM_LOG_INFO("UI", "DOWNLOAD_OFFER_RECEIVED: taskId=" + offer->task_id + " filename=" + offer->file_name);
 
@@ -1358,7 +1559,7 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         auto shared_offer = std::make_shared<OfferNotificationData>(std::move(torrent_offer));
                         bool posted = ctx->task_runner.Post([hwnd, alive, shared_offer]() {
                             if (!alive || !alive->load(std::memory_order_acquire)) return;
-                            auto* payload = new TorrentFetchPayload;
+                            auto payload = std::make_unique<TorrentFetchPayload>();
                             payload->offer = std::move(*shared_offer);
                             try {
                                 auto fetched = FetchTorrentMetainfo(payload->offer);
@@ -1370,16 +1571,16 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                             } catch (const std::exception& ex) {
                                 payload->error_message = ex.what();
                             } catch (...) {
+                                RADIUM_LOG_ERROR("UI", "Unknown exception while retrieving torrent metadata for task_id=" + payload->offer.task_id);
                                 payload->error_message = "Unexpected error while retrieving torrent metadata";
                             }
-                            if (!alive->load(std::memory_order_acquire) || !IsWindow(hwnd) ||
-                                !PostMessageW(hwnd, WM_RADIUM_TORRENT_FETCH_COMPLETE, 0,
-                                              reinterpret_cast<LPARAM>(payload))) {
+                            std::string fetched_dir_to_clean = payload->metainfo_path;
+                            if (!alive->load(std::memory_order_acquire) ||
+                                !PostOwnedPayload(hwnd, WM_RADIUM_TORRENT_FETCH_COMPLETE, std::move(payload))) {
                                 std::error_code ignored;
-                                if (!payload->metainfo_path.empty()) {
-                                    std::filesystem::remove_all(std::filesystem::path(payload->metainfo_path).parent_path(), ignored);
+                                if (!fetched_dir_to_clean.empty()) {
+                                    std::filesystem::remove_all(std::filesystem::path(fetched_dir_to_clean).parent_path(), ignored);
                                 }
-                                delete payload;
                             }
                         });
                         if (!posted) {
@@ -1387,6 +1588,7 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                             ctx->controller->RemoveTask(torrent_task_id, false);
                         }
                     } catch (...) {
+                        RADIUM_LOG_ERROR("UI", "Unknown exception starting torrent metadata retrieval for task_id=" + torrent_task_id);
                         ctx->controller->CancelTask(torrent_task_id);
                         ctx->controller->RemoveTask(torrent_task_id, false);
                         MessageBoxW(hwnd, L"Could not start torrent metadata retrieval.", L"Torrent Error", MB_OK | MB_ICONERROR);
@@ -1495,7 +1697,7 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return 0;
         }
         case WM_RADIUM_TORRENT_FETCH_COMPLETE: {
-            std::unique_ptr<TorrentFetchPayload> payload(reinterpret_cast<TorrentFetchPayload*>(lParam));
+            auto payload = TakeOwnedPayload<TorrentFetchPayload>(lParam);
             if (!payload) return 0;
 
             auto remove_metainfo = [&]() {
@@ -1654,78 +1856,6 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             }
             return 0;
         }
-        case WM_GETOBJECT: {
-            if (static_cast<long>(lParam) == UiaRootObjectId) {
-                if (!ctx->pUiaProvider) {
-                    auto* uia = new RadiumTaskListUiaProvider(hwnd, ctx->view);
-                    if (ctx->view) {
-                        auto* view_ptr = ctx->view;
-                        uia->SetCallbacks(
-                            [view_ptr]() {
-                                std::vector<UiaRowSnapshot> out;
-                                const auto rows = view_ptr->BuildVisibleTaskRows(view_ptr->GetScrollOffset(), 100);
-                                out.reserve(rows.size());
-                                for (size_t i = 0; i < rows.size(); ++i) {
-                                    UiaRowSnapshot snap;
-                                    snap.task_id = rows[i].task_id;
-                                    snap.name = Utf8ToW(rows[i].display_filename);
-                                    snap.status = Utf8ToW(rows[i].status_text);
-                                    snap.bounds = ToWinRect(view_ptr->GetRowRect(i));
-                                    snap.selected = rows[i].selected;
-                                    out.push_back(std::move(snap));
-                                }
-                                return out;
-                            },
-                            [view_ptr, hwnd](const std::string& tid) {
-                                view_ptr->SelectTask(tid);
-                                InvalidateRect(hwnd, nullptr, FALSE);
-                            });
-                    }
-                    ctx->pUiaProvider = uia;
-                }
-                return UiaReturnRawElementProvider(hwnd, wParam, lParam, ctx->pUiaProvider);
-            }
-            return DefWindowProcW(hwnd, msg, wParam, lParam);
-        }
-        case WM_KEYDOWN: {
-            bool ctrl_down = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            bool shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            if (wParam == VK_ESCAPE && !ctx->conflict_dialog_task_id.empty()) {
-                ResolveConflictDialog(*ctx, ConflictPolicy::kFailIfExists);
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
-            }
-            if (wParam == VK_ESCAPE && ctx->view->IsSettingsCenterOpen()) {
-                ctx->view->CloseSettingsCenter(true);
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
-            }
-            if (ctrl_down && (wParam == 'K' || wParam == 'F')) {
-                if (ctx->hSearchEdit) {
-                    SetFocus(ctx->hSearchEdit);
-                    SendMessageW(ctx->hSearchEdit, EM_SETSEL, 0, -1);
-                }
-                return 0;
-            } else if (ctrl_down && wParam == 'N') {
-                ShowAddUrlQuickDialogWin32(hwnd, *ctx->view, *ctx->controller);
-            } else if (ctrl_down && wParam == VK_OEM_COMMA) {
-                ctx->view->OpenSettingsCenter(SettingsCategory::kGeneral);
-            } else if (wParam == VK_DOWN) ctx->view->HandleKeyShortcut("VK_DOWN");
-            else if (wParam == VK_UP) ctx->view->HandleKeyShortcut("VK_UP");
-            else if (wParam == VK_HOME) ctx->view->HandleKeyShortcut("VK_HOME");
-            else if (wParam == VK_END) ctx->view->HandleKeyShortcut("VK_END");
-            else if (wParam == VK_SPACE) ctx->view->HandleKeyShortcut("VK_SPACE");
-            else if (wParam == VK_DELETE) {
-                if (shift_down) {
-                    ctx->view->HandleKeyShortcut("Shift+Delete");
-                } else {
-                    ctx->view->HandleKeyShortcut("VK_DELETE");
-                }
-            } else if (wParam == VK_F5) ctx->view->HandleKeyShortcut("VK_F5");
-            else if (wParam == VK_RETURN) ctx->view->ActionOpenCompletedFile(false);
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
-        }
         case WM_RADIUM_TRAYICON: {
             UINT tray_msg = LOWORD(lParam);
             if (tray_msg == WM_CONTEXTMENU || tray_msg == WM_RBUTTONUP) {
@@ -1761,54 +1891,6 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 ctx->view->SetWindowVisibility(true, false);
                 SetForegroundWindow(hwnd);
             }
-            return 0;
-        }
-        case WM_POWERBROADCAST: {
-            if (wParam == PBT_APMSUSPEND) {
-                if (ctx && ctx->controller) {
-                    ctx->controller->OnSystemSuspend();
-                }
-                return TRUE;
-            } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
-                if (ctx && ctx->controller) {
-                    ctx->controller->OnSystemResume();
-                }
-                return TRUE;
-            }
-            break;
-        }
-        case WM_SETTINGCHANGE:
-        case WM_THEMECHANGED: {
-            if (ctx && ctx->view && ctx->controller) {
-                const bool is_theme_setting = (msg == WM_THEMECHANGED) ||
-                    (lParam == 0) ||
-                    (_wcsicmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0);
-                if (is_theme_setting) {
-                    if (ctx->controller->GetSettings().theme == "system") {
-                        ctx->view->RefreshSystemTheme(IsWindowsAppThemeLight());
-                    }
-                    ApplyNativeWindowTheme(hwnd, ctx->view->GetPalette());
-                    InvalidateRect(hwnd, nullptr, TRUE);
-                }
-            }
-            break;
-        }
-        case WM_QUERYENDSESSION: {
-            return TRUE;
-        }
-        case WM_ENDSESSION: {
-            if (wParam == TRUE && ctx && ctx->controller) {
-                ctx->controller->Shutdown();
-            }
-            return 0;
-        }
-        case WM_CLOSE: {
-            if (ctx->controller->GetSettings().close_to_tray && ctx->tray_added) {
-                ShowWindow(hwnd, SW_HIDE);
-                ctx->view->SetWindowVisibility(false, false);
-                return 0;
-            }
-            DestroyWindow(hwnd);
             return 0;
         }
         case WM_PAINT: {
@@ -1873,57 +1955,39 @@ LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             }
             return 0;
         }
-        case WM_DESTROY: {
-            if (ctx && ctx->alive_flag) {
-                ctx->alive_flag->store(false, std::memory_order_release);
-            }
-            if (ctx) {
-                ctx->task_runner.RequestStopAndJoin();
-            }
-            ctx->hEditFont.reset();
-            if (ctx->pUiaProvider) {
-                ctx->pUiaProvider->Release();
-                ctx->pUiaProvider = nullptr;
-            }
-            if (ctx->clipboard_listener_added) {
-                RemoveClipboardFormatListener(hwnd);
-                ctx->clipboard_listener_added = false;
-            }
-            if (ctx->hotkey_registered) {
-                UnregisterHotKey(hwnd, IDHOT_SHOW_RADIUM);
-                ctx->hotkey_registered = false;
-            }
-            if (ctx->hDropTargetWnd && IsWindow(ctx->hDropTargetWnd)) {
-                platform::WindowsIntegrations::RevokeWindowDropTarget(ctx->hDropTargetWnd);
-                DestroyWindow(ctx->hDropTargetWnd);
-                ctx->hDropTargetWnd = nullptr;
-            }
-            platform::WindowsIntegrations::RevokeWindowDropTarget(hwnd);
-            KillTimer(hwnd, IDT_UI_REFRESH);
-            // Clear taskbar progress and release COM
-            if (ctx->pTaskbarList) {
-                ctx->pTaskbarList->SetProgressState(hwnd, TBPF_NOPROGRESS);
-                ctx->pTaskbarList->Release();
-                ctx->pTaskbarList = nullptr;
-            }
-            ctx->taskbar_info_initialized = false;
-            ctx->last_taskbar_info = {};
-            if (ctx->ole_initialized) {
-                OleUninitialize();
-                ctx->ole_initialized = false;
-                ctx->com_initialized = false;
-            } else if (ctx->com_initialized) {
-                CoUninitialize();
-                ctx->com_initialized = false;
-            }
-            if (ctx->tray_added) {
-                Shell_NotifyIconW(NIM_DELETE, &ctx->nid);
-                ctx->tray_added = false;
-            }
-            PostQuitMessage(0);
-            return 0;
-        }
     }
+    handled = false;
+    return 0;
+}
+
+} // namespace
+
+LRESULT CALLBACK RadiumWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<Win32WindowContext*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        ctx = static_cast<Win32WindowContext*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ctx));
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+    if (!ctx || !ctx->view) {
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    bool handled = true;
+    LRESULT res = 0;
+    res = HandleLifecycleMessages(hwnd, msg, wParam, lParam, ctx, handled); if (handled) return res;
+    handled = true;
+    res = HandleCommandMessages(hwnd, msg, wParam, lParam, ctx, handled); if (handled) return res;
+    handled = true;
+    res = HandlePointerAndKeyboard(hwnd, msg, wParam, lParam, ctx, handled); if (handled) return res;
+    handled = true;
+    res = HandleDpiAndLayout(hwnd, msg, wParam, lParam, ctx, handled); if (handled) return res;
+    handled = true;
+    res = HandleAccessibility(hwnd, msg, wParam, lParam, ctx, handled); if (handled) return res;
+    handled = true;
+    res = HandleCustomAppMessages(hwnd, msg, wParam, lParam, ctx, handled); if (handled) return res;
+
     if (g_msgTaskbarButtonCreated != 0 && msg == g_msgTaskbarButtonCreated) {
         // Explorer restarted or recreated taskbar buttons - re-acquire ITaskbarList3 and reset cached state
         if (ctx) {
@@ -2037,13 +2101,13 @@ int DesktopView::RunWin32MessageLoop() {
     SetWindowHwnd(hwnd);
     m_controller.SetTaskNotificationCallback([hwnd](const DownloadController::TaskNotification& notice) {
         if (!IsWindow(hwnd)) return;
-        auto* payload = new TaskNotificationPayload;
+        auto payload = std::make_unique<TaskNotificationPayload>();
         payload->task_id = notice.task_id;
         payload->success = notice.success;
         payload->title = notice.success ? L"Download complete" : L"Download failed";
         const std::string body = notice.file_name + (notice.success ? " finished downloading" : ": " + notice.message);
         payload->message = Utf8ToW(body);
-        if (!PostMessageW(hwnd, WM_RADIUM_TASK_NOTIFICATION, 0, reinterpret_cast<LPARAM>(payload))) delete payload;
+        PostOwnedPayload(hwnd, WM_RADIUM_TASK_NOTIFICATION, std::move(payload));
     });
     m_controller.SetTorrentMetadataSelectionCallback(
         [hwnd](torrent::TorrentInfo& info) {
@@ -2059,22 +2123,18 @@ int DesktopView::RunWin32MessageLoop() {
     if (m_ipc_server) {
         m_ipc_server->SetSpeculativeDecisionCallback(
             [hwnd](const std::string& tx_id, const TaskModel& draft, const DownloadController::IncomingConflictReport& conflict) {
-                auto* offer = new OfferNotificationData(draft);
+                auto offer = std::make_unique<OfferNotificationData>(draft);
                 offer->speculative_tx_id = tx_id;
                 offer->has_precomputed_conflict = true;
                 offer->precomputed_conflict = conflict;
-                if (!PostMessageW(hwnd, WM_RADIUM_SHOW_NEW_DOWNLOAD, 0, reinterpret_cast<LPARAM>(offer))) {
-                    delete offer;
-                }
+                PostOwnedPayload(hwnd, WM_RADIUM_SHOW_NEW_DOWNLOAD, std::move(offer));
             });
         m_ipc_server->SetOfferNotificationCallback(
             [hwnd, this](const TaskModel& task) {
                 // Browser file offers are held as pending drafts until the UI resolves any
                 // file conflict or confirms them; `.torrent` offers fetch metainfo first.
-                auto* offer = new OfferNotificationData(task);
-                if (!PostMessageW(hwnd, WM_RADIUM_SHOW_NEW_DOWNLOAD, 0, reinterpret_cast<LPARAM>(offer))) {
-                    delete offer;
-                }
+                auto offer = std::make_unique<OfferNotificationData>(task);
+                PostOwnedPayload(hwnd, WM_RADIUM_SHOW_NEW_DOWNLOAD, std::move(offer));
             });
     }
 

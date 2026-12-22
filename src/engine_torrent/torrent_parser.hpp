@@ -19,6 +19,7 @@ struct TorrentFileEntry {
     uint64_t length{0};
     uint64_t offset_in_torrent{0}; // Start offset across concatenated file tree
     bool selected{true};           // Multi-file selection support
+    uint8_t priority{4};           // libtorrent download_priority_t (0=skip, 4=normal, 6=high, 7=top)
 };
 
 struct TorrentInfo {
@@ -35,6 +36,7 @@ struct TorrentInfo {
     std::string created_by;
     int64_t creation_date{0};
     bool is_magnet{false};
+    bool is_v2_only{false};
 
     size_t num_pieces() const { return pieces.size(); }
     uint64_t selected_bytes() const {

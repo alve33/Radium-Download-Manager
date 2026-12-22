@@ -146,9 +146,9 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             break;
         }
         case WM_RADIUM_PROBE_COMPLETE: {
-            auto* p = reinterpret_cast<ProbeResultPayload*>(lParam);
+            auto auto_cleanup = TakeOwnedPayload<ProbeResultPayload>(lParam);
+            ProbeResultPayload* p = auto_cleanup.get();
             if (!p) return 0;
-            std::unique_ptr<ProbeResultPayload> auto_cleanup(p);
             if (ctx && ctx->dlg_alive && *(ctx->dlg_alive) && p->request_id == ctx->current_probe_id) {
                 if (p->success && p->content_length > 0) {
                     ctx->initial_file_size = p->content_length;
@@ -186,13 +186,11 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                             ctx->view->SelectTask(report.matched_task->task_id);
                             ctx->view->ScrollTaskIntoView(report.matched_task->task_id, true);
                         } else {
-                            auto* item = new Win32WindowContext::PendingConflictItem;
+                            auto item = std::make_unique<Win32WindowContext::PendingConflictItem>();
                             item->draft_task = std::move(check_t);
                             item->report = std::move(report);
                             item->start_immediately = true;
-                            if (!PostMessageW(owner, WM_RADIUM_SHOW_CONFLICT, 0, reinterpret_cast<LPARAM>(item))) {
-                                delete item;
-                            }
+                            PostOwnedPayload(owner, WM_RADIUM_SHOW_CONFLICT, std::move(item));
                         }
                         ctx->submitted = true;
                         DestroyWindow(hwnd);
@@ -812,11 +810,10 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                         if (!alive_flag || !alive_flag->load(std::memory_order_acquire) || !IsWindow(target_hwnd)) {
                             return;
                         }
-                        auto* payload = new ProbeResultPayload();
+                        auto payload = std::make_unique<ProbeResultPayload>();
                         payload->request_id = req_id;
                         auto probe_res = radium::brisk::HttpClient::ProbeResource(u, {}, {}, {}, false, 5000);
                         if (!alive_flag || !alive_flag->load(std::memory_order_acquire) || !IsWindow(target_hwnd)) {
-                            delete payload;
                             return;
                         }
                         if (probe_res.ok()) {
@@ -833,9 +830,7 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                             payload->success = false;
                             payload->content_length = -1;
                         }
-                        if (!PostMessageW(target_hwnd, WM_RADIUM_PROBE_COMPLETE, 0, reinterpret_cast<LPARAM>(payload))) {
-                            delete payload;
-                        }
+                        PostOwnedPayload(target_hwnd, WM_RADIUM_PROBE_COMPLETE, std::move(payload));
                     });
                 } else if (u.empty()) {
                     SetWindowTextW(ctx->hFileSizeLabel, L"Download Size: Unknown size");
@@ -999,21 +994,31 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                             ? settings.default_download_dir : settings.last_download_dir;
                         bool start_torrent = true;
                         DestroyWindow(hwnd);
+                        AddTorrentDialogResult dlg_res;
                         if (ShowAddTorrentDialogWin32(parent_wnd, *ctx->view, *ctx->controller, tinfo, u, target_save,
-                                                      start_torrent, &target_save, &start_torrent)) {
+                                                      start_torrent, &target_save, &start_torrent, nullptr, &dlg_res)) {
                             TaskModel t;
                             t.task_type = TaskType::kTorrent;
                             t.url = u;
                             t.file_name = tinfo.name.empty() ? std::filesystem::path(u).filename().string() : tinfo.name;
                             t.save_dir = target_save;
+                            t.category = dlg_res.category.empty() ? "Torrents" : dlg_res.category;
                             t.total_bytes = tinfo.selected_bytes();
+                            t.torrent_sequential = dlg_res.sequential_download;
+                            t.torrent_first_last_priority = dlg_res.first_last_piece_priority;
+                            t.torrent_skip_hash_check = dlg_res.skip_hash_check;
+                            t.torrent_content_layout = dlg_res.content_layout;
+                            if (dlg_res.add_to_queue_top) t.queue_order = -1;
                             for (const auto& file : tinfo.files) {
                                 t.torrent_file_paths.push_back(file.relative_path.generic_string());
                                 t.torrent_file_selection.push_back(file.selected ? 1 : 0);
+                                t.torrent_file_priorities.push_back(file.selected ? file.priority : 0);
                             }
                             auto res = ctx->controller->AddTask(std::move(t), start_torrent, false);
                             if (res.ok()) {
-                                ctx->controller->RememberDownloadDirectory(target_save);
+                                if (dlg_res.remember_save_path) {
+                                    ctx->controller->RememberDownloadDirectory(target_save);
+                                }
                                 ctx->view->SelectTask(res.value->task_id);
                                 ctx->view->ScrollTaskIntoView(res.value->task_id, true);
                             }
@@ -1148,15 +1153,13 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     }
                     HWND owner = GetWindow(hwnd, GW_OWNER);
                     if (owner && IsWindow(owner)) {
-                        auto* item = new Win32WindowContext::PendingConflictItem;
+                        auto item = std::make_unique<Win32WindowContext::PendingConflictItem>();
                         item->draft_task = std::move(candidate);
                         item->report = std::move(report);
                         item->start_immediately = start_now;
                         item->is_from_new_download_dialog = true;
                         item->is_existing_controller_task = !ctx->existing_task_id.empty();
-                        if (!PostMessageW(owner, WM_RADIUM_SHOW_CONFLICT, 0, reinterpret_cast<LPARAM>(item))) {
-                            delete item;
-                        }
+                        PostOwnedPayload(owner, WM_RADIUM_SHOW_CONFLICT, std::move(item));
                     }
                     ctx->submitted = true;
                     DestroyWindow(hwnd);
@@ -1635,21 +1638,31 @@ void ShowNewDownloadDialogWin32(
                     ? (saved_settings.last_download_dir.empty() ? saved_settings.default_download_dir : saved_settings.last_download_dir)
                     : save_dir;
                 bool start_torrent = true;
+                AddTorrentDialogResult dlg_res;
                 if (ShowAddTorrentDialogWin32(hwnd_parent, view, controller, tinfo, candidate_url, target_save,
-                                              start_torrent, &target_save, &start_torrent)) {
+                                              start_torrent, &target_save, &start_torrent, nullptr, &dlg_res)) {
                     TaskModel t;
                     t.task_type = TaskType::kTorrent;
                     t.url = candidate_url;
                     t.file_name = tinfo.name.empty() ? std::filesystem::path(candidate_url).filename().string() : tinfo.name;
                     t.save_dir = target_save;
+                    t.category = dlg_res.category.empty() ? "Torrents" : dlg_res.category;
                     t.total_bytes = tinfo.selected_bytes();
+                    t.torrent_sequential = dlg_res.sequential_download;
+                    t.torrent_first_last_priority = dlg_res.first_last_piece_priority;
+                    t.torrent_skip_hash_check = dlg_res.skip_hash_check;
+                    t.torrent_content_layout = dlg_res.content_layout;
+                    if (dlg_res.add_to_queue_top) t.queue_order = -1;
                     for (const auto& file : tinfo.files) {
                         t.torrent_file_paths.push_back(file.relative_path.generic_string());
                         t.torrent_file_selection.push_back(file.selected ? 1 : 0);
+                        t.torrent_file_priorities.push_back(file.selected ? file.priority : 0);
                     }
                     auto res = controller.AddTask(std::move(t), start_torrent, false);
                     if (res.ok()) {
-                        controller.RememberDownloadDirectory(target_save);
+                        if (dlg_res.remember_save_path) {
+                            controller.RememberDownloadDirectory(target_save);
+                        }
                         view.SelectTask(res.value->task_id);
                         view.ScrollTaskIntoView(res.value->task_id, true);
                     }

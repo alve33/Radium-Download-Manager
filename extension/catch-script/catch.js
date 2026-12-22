@@ -1813,147 +1813,216 @@
       scanPerformanceResources
     };
 
-    // 5. Listen for active blob/MSE & page media discovery requests from content-script.js
+    let handshakeCompleted = false;
+    let privatePort = null;
+
+    function isSameWindowOrigin(ev) {
+      if (!ev || ev.source !== win) return false;
+      const locOrigin = win && win.location && win.location.origin;
+      if (typeof locOrigin === "string" && locOrigin && locOrigin !== "null" &&
+          typeof ev.origin === "string" && ev.origin && ev.origin !== locOrigin) {
+        return false;
+      }
+      return true;
+    }
+
+    function sendToExtensionPortOrWindow(payload) {
+      if (privatePort && typeof privatePort.postMessage === "function") {
+        try {
+          privatePort.postMessage(Object.assign({ nonce: sessionNonce }, payload));
+          return;
+        } catch (_) {}
+      }
+      if (typeof emitEvent === "function") {
+        emitEvent(Object.assign({ nonce: sessionNonce }, payload));
+      } else if (typeof win.postMessage === "function") {
+        try {
+          win.postMessage(Object.assign({ nonce: sessionNonce }, payload), getPostMessageTargetOrigin(win));
+        } catch (_) {}
+      }
+    }
+
+    function handleCommandMessage(data) {
+      if (!data || typeof data !== "object") return;
+      if (data.action === "radiumBlobFallback") {
+        if (data.nonce !== sessionNonce) return;
+        try {
+          const fallbackUrl = data.url;
+          const fallbackName = data.filename || "download";
+          if (fallbackUrl && /^(https?|blob):/i.test(String(fallbackUrl)) && win.document) {
+            const fb = win.document.createElement("a");
+            fb.href = fallbackUrl;
+            fb.download = fallbackName;
+            fb.__radiumBypass = true;
+            if (typeof fb.setAttribute === "function") {
+              fb.setAttribute("data-radium-bypass", "true");
+            }
+            (win.document.body || win.document.documentElement).appendChild(fb);
+            fb.click();
+            fb.remove();
+          }
+        } catch (_) {}
+        return;
+      }
+      if (data.action === "radiumScanPageMedia") {
+        if (data.nonce !== sessionNonce) return;
+        scanPerformanceResources();
+        scanPageForYouTubeData();
+        scanDomMediaElements();
+        return;
+      }
+      if (data.action === "radiumGetBlobData") {
+        if (typeof data.nonce !== "string" || data.nonce !== sessionNonce) return;
+        const blobUrl = data.blobUrl || "";
+        const requestId = data.requestId || "";
+        const blobEntry = blobRegistry.get(blobUrl);
+
+        const arrayBufferToBase64 = (buffer) => {
+          const bytes = new Uint8Array(buffer);
+          const chunkSize = 32768;
+          let binary = "";
+          for (let i = 0; i < bytes.length; i += chunkSize) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+          }
+          return win.btoa(binary);
+        };
+
+        const processBlob = (blobObj, mimeType) => {
+          if (!blobObj) {
+            sendToExtensionPortOrWindow({ action: "radiumBlobDataResponse",
+                requestId, blobUrl, success: false, error: "INVALID_BLOB" });
+            return;
+          }
+          if (typeof win.FileReader === "function") {
+            const reader = new win.FileReader();
+            reader.onload = () => {
+              const res = String(reader.result || "");
+              const commaIdx = res.indexOf(",");
+              const b64 = commaIdx >= 0 ? res.slice(commaIdx + 1) : res;
+              sendToExtensionPortOrWindow({
+                action: "radiumBlobDataResponse",
+                requestId,
+                blobUrl,
+                success: true,
+                dataBase64: b64,
+                mimeType: mimeType || blobObj.type || "application/octet-stream",
+                size: blobObj.size || 0
+              });
+            };
+            reader.onerror = () => {
+              if (typeof blobObj.arrayBuffer === "function") {
+                blobObj.arrayBuffer().then(buf => {
+                  const b64 = arrayBufferToBase64(buf);
+                  sendToExtensionPortOrWindow({
+                    action: "radiumBlobDataResponse",
+                    requestId,
+                    blobUrl,
+                    success: true,
+                    dataBase64: b64,
+                    mimeType: mimeType || blobObj.type || "application/octet-stream",
+                    size: blobObj.size || 0
+                  });
+                }).catch(err => {
+                  sendToExtensionPortOrWindow({ action: "radiumBlobDataResponse",
+                    requestId, blobUrl, success: false, error: String(err) });
+                });
+              } else {
+                sendToExtensionPortOrWindow({ action: "radiumBlobDataResponse",
+                  requestId, blobUrl, success: false, error: "READER_ERROR" });
+              }
+            };
+            reader.readAsDataURL(blobObj);
+            return;
+          }
+          if (typeof blobObj.arrayBuffer === "function") {
+            blobObj.arrayBuffer().then(buf => {
+              const b64 = arrayBufferToBase64(buf);
+              sendToExtensionPortOrWindow({
+                action: "radiumBlobDataResponse",
+                requestId,
+                blobUrl,
+                success: true,
+                dataBase64: b64,
+                mimeType: mimeType || blobObj.type || "application/octet-stream",
+                size: blobObj.size || 0
+              });
+            }).catch(err => {
+              sendToExtensionPortOrWindow({ action: "radiumBlobDataResponse",
+                requestId, blobUrl, success: false, error: String(err) });
+            });
+          } else {
+            sendToExtensionPortOrWindow({ action: "radiumBlobDataResponse",
+              requestId, blobUrl, success: false, error: "CANNOT_READ_BLOB" });
+          }
+        };
+
+        if (blobEntry && blobEntry.blob) {
+          processBlob(blobEntry.blob, blobEntry.mimeType);
+        } else {
+          sendToExtensionPortOrWindow({ action: "radiumBlobDataResponse",
+            requestId, blobUrl, success: false, error: "BLOB_NOT_IN_REGISTRY" });
+        }
+        return;
+      }
+      if (data.action !== "radiumDiscoverBlobSource") return;
+      try {
+        const blobUrl = data.blobUrl || "";
+        const correlationId = data.correlationId || makeCorrelationId("blob");
+        scanPerformanceResources();
+        const ytFound = scanPageForYouTubeData();
+        scanDomMediaElements();
+        const blobMeta = blobRegistry.get(blobUrl) || null;
+        sendToExtensionPortOrWindow({
+          action: "catCatchBlobDiscoveryResult",
+          blobUrl,
+          correlationId,
+          ytFound,
+          blobMeta,
+          pageUrl: win.location ? win.location.href : ""
+        });
+      } catch (_) {}
+    }
+
+    // 5. Idempotent MAIN <-> ISOLATED handshake + command listener
     if (typeof win.addEventListener === "function") {
       win.addEventListener("message", (ev) => {
-        if (!ev || !ev.data || ev.source !== win) return;
-        if (ev.data.action === "radiumBlobFallback") {
-          if (ev.data.nonce !== sessionNonce) return;
-          try {
-            const fallbackUrl = ev.data.url;
-            const fallbackName = ev.data.filename || "download";
-            if (fallbackUrl && win.document) {
-              const fb = win.document.createElement("a");
-              fb.href = fallbackUrl;
-              fb.download = fallbackName;
-              fb.__radiumBypass = true;
-              if (typeof fb.setAttribute === "function") {
-                fb.setAttribute("data-radium-bypass", "true");
+        if (!ev || !ev.data || typeof ev.data !== "object") return;
+        if (!isSameWindowOrigin(ev)) return;
+
+        // Respond to content-script-initiated handshake (eliminates document_start startup race)
+        if (ev.data.action === "radiumSessionRequest" && typeof ev.data.token === "string" && ev.data.token.length >= 16) {
+          if (handshakeCompleted) {
+            return;
+          }
+          if (!handshakeCompleted) {
+            handshakeCompleted = true;
+            if (ev.ports && ev.ports.length > 0 && ev.ports[0] && typeof ev.ports[0].postMessage === "function") {
+              privatePort = ev.ports[0];
+              if (typeof privatePort.onmessage !== "undefined" || "onmessage" in privatePort) {
+                privatePort.onmessage = (portEv) => {
+                  if (portEv && portEv.data) handleCommandMessage(portEv.data);
+                };
               }
-              (win.document.body || win.document.documentElement).appendChild(fb);
-              fb.click();
-              fb.remove();
-            }
-          } catch (_) {}
-          return;
-        }
-        if (ev.data.action === "radiumScanPageMedia") {
-          if (ev.data.nonce !== sessionNonce) return;
-          scanPerformanceResources();
-          scanPageForYouTubeData();
-          scanDomMediaElements();
-          return;
-        }
-        if (ev.data.action === "radiumGetBlobData") {
-          if (typeof ev.data.nonce !== "string" || ev.data.nonce !== sessionNonce) return;
-          const blobUrl = ev.data.blobUrl || "";
-          const requestId = ev.data.requestId || "";
-          const blobEntry = blobRegistry.get(blobUrl);
-
-          const arrayBufferToBase64 = (buffer) => {
-            const bytes = new Uint8Array(buffer);
-            const chunkSize = 32768;
-            let binary = "";
-            for (let i = 0; i < bytes.length; i += chunkSize) {
-              binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
-            }
-            return win.btoa(binary);
-          };
-
-          const processBlob = (blobObj, mimeType) => {
-            if (!blobObj) {
-              postToExtension({ action: "radiumBlobDataResponse",
-                  requestId, blobUrl, success: false, error: "INVALID_BLOB" });
-              return;
-            }
-            if (typeof win.FileReader === "function") {
-              const reader = new win.FileReader();
-              reader.onload = () => {
-                const res = String(reader.result || "");
-                const commaIdx = res.indexOf(",");
-                const b64 = commaIdx >= 0 ? res.slice(commaIdx + 1) : res;
-                postToExtension({
-                  action: "radiumBlobDataResponse",
-                  requestId,
-                  blobUrl,
-                  success: true,
-                  dataBase64: b64,
-                  mimeType: mimeType || blobObj.type || "application/octet-stream",
-                  size: blobObj.size || 0
+              if (typeof privatePort.addEventListener === "function") {
+                privatePort.addEventListener("message", (portEv) => {
+                  if (portEv && portEv.data) handleCommandMessage(portEv.data);
                 });
-              };
-              reader.onerror = () => {
-                if (typeof blobObj.arrayBuffer === "function") {
-                  blobObj.arrayBuffer().then(buf => {
-                    const b64 = arrayBufferToBase64(buf);
-                    postToExtension({
-                      action: "radiumBlobDataResponse",
-                      requestId,
-                      blobUrl,
-                      success: true,
-                      dataBase64: b64,
-                      mimeType: mimeType || blobObj.type || "application/octet-stream",
-                      size: blobObj.size || 0
-                    });
-                  }).catch(err => {
-                    postToExtension({ action: "radiumBlobDataResponse",
-                  requestId, blobUrl, success: false, error: String(err) });
-                  });
-                } else {
-                  postToExtension({ action: "radiumBlobDataResponse",
-                  requestId, blobUrl, success: false, error: "READER_ERROR" });
-                }
-              };
-              reader.readAsDataURL(blobObj);
-              return;
+              }
+              if (typeof privatePort.start === "function") {
+                try { privatePort.start(); } catch (_) {}
+              }
             }
-            if (typeof blobObj.arrayBuffer === "function") {
-              blobObj.arrayBuffer().then(buf => {
-                const b64 = arrayBufferToBase64(buf);
-                postToExtension({
-                  action: "radiumBlobDataResponse",
-                  requestId,
-                  blobUrl,
-                  success: true,
-                  dataBase64: b64,
-                  mimeType: mimeType || blobObj.type || "application/octet-stream",
-                  size: blobObj.size || 0
-                });
-              }).catch(err => {
-                postToExtension({ action: "radiumBlobDataResponse",
-                  requestId, blobUrl, success: false, error: String(err) });
-              });
-            } else {
-              postToExtension({ action: "radiumBlobDataResponse",
-                  requestId, blobUrl, success: false, error: "CANNOT_READ_BLOB" });
+            const ackPayload = { action: "radiumSessionAck", replyTo: ev.data.token, nonce: sessionNonce };
+            if (privatePort && typeof privatePort.postMessage === "function") {
+              try { privatePort.postMessage(ackPayload); } catch (_) {}
+            } else if (typeof win.postMessage === "function") {
+              try { win.postMessage(ackPayload, getPostMessageTargetOrigin(win)); } catch (_) {}
             }
-          };
-
-          if (blobEntry && blobEntry.blob) {
-            processBlob(blobEntry.blob, blobEntry.mimeType);
-          } else {
-            postToExtension({ action: "radiumBlobDataResponse",
-                  requestId, blobUrl, success: false, error: "BLOB_NOT_IN_REGISTRY" });
           }
           return;
         }
-        if (ev.data.action !== "radiumDiscoverBlobSource") return;
-        try {
-          const blobUrl = ev.data.blobUrl || "";
-          const correlationId = ev.data.correlationId || makeCorrelationId("blob");
-          scanPerformanceResources();
-          const ytFound = scanPageForYouTubeData();
-          scanDomMediaElements();
-          const blobMeta = blobRegistry.get(blobUrl) || null;
-          postToExtension({
-            action: "catCatchBlobDiscoveryResult",
-            blobUrl,
-            correlationId,
-            ytFound,
-            blobMeta,
-            pageUrl: win.location ? win.location.href : ""
-          });
-        } catch (_) {}
+
+        handleCommandMessage(ev.data);
       });
     }
 

@@ -1363,10 +1363,72 @@ function initContentScript() {
   window.__radiumAttributionLedger = attributionLedger;
 
   // 3. Relay page MAIN world messages from catch-script/catch.js to background
+  // Security hardening: idempotent CS-initiated handshake with MessageChannel private port,
+  // strict origin/source verification, URL scheme allowlisting, payload bounds, and rate limiting.
   let g_sessionNonce = "";
+  let g_catchPort = null;
+  let g_handshakeToken = "";
+  let g_msgWindowStart = 0;
+  let g_msgWindowCount = 0;
+  const MAX_MAIN_WORLD_MSG_PER_SEC = 120;
+  const MAX_BASE64_PAYLOAD_CHARS = 16 * 1024 * 1024;
+  const MAX_TEXT_FIELD_CHARS = 4 * 1024 * 1024;
+
+  const generateHandshakeToken = () => {
+    try {
+      const c = (typeof crypto !== "undefined" && crypto) ? crypto : null;
+      if (c && typeof c.getRandomValues === "function") {
+        const bytes = new Uint8Array(16);
+        c.getRandomValues(bytes);
+        return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+      }
+    } catch (_) {}
+    return "rdmhs-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 14);
+  };
+
   const getPostMessageTargetOrigin = () => {
     const origin = typeof location !== "undefined" && location ? location.origin : "";
     return (typeof origin === "string" && origin && origin !== "null") ? origin : "*";
+  };
+
+  const isSameWindowOrigin = (ev) => {
+    if (!ev || ev.source !== window) return false;
+    const locOrigin = typeof location !== "undefined" && location ? location.origin : "";
+    if (typeof locOrigin === "string" && locOrigin && locOrigin !== "null" &&
+        typeof ev.origin === "string" && ev.origin && ev.origin !== locOrigin) {
+      return false;
+    }
+    return true;
+  };
+
+  const isAllowedUrlScheme = (rawUrl, allowData = false) => {
+    if (typeof rawUrl !== "string" || !rawUrl) return false;
+    const trimmed = rawUrl.trim();
+    if (/^https?:/i.test(trimmed) || /^blob:/i.test(trimmed)) return true;
+    if (allowData && /^data:/i.test(trimmed)) return true;
+    return false;
+  };
+
+  const checkInboundRateLimit = () => {
+    const now = Date.now();
+    if (now - g_msgWindowStart >= 1000) {
+      g_msgWindowStart = now;
+      g_msgWindowCount = 0;
+    }
+    g_msgWindowCount += 1;
+    return g_msgWindowCount <= MAX_MAIN_WORLD_MSG_PER_SEC;
+  };
+
+  const postToCatchScript = (payload) => {
+    if (g_catchPort && typeof g_catchPort.postMessage === "function") {
+      try {
+        g_catchPort.postMessage(Object.assign({ nonce: g_sessionNonce }, payload));
+        return;
+      } catch (_) {}
+    }
+    try {
+      window.postMessage(Object.assign({ nonce: g_sessionNonce }, payload), getPostMessageTargetOrigin());
+    } catch (_) {}
   };
 
   g_messageListener = (ev) => {
@@ -1375,15 +1437,38 @@ function initContentScript() {
         cleanupContentScript();
         return;
       }
-      if (!ev || !ev.data) return;
-      if (ev.source !== window) return;
+      if (!ev || !ev.data || typeof ev.data !== "object") return;
+      if (!isSameWindowOrigin(ev)) return;
 
-      if (ev.data.action === "radiumSessionInit") {
-        if (!g_sessionNonce && typeof ev.data.nonce === "string" && ev.data.nonce.length >= 8) {
+      // Accept handshake ack strictly bound to our CS-generated token (prevents blind spoofing)
+      if (ev.data.action === "radiumSessionAck") {
+        if (!g_sessionNonce && g_handshakeToken && ev.data.replyTo === g_handshakeToken &&
+            typeof ev.data.nonce === "string" && ev.data.nonce.length >= 8) {
           g_sessionNonce = ev.data.nonce;
         }
         return;
       }
+
+      // Reject unauthenticated/late radiumSessionInit broadcasts when handshake is active or complete
+      if (ev.data.action === "radiumSessionInit") {
+        if (!g_sessionNonce && !g_handshakeToken && typeof ev.data.nonce === "string" && ev.data.nonce.length >= 8) {
+          g_sessionNonce = ev.data.nonce;
+        }
+        return;
+      }
+
+      if (!checkInboundRateLimit()) return;
+
+      // Bound oversized strings/arrays coming from untrusted MAIN world
+      if (typeof ev.data.dataBase64 === "string" && ev.data.dataBase64.length > MAX_BASE64_PAYLOAD_CHARS) return;
+      if (typeof ev.data.cachedManifestBody === "string" && ev.data.cachedManifestBody.length > MAX_TEXT_FIELD_CHARS) return;
+      if (typeof ev.data.extractorJson === "string" && ev.data.extractorJson.length > MAX_TEXT_FIELD_CHARS) return;
+      if (Array.isArray(ev.data.urls) && ev.data.urls.length > 128) return;
+      if (Array.isArray(ev.data.qualities) && ev.data.qualities.length > 64) return;
+      if (ev.data.action === "catCatchAddMedia" && ev.data.url && !isAllowedUrlScheme(String(ev.data.url), false)) return;
+      if (ev.data.action === "radiumAnchorClicked" && ev.data.url && !isAllowedUrlScheme(String(ev.data.url), false)) return;
+      if (ev.data.action === "catCatchAddKey" && ev.data.url && !isAllowedUrlScheme(String(ev.data.url), false)) return;
+      if (ev.data.action === "radiumSwStreamFallback" && ev.data.url && !isAllowedUrlScheme(String(ev.data.url), true)) return;
 
       if (ev.data.action === "catCatchMseBufferMatched" && ev.data.mediaSourceId && Array.isArray(ev.data.urls)) {
         for (const u of ev.data.urls) {
@@ -1606,12 +1691,11 @@ function initContentScript() {
           }, (resp) => {
             if (!resp || !resp.success) {
               safeSendRuntimeMessage({ action: "bypassNextDownload", url: ev.data.url, correlationId: ev.data.correlationId });
-              window.postMessage({
+              postToCatchScript({
                 action: "radiumBlobFallback",
-                nonce: g_sessionNonce,
                 url: ev.data.url,
                 filename: ev.data.filename
-              }, getPostMessageTargetOrigin());
+              });
             }
           });
         };
@@ -1702,6 +1786,54 @@ function initContentScript() {
   };
   window.addEventListener("message", g_messageListener, { capture: true });
 
+  // Initiate idempotent handshake with MAIN-world catch.js using a private MessageChannel
+  // when supported, plus a retryable token-bound request to eliminate document_start races.
+  const initiateCatchScriptHandshake = () => {
+    g_handshakeToken = generateHandshakeToken();
+    const sendHandshake = () => {
+      if (g_sessionNonce || g_contentScriptCleanedUp || !isExtensionContextValid()) return;
+      try {
+        if (!g_catchPort && typeof MessageChannel === "function") {
+          const channel = new MessageChannel();
+          g_catchPort = channel.port1;
+          g_catchPort.onmessage = (portEv) => {
+            if (!portEv || !portEv.data || typeof portEv.data !== "object") return;
+            if (portEv.data.action === "radiumSessionAck") {
+              if (!g_sessionNonce && portEv.data.replyTo === g_handshakeToken &&
+                  typeof portEv.data.nonce === "string" && portEv.data.nonce.length >= 8) {
+                g_sessionNonce = portEv.data.nonce;
+              }
+              return;
+            }
+            if (portEv.data.action === "radiumBlobDataResponse" && typeof window !== "undefined" &&
+                window.__radiumPendingBlobHandlers && window.__radiumPendingBlobHandlers.has(portEv.data.requestId)) {
+              const cb = window.__radiumPendingBlobHandlers.get(portEv.data.requestId);
+              cb({ source: window, origin: getPostMessageTargetOrigin(), data: portEv.data });
+            }
+          };
+          if (typeof g_catchPort.start === "function") g_catchPort.start();
+          window.postMessage(
+            { action: "radiumSessionRequest", token: g_handshakeToken },
+            getPostMessageTargetOrigin(),
+            [channel.port2]
+          );
+          return;
+        }
+        window.postMessage(
+          { action: "radiumSessionRequest", token: g_handshakeToken },
+          getPostMessageTargetOrigin()
+        );
+      } catch (_) {}
+    };
+    sendHandshake();
+    if (typeof setTimeout === "function") {
+      [50, 200, 750].forEach((delayMs) => {
+        setTimeout(sendHandshake, delayMs);
+      });
+    }
+  };
+  initiateCatchScriptHandshake();
+
   // 3b. Handle background probePageMedia & extractPageLinks RPC
   if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage) {
     chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
@@ -1722,10 +1854,11 @@ function initContentScript() {
             resolved = true;
             if (timerId !== null) clearTimeout(timerId);
             window.removeEventListener("message", handler, true);
+            if (window.__radiumPendingBlobHandlers) window.__radiumPendingBlobHandlers.delete(requestId);
             sendResponse(resp);
           };
           const handler = (ev) => {
-            if (!ev || !ev.data || ev.source !== window) return;
+            if (!ev || !ev.data || !isSameWindowOrigin(ev)) return;
             if (ev.data.action !== "radiumBlobDataResponse" || ev.data.requestId !== requestId) return;
             if (!g_sessionNonce || ev.data.nonce !== g_sessionNonce) return;
             if (resolved) return;
@@ -1735,6 +1868,7 @@ function initContentScript() {
             }
             lastFailure = ev.data;
             window.removeEventListener("message", handler, true);
+            if (window.__radiumPendingBlobHandlers) window.__radiumPendingBlobHandlers.delete(requestId);
             // Non-top frames must not send a negative response because another frame
             // (e.g. a sandboxed about:srcdoc iframe owning blob:null/...) may own the blob.
             // The top frame defers its negative response until the timeout window expires.
@@ -1743,12 +1877,15 @@ function initContentScript() {
               if (timerId !== null) clearTimeout(timerId);
             }
           };
+          if (!window.__radiumPendingBlobHandlers) window.__radiumPendingBlobHandlers = new Map();
+          window.__radiumPendingBlobHandlers.set(requestId, handler);
           window.addEventListener("message", handler, true);
-          window.postMessage({ action: "radiumGetBlobData", nonce: g_sessionNonce, blobUrl, requestId }, getPostMessageTargetOrigin());
+          postToCatchScript({ action: "radiumGetBlobData", blobUrl, requestId });
           timerId = setTimeout(() => {
             if (!resolved) {
               resolved = true;
               window.removeEventListener("message", handler, true);
+              if (window.__radiumPendingBlobHandlers) window.__radiumPendingBlobHandlers.delete(requestId);
               if (window === window.top) {
                 sendResponse(lastFailure || { success: false, error: "TIMEOUT" });
               }
@@ -1781,8 +1918,8 @@ function initContentScript() {
 
       if (request && (request.action === "probePageMedia" || request.action === "radiumProbePageMedia")) {
         try {
-          window.postMessage({ action: "radiumScanPageMedia", nonce: g_sessionNonce }, getPostMessageTargetOrigin());
-          window.postMessage({ action: "radiumScanPageMedia", nonce: g_sessionNonce }, getPostMessageTargetOrigin());
+          postToCatchScript({ action: "radiumScanPageMedia" });
+          postToCatchScript({ action: "radiumScanPageMedia" });
           sendResponse({ success: true });
         } catch (e) {
           sendResponse({ success: false, error: e.message });

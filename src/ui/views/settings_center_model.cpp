@@ -351,6 +351,39 @@ Result<void> DesktopView::SetDraftSettingByKey(std::string_view key, std::string
         m_draft_settings.torrent_sequential_default = parse_bool(value_str);
     } else if (key == "torrent_ip_blocklist_path") {
         m_draft_settings.torrent_ip_blocklist_path = std::string(value_str);
+    } else if (key == "torrent_listen_port") {
+        uint64_t v = 0;
+        if (parse_u64(value_str, v)) {
+            m_draft_settings.torrent_listen_port = static_cast<uint16_t>(std::min<uint64_t>(v, 65535));
+        }
+    } else if (key == "torrent_max_peers") {
+        uint64_t v = 0;
+        if (parse_u64(value_str, v)) {
+            m_draft_settings.torrent_max_peers = static_cast<uint32_t>(std::clamp<uint64_t>(v, 8, 1000));
+        }
+    } else if (key == "torrent_global_upload_limit_bps") {
+        uint64_t v = 0;
+        if (parse_u64(value_str, v)) {
+            m_draft_settings.torrent_global_upload_limit_bps = v;
+        }
+    } else if (key == "torrent_proxy_type") {
+        if (value_str != "none" && value_str != "socks5" && value_str != "http") {
+            return Result<void>::Err("ERR_SETTINGS_PROXY_TYPE", "Torrent proxy type must be none, socks5, or http.");
+        }
+        m_draft_settings.torrent_proxy_type = std::string(value_str);
+    } else if (key == "torrent_proxy_hostname") {
+        m_draft_settings.torrent_proxy_hostname = std::string(value_str);
+    } else if (key == "torrent_proxy_port") {
+        uint64_t v = 0;
+        if (parse_u64(value_str, v)) {
+            m_draft_settings.torrent_proxy_port = static_cast<uint16_t>(std::min<uint64_t>(v, 65535));
+        }
+    } else if (key == "torrent_proxy_username") {
+        m_draft_settings.torrent_proxy_username = std::string(value_str);
+    } else if (key == "torrent_outgoing_interface") {
+        m_draft_settings.torrent_outgoing_interface = std::string(value_str);
+    } else if (key == "torrent_anonymous_mode") {
+        m_draft_settings.torrent_anonymous_mode = parse_bool(value_str);
     } else if (key == "sponsorblock_mode") {
         if (value_str != "off" && value_str != "mark" && value_str != "skip") {
             return Result<void>::Err("ERR_SETTINGS_SPONSORBLOCK", "SponsorBlock mode must be off, mark, or skip.");
@@ -928,10 +961,66 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
     add_item(
         "torrent_ip_blocklist_path", SettingsCategory::kBrowserIntegration, "BitTorrent Policy",
         "IP Blocklist File Path",
-        "Path to PeerGuardian P2P or eMule .dat IP blocklist loaded into the BitTorrent session.",
+        "Path to PeerGuardian P2P, eMule .dat, or CIDR IP blocklist loaded into the BitTorrent session.",
         SettingControlType::kFolderSelector,
         s.torrent_ip_blocklist_path, "",
         false, s.torrent_ip_blocklist_path != saved.torrent_ip_blocklist_path);
+    add_item(
+        "torrent_listen_port", SettingsCategory::kBrowserIntegration, "BitTorrent Networking",
+        "Listen Port (0 = Random)",
+        "TCP/uTP port for incoming BitTorrent connections. Set to 0 to let the OS assign a random port.",
+        SettingControlType::kNumericStepper,
+        s.torrent_listen_port == 0 ? "Random (0)" : std::to_string(s.torrent_listen_port), "6881",
+        false, s.torrent_listen_port != saved.torrent_listen_port);
+    add_item(
+        "torrent_max_peers", SettingsCategory::kBrowserIntegration, "BitTorrent Networking",
+        "Max Peers per Torrent",
+        "Maximum concurrent peer connections allowed per active torrent (8 - 1000).",
+        SettingControlType::kNumericStepper,
+        std::to_string(s.torrent_max_peers), "64",
+        false, s.torrent_max_peers != saved.torrent_max_peers);
+    add_item(
+        "torrent_global_upload_limit_bps", SettingsCategory::kBrowserIntegration, "BitTorrent Networking",
+        "Global Upload Limit (B/s)",
+        "Global BitTorrent upload rate limit in bytes/sec (0 = unlimited).",
+        SettingControlType::kNumericStepper,
+        s.torrent_global_upload_limit_bps == 0 ? "Unlimited" : std::to_string(s.torrent_global_upload_limit_bps), "Unlimited",
+        false, s.torrent_global_upload_limit_bps != saved.torrent_global_upload_limit_bps);
+    add_item(
+        "torrent_proxy_type", SettingsCategory::kBrowserIntegration, "BitTorrent Networking",
+        "Torrent Proxy Type",
+        "Route BitTorrent peer and tracker traffic through a SOCKS5 or HTTP proxy (none, socks5, http).",
+        SettingControlType::kDropdown,
+        s.torrent_proxy_type, "none",
+        false, s.torrent_proxy_type != saved.torrent_proxy_type);
+    add_item(
+        "torrent_proxy_hostname", SettingsCategory::kBrowserIntegration, "BitTorrent Networking",
+        "Torrent Proxy Host",
+        "Hostname or IP address of the BitTorrent proxy server.",
+        SettingControlType::kFolderSelector,
+        s.torrent_proxy_hostname, "",
+        false, s.torrent_proxy_hostname != saved.torrent_proxy_hostname);
+    add_item(
+        "torrent_proxy_port", SettingsCategory::kBrowserIntegration, "BitTorrent Networking",
+        "Torrent Proxy Port",
+        "Port number of the BitTorrent proxy server.",
+        SettingControlType::kNumericStepper,
+        std::to_string(s.torrent_proxy_port), "1080",
+        false, s.torrent_proxy_port != saved.torrent_proxy_port);
+    add_item(
+        "torrent_outgoing_interface", SettingsCategory::kBrowserIntegration, "BitTorrent Networking",
+        "Network Interface Binding",
+        "Optional VPN/network interface IP or name to bind BitTorrent traffic to (blank = all).",
+        SettingControlType::kFolderSelector,
+        s.torrent_outgoing_interface, "",
+        false, s.torrent_outgoing_interface != saved.torrent_outgoing_interface);
+    add_item(
+        "torrent_anonymous_mode", SettingsCategory::kBrowserIntegration, "BitTorrent Networking",
+        "Anonymous Mode (when proxied)",
+        "Suppress client version/identifying headers and restrict direct connections when using a proxy.",
+        SettingControlType::kToggleSwitch,
+        s.torrent_anonymous_mode ? "Enabled" : "Disabled", "Disabled",
+        s.torrent_anonymous_mode, s.torrent_anonymous_mode != saved.torrent_anonymous_mode);
     add_item(
         "sponsorblock_mode", SettingsCategory::kBrowserIntegration, "Video & Streams",
         "SponsorBlock Segments",

@@ -344,7 +344,7 @@ MegaResult<json::Value> MegaApiClient::Request(
         json::Value parsed;
         try {
             parsed = json::Parse(resp_str);
-        } catch (...) {
+        } catch (const std::exception&) {
             return MegaResult<json::Value>::Err("ERR_MEGA_INVALID_RESPONSE", "MEGA API returned invalid JSON");
         }
 

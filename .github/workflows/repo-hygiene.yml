@@ -59,6 +59,9 @@ jobs:
       - name: Verify extension bundle is up to date
         run: node extension/scripts/build.mjs --check
 
+      - name: Report C++ function-length guardrail status
+        run: python3 scripts/check_function_lengths.py --report-only
+
       - name: Verify docs/INDEX.md links resolve
         run: |
           python3 - <<'EOF'

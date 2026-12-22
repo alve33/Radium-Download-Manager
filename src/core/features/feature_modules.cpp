@@ -366,7 +366,8 @@ std::optional<DebridAccountStatus> DebridAccountStatus::FromJson(const std::stri
     json::Value v;
     try {
         v = json::Parse(json_str);
-    } catch (...) {
+    } catch (const std::exception& ex) {
+        RADIUM_LOG_WARN("Features", std::string("Failed to parse debrid account status JSON: ") + ex.what());
         return std::nullopt;
     }
     if (!v.is_object()) return std::nullopt;
@@ -389,7 +390,8 @@ DebridAccountStatus ParseDebridAccountStatus(int provider_kind, const std::strin
     json::Value root;
     try {
         root = json::Parse(json_body);
-    } catch (...) {
+    } catch (const std::exception& ex) {
+        RADIUM_LOG_WARN("Features", std::string("Failed to parse debrid quota JSON: ") + ex.what());
         st.quota_remaining_text = "unparsed response";
         return st;
     }

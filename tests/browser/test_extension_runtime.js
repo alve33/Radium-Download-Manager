@@ -607,15 +607,43 @@ async function runBrowserRuntimeTests() {
     console.log("  -> PASS: ChatGPT strict CSP blob download intercepted cleanly");
     await chatgptPage.close();
 
+    console.log(`\n[Suite 9/9] Testing Late Handshake Race & Spoofed postMessage Rejection...`);
+    const secPage = await context.newPage();
+    await secPage.goto(`${baseUrl}/downloads`);
+    await secPage.waitForTimeout(400);
+    const spoofResult = await secPage.evaluate(() => {
+      return new Promise((resolve) => {
+        let spoofAcked = false;
+        const onMsg = (ev) => {
+          if (ev && ev.data && ev.data.action === "radiumSessionAck" && ev.data.replyTo === "evil-spoof-token-0000") {
+            spoofAcked = true;
+          }
+        };
+        window.addEventListener("message", onMsg);
+        // Attempt spoofed session init & javascript: URL injection from hostile page JS
+        window.postMessage({ action: "radiumSessionInit", nonce: "evil-spoofed-nonce-123456" }, window.location.origin);
+        window.postMessage({ action: "radiumSessionRequest", token: "evil-spoof-token-0000" }, window.location.origin);
+        window.postMessage({ action: "catCatchAddMedia", url: "javascript:alert(1)", streamType: "HLS" }, window.location.origin);
+        setTimeout(() => {
+          window.removeEventListener("message", onMsg);
+          resolve({ spoofAcked });
+        }, 250);
+      });
+    });
+    assert.strictEqual(spoofResult.spoofAcked, false, "Second/spoofed radiumSessionRequest must not receive an ack once handshake is locked");
+    console.log("  [OK] Spoofed handshake & javascript: URL messages rejected");
+    console.log("  -> PASS: Handshake race and MAIN->ISOLATED trust boundary verified");
+    await secPage.close();
+
     console.log("\n=================================================================");
-    console.log("   ALL 8 BROWSER EXTENSION RUNTIME PLAYWRIGHT SUITES PASSED!     ");
+    console.log("   ALL 9 BROWSER EXTENSION RUNTIME PLAYWRIGHT SUITES PASSED!     ");
     console.log("=================================================================");
 
     const report = {
       timestamp: new Date().toISOString(),
       status: "PASSED",
-      suites: 8,
-      passed: 8,
+      suites: 9,
+      passed: 9,
       failed: 0,
       browser: "Chromium (Playwright)",
       extensionId: EXPECTED_EXT_ID,

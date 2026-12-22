@@ -3,6 +3,36 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+namespace radium::ui {
+
+template <typename T>
+inline bool PostOwnedPayload(HWND hwnd, UINT msg, std::unique_ptr<T> payload, WPARAM wParam = 0) {
+    if (!hwnd || !IsWindow(hwnd) || !payload) {
+        return false;
+    }
+    T* raw = payload.get();
+    if (!PostMessageW(hwnd, msg, wParam, reinterpret_cast<LPARAM>(raw))) {
+        return false;
+    }
+    (void)payload.release();
+    return true;
+}
+
+template <typename T>
+inline std::unique_ptr<T> TakeOwnedPayload(LPARAM lParam) {
+    return std::unique_ptr<T>(reinterpret_cast<T*>(lParam));
+}
+
+} // namespace radium::ui
+#endif
 
 #ifndef WM_APP
 #define WM_APP 0x8000

@@ -245,6 +245,7 @@ Result<TorrentInfo> TorrentParser::ParseTorrentBuffer(std::string_view data) {
         info_dict.contains("meta version") && info_dict["meta version"].is_int() &&
         info_dict["meta version"].as_int() == 2 &&
         info_dict.contains("file tree") && info_dict["file tree"].is_dict();
+    info.is_v2_only = is_v2_only;
 
     // Pieces
     if (info_dict.contains("pieces") && info_dict["pieces"].is_string()) {
@@ -397,6 +398,7 @@ Result<TorrentInfo> TorrentParser::ParseInfoDictionary(
         info_dict.contains("meta version") && info_dict["meta version"].is_int() &&
         info_dict["meta version"].as_int() == 2 &&
         info_dict.contains("file tree") && info_dict["file tree"].is_dict();
+    info.is_v2_only = is_v2_only;
 
     if (info_dict.contains("pieces") && info_dict["pieces"].is_string()) {
         const std::string& p_str = info_dict["pieces"].as_string();

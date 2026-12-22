@@ -163,6 +163,7 @@ constexpr int IDM_CTX_COPY_FILE_DROP      = 3070;
 constexpr int IDM_CTX_LOAD_THEME_JSON     = 3071;
 constexpr int IDM_CTX_FIRST_RUN_WIZARD    = 3072;
 constexpr int IDM_CTX_REPORT_BUG_DIAG     = 3073;
+constexpr int IDM_CTX_TORRENT_ADD_WEBSEED = 3074;
 constexpr int IDHOT_SHOW_RADIUM           = 9001;
 
 struct Win32WindowContext {

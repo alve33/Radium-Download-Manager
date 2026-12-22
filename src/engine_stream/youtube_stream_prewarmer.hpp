@@ -656,6 +656,7 @@ private:
                              ": resolved " + std::to_string(n_qualities) +
                              " qualities (best=" + best_res + ")");
         } catch (...) {
+            RADIUM_LOG_ERROR("Prewarmer", "Unknown exception in background stream pre-warm for vid=" + vid);
             std::lock_guard<std::mutex> lock(m_mutex);
             m_cache[vid].is_fetching = false;
             m_cv.notify_all();

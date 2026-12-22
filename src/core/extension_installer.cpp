@@ -306,9 +306,6 @@ bool ExtensionInstaller::ValidateExtensionDirectory(
     } catch (const std::exception& ex) {
         if (out_error) *out_error = std::string("Invalid manifest JSON: ") + ex.what();
         return false;
-    } catch (...) {
-        if (out_error) *out_error = "Invalid manifest JSON.";
-        return false;
     }
 }
 
@@ -705,7 +702,8 @@ NativeMessagingStatus ExtensionInstaller::VerifyOrRepairNativeMessaging(
                 return j.contains("allowed_extensions") && j["allowed_extensions"].is_array();
             }
             return j.contains("allowed_origins") && j["allowed_origins"].is_array();
-        } catch (...) {
+        } catch (const std::exception& ex) {
+            RADIUM_LOG_WARN("ExtensionInstaller", std::string("Failed to validate native host manifest JSON: ") + ex.what());
             return false;
         }
     };

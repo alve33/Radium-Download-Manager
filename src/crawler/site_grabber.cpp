@@ -434,7 +434,8 @@ std::vector<std::string> SiteGrabber::ExpandBatchUrlTemplate(std::string_view tm
         if (colon != std::string::npos) {
             try {
                 step = std::stoi(trim(spec.substr(colon + 1)));
-            } catch (...) {
+            } catch (const std::exception& ex) {
+                RADIUM_LOG_WARN("SiteGrabber", std::string("Invalid sequence step value: ") + ex.what());
                 return std::nullopt;
             }
             if (step < 1) return std::nullopt;
@@ -455,7 +456,8 @@ std::vector<std::string> SiteGrabber::ExpandBatchUrlTemplate(std::string_view tm
             try {
                 s_val = std::stoll(start);
                 e_val = std::stoll(end);
-            } catch (...) {
+            } catch (const std::exception& ex) {
+                RADIUM_LOG_WARN("SiteGrabber", std::string("Invalid sequence range bounds: ") + ex.what());
                 return std::nullopt;
             }
             if (s_val > e_val) return std::nullopt;

@@ -149,7 +149,7 @@ private:
         if (end == std::string::npos) end = json.size();
         try {
             return std::stoi(std::string(json.substr(p, end - p)));
-        } catch (...) {
+        } catch (const std::exception&) {
             return std::nullopt;
         }
     }
@@ -166,7 +166,7 @@ private:
         if (end == std::string::npos) end = json.size();
         try {
             return std::stoll(std::string(json.substr(p, end - p)));
-        } catch (...) {
+        } catch (const std::exception&) {
             return std::nullopt;
         }
     }
@@ -257,6 +257,16 @@ public:
         obj["torrentMaxSeedMinutes"] = static_cast<int64_t>(settings.torrent_max_seed_minutes);
         obj["torrentSequentialDefault"] = settings.torrent_sequential_default;
         obj["torrentIpBlocklistPath"] = settings.torrent_ip_blocklist_path;
+        obj["torrentListenPort"] = static_cast<int64_t>(settings.torrent_listen_port);
+        obj["torrentMaxPeers"] = static_cast<int64_t>(settings.torrent_max_peers);
+        obj["torrentGlobalUploadLimitBps"] = static_cast<int64_t>(settings.torrent_global_upload_limit_bps);
+        obj["torrentProxyType"] = settings.torrent_proxy_type;
+        obj["torrentProxyHostname"] = settings.torrent_proxy_hostname;
+        obj["torrentProxyPort"] = static_cast<int64_t>(settings.torrent_proxy_port);
+        obj["torrentProxyUsername"] = settings.torrent_proxy_username;
+        obj["torrentProxyPasswordEncrypted"] = settings.torrent_proxy_password_encrypted;
+        obj["torrentOutgoingInterface"] = settings.torrent_outgoing_interface;
+        obj["torrentAnonymousMode"] = settings.torrent_anonymous_mode;
         obj["sponsorblockMode"] = settings.sponsorblock_mode;
         obj["singleUseUrlAutoDetect"] = settings.single_use_url_auto_detect;
         obj["tailRaceEnabled"] = settings.tail_race_enabled;

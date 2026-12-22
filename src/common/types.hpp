@@ -233,9 +233,14 @@ struct TaskModel {
     std::vector<Segment> segments;
     std::vector<std::string> torrent_file_paths;
     std::vector<uint8_t> torrent_file_selection;
+    std::vector<uint8_t> torrent_file_priorities;
     std::string torrent_fastresume_bitfield;
     int64_t torrent_fastresume_mtime{0};
     uint64_t torrent_fastresume_filesize{0};
+    bool torrent_sequential{false};
+    bool torrent_first_last_priority{false};
+    bool torrent_skip_hash_check{false};
+    int torrent_content_layout{0}; // 0=Original, 1=Create subfolder, 2=Don't create subfolder
 };
 
 struct QueueConfig {
@@ -330,6 +335,16 @@ struct AppSettings {
     uint32_t torrent_max_seed_minutes{0};    // 0 = unlimited
     bool torrent_sequential_default{false};
     std::string torrent_ip_blocklist_path;
+    uint16_t torrent_listen_port{6881};      // 0 = random/OS-assigned port
+    uint32_t torrent_max_peers{64};
+    uint64_t torrent_global_upload_limit_bps{0};
+    std::string torrent_proxy_type{"none"};  // "none", "socks5", "http"
+    std::string torrent_proxy_hostname;
+    uint16_t torrent_proxy_port{1080};
+    std::string torrent_proxy_username;
+    std::string torrent_proxy_password_encrypted;
+    std::string torrent_outgoing_interface;
+    bool torrent_anonymous_mode{false};
     std::string sponsorblock_mode{"off"};    // "off", "mark", "skip"
     bool single_use_url_auto_detect{true};
     bool tail_race_enabled{true};
@@ -397,6 +412,16 @@ struct AppSettings {
                torrent_max_seed_minutes == other.torrent_max_seed_minutes &&
                torrent_sequential_default == other.torrent_sequential_default &&
                torrent_ip_blocklist_path == other.torrent_ip_blocklist_path &&
+               torrent_listen_port == other.torrent_listen_port &&
+               torrent_max_peers == other.torrent_max_peers &&
+               torrent_global_upload_limit_bps == other.torrent_global_upload_limit_bps &&
+               torrent_proxy_type == other.torrent_proxy_type &&
+               torrent_proxy_hostname == other.torrent_proxy_hostname &&
+               torrent_proxy_port == other.torrent_proxy_port &&
+               torrent_proxy_username == other.torrent_proxy_username &&
+               torrent_proxy_password_encrypted == other.torrent_proxy_password_encrypted &&
+               torrent_outgoing_interface == other.torrent_outgoing_interface &&
+               torrent_anonymous_mode == other.torrent_anonymous_mode &&
                sponsorblock_mode == other.sponsorblock_mode &&
                single_use_url_auto_detect == other.single_use_url_auto_detect &&
                tail_race_enabled == other.tail_race_enabled &&

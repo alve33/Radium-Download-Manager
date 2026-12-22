@@ -870,7 +870,8 @@ Result<ExtractionMetadata> VideoExtractionManager::ParseBilibiliPlayInfoJson(
     json::Value root;
     try {
         root = json::Parse(json_payload);
-    } catch (...) {
+    } catch (const std::exception& ex) {
+        RADIUM_LOG_WARN("VideoExtractor", std::string("Failed to parse Bilibili playinfo JSON: ") + ex.what());
         return Result<ExtractionMetadata>::Err(
             "ERR_EXTRACTOR_PARSE_FAILURE",
             "Could not locate valid Bilibili playinfo JSON in response.");
@@ -1383,7 +1384,8 @@ Result<ExtractionMetadata> VideoExtractionManager::ParseYtDlpJson(
     json::Value j;
     try {
         j = json::Parse(clean_json);
-    } catch (...) {
+    } catch (const std::exception& ex) {
+        RADIUM_LOG_WARN("VideoExtractor", std::string("Failed to parse extractor JSON metadata: ") + ex.what());
         return Result<ExtractionMetadata>::Err(
             "ERR_EXTRACTOR_PARSE_FAILURE",
             "Failed to parse extractor JSON metadata.");

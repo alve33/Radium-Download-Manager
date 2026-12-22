@@ -3,6 +3,7 @@
 #include "brisk_engine/http_client.hpp"
 #include "brisk_engine/site_handlers.hpp"
 #include "common/json_mini.hpp"
+#include "common/logger.hpp"
 #include "common/path_sanitizer.hpp"
 
 #include <algorithm>
@@ -740,7 +741,8 @@ Result<Ed2kLinkInfo> SpecializedUrlPacks::ParseEd2kLink(const std::string& ed2k_
     info.file_name = PathSanitizer::SanitizeFileName(PathSanitizer::UrlDecode(m[1].str()));
     try {
         info.file_size = std::stoull(m[2].str());
-    } catch (...) {
+    } catch (const std::exception& ex) {
+        RADIUM_LOG_WARN("SpecializedPacks", std::string("Invalid eD2k file size: ") + ex.what());
         return Result<Ed2kLinkInfo>::Err("ERR_ED2K_SIZE", "Invalid eD2k file size");
     }
     info.md4_hash = ToLowerStr(m[3].str());

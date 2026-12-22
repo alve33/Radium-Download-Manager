@@ -7,7 +7,11 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 #include "brisk_engine/http_download_engine.hpp"
 #include "common/types.hpp"
@@ -72,6 +76,17 @@ using TorrentProgressCallback = std::function<void(const TorrentProgress&)>;
 // The callback may update TorrentInfo::files[].selected and can reject the task.
 using TorrentMetadataSelectionCallback = std::function<Result<void>(TorrentInfo&)>;
 
+struct TorrentSessionSettings {
+    uint16_t listen_port{6881};      // 0 = random/OS-assigned port
+    std::string proxy_type{"none"};  // "none", "socks5", "http"
+    std::string proxy_hostname;
+    uint16_t proxy_port{1080};
+    std::string proxy_username;
+    std::string proxy_password;      // Plaintext in-memory only (decrypted from DPAPI)
+    std::string outgoing_interface;
+    bool anonymous_mode{false};
+};
+
 class TorrentEngine {
 public:
     TorrentEngine() = default;
@@ -86,7 +101,7 @@ public:
         TorrentProgressCallback on_progress,
         std::shared_ptr<brisk::TokenBucketLimiter> global_limiter = nullptr,
         std::atomic<uint64_t>* global_speed_limit_bps = nullptr,
-        uint32_t max_peers = 32,
+        uint32_t max_peers = 64,
         bool seed_after_completion = false,
         double max_seed_ratio = 1.0,
         uint32_t max_seed_time_sec = 0,
@@ -94,7 +109,10 @@ public:
         bool sequential_download = false,
         std::atomic<int>* task_priority = nullptr,
         std::atomic<uint64_t>* priority_speed_limit_bps = nullptr,
-        int magnet_metadata_timeout_sec = 0);
+        int magnet_metadata_timeout_sec = 0,
+        bool skip_hash_check = false,
+        bool first_last_piece_priority = false,
+        int content_layout = 0);
 
     // Swarm inspection and dynamic control
     static Result<void> AddTrackersToTask(const std::string& task_id, const std::vector<std::string>& new_trackers);
@@ -108,11 +126,12 @@ public:
         int download_limit_bps);
     static Result<void> SetFirstLastPiecePriority(const std::string& task_id, bool high_priority);
     static void SetGlobalUploadLimitBps(int64_t bps);
+    static void ApplySessionSettings(const TorrentSessionSettings& settings);
     static void RefreshIpFilter();
     static void Shutdown();
 };
 
-// IP Blocklist (PeerGuardian P2P & eMule .dat)
+// IP Blocklist (PeerGuardian P2P, eMule .dat, and CIDR)
 class TorrentIpBlocklist {
 public:
     static TorrentIpBlocklist& Global();
@@ -151,6 +170,14 @@ public:
         const std::string& include_words,
         const std::string& exclude_words,
         const std::string& episode_filter);
+    static std::unordered_set<std::string> LoadSeenGuids(const std::filesystem::path& path);
+    static bool SaveSeenGuids(const std::filesystem::path& path, const std::unordered_set<std::string>& seen);
+    static std::vector<RssTorrentArticle> FilterNewArticles(
+        const std::vector<RssTorrentArticle>& articles,
+        const std::string& include_words,
+        const std::string& exclude_words,
+        const std::string& episode_filter,
+        std::unordered_set<std::string>& seen_guids);
 };
 
 } // namespace radium::torrent

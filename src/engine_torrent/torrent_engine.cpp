@@ -259,7 +259,7 @@ public:
             lt::settings_pack& sp = params.settings;
             sp.set_str(lt::settings_pack::user_agent,
                        std::string("Radium/") + RADIUM_VERSION_STRING + " libtorrent/" + LIBTORRENT_VERSION);
-            sp.set_str(lt::settings_pack::listen_interfaces, "0.0.0.0:6881,[::]:6881");
+            PopulateNetworkSettingsPack(sp, m_net_settings);
             sp.set_str(lt::settings_pack::dht_bootstrap_nodes,
                        "router.bittorrent.com:6881,router.utorrent.com:6881,dht.transmissionbt.com:6881,dht.libtorrent.org:25401");
             sp.set_bool(lt::settings_pack::enable_dht, true);
@@ -360,24 +360,32 @@ public:
     };
 
     std::vector<PendingTorrentAlert> DrainAlertsFor(const lt::torrent_handle& target) {
+        static constexpr size_t kMaxPendingAlertsPerHandle = 256;
+        auto push_bounded = [&](uint32_t id, PendingTorrentAlert item) {
+            auto& q = m_alert_inboxes[id];
+            if (q.size() >= kMaxPendingAlertsPerHandle) {
+                q.erase(q.begin());
+            }
+            q.push_back(std::move(item));
+        };
         std::lock_guard<std::mutex> alk(m_alert_mu);
         if (m_session) {
             std::vector<lt::alert*> alerts;
             m_session->pop_alerts(&alerts);
             for (lt::alert* a : alerts) {
                 if (auto* te = lt::alert_cast<lt::tracker_error_alert>(a)) {
-                    m_alert_inboxes[te->handle.id()].push_back(
+                    push_bounded(te->handle.id(),
                         PendingTorrentAlert{PendingTorrentAlert::Kind::kTrackerError, te->error.message(), {}});
                 } else if (auto* se = lt::alert_cast<lt::torrent_error_alert>(a)) {
-                    m_alert_inboxes[se->handle.id()].push_back(
+                    push_bounded(se->handle.id(),
                         PendingTorrentAlert{PendingTorrentAlert::Kind::kTorrentError, se->error.message(), {}});
                 } else if (auto* rd = lt::alert_cast<lt::save_resume_data_alert>(a)) {
                     PendingTorrentAlert item;
                     item.kind = PendingTorrentAlert::Kind::kResumeSaved;
                     item.resume_buf = lt::write_resume_data_buf(rd->params);
-                    m_alert_inboxes[rd->handle.id()].push_back(std::move(item));
+                    push_bounded(rd->handle.id(), std::move(item));
                 } else if (auto* rf = lt::alert_cast<lt::save_resume_data_failed_alert>(a)) {
-                    m_alert_inboxes[rf->handle.id()].push_back(
+                    push_bounded(rf->handle.id(),
                         PendingTorrentAlert{PendingTorrentAlert::Kind::kResumeFailed, rf->error.message(), {}});
                 }
             }
@@ -389,6 +397,37 @@ public:
             m_alert_inboxes.erase(it);
         }
         return out;
+    }
+
+    struct TaskLimitOverrides {
+        int max_connections{0};   // 0 = not overridden (use default/priority)
+        int upload_limit{-1};     // -1 = not overridden
+        int download_limit{-1};   // -1 = not overridden
+    };
+
+    lt::torrent_handle SetTaskLimitOverrides(
+        const std::string& task_id,
+        int max_connections,
+        int upload_limit_bps,
+        int download_limit_bps) {
+        std::lock_guard<std::mutex> lk(m_reg_mu);
+        auto it = m_handles.find(task_id);
+        if (it == m_handles.end()) return lt::torrent_handle{};
+        it->second.max_connections_override = max_connections > 0 ? max_connections : 0;
+        it->second.upload_limit_override = upload_limit_bps > 0 ? upload_limit_bps : -1;
+        it->second.download_limit_override = download_limit_bps > 0 ? download_limit_bps : -1;
+        return it->second.handle;
+    }
+
+    TaskLimitOverrides GetTaskLimitOverrides(const std::string& task_id) const {
+        std::lock_guard<std::mutex> lk(m_reg_mu);
+        auto it = m_handles.find(task_id);
+        if (it == m_handles.end()) return {};
+        return TaskLimitOverrides{
+            it->second.max_connections_override,
+            it->second.upload_limit_override,
+            it->second.download_limit_override
+        };
     }
 
     lt::torrent_handle FindHandle(const std::string& task_id) {
@@ -405,6 +444,24 @@ public:
             }
         }
         return std::nullopt;
+    }
+
+    void ApplyNetworkSettings(const TorrentSessionSettings& settings) {
+        std::lock_guard<std::mutex> lk(m_init_mu);
+        m_net_settings = settings;
+        if (!m_session) return;
+        lt::settings_pack sp;
+        PopulateNetworkSettingsPack(sp, m_net_settings);
+        m_session->apply_settings(std::move(sp));
+    }
+
+    void ApplyGlobalUploadLimit(int ul_bps) {
+        std::lock_guard<std::mutex> lk(m_init_mu);
+        if (!m_session) return;
+        m_last_global_ul = ul_bps;
+        lt::settings_pack sp;
+        sp.set_int(lt::settings_pack::upload_rate_limit, ul_bps > 0 ? ul_bps : 0);
+        m_session->apply_settings(std::move(sp));
     }
 
     void SetGlobalRateLimits(int dl_bps, int ul_bps) {
@@ -479,6 +536,9 @@ private:
     struct ActiveHandleEntry {
         lt::torrent_handle handle;
         std::filesystem::path resume_path;
+        int max_connections_override{0};
+        int upload_limit_override{-1};
+        int download_limit_override{-1};
     };
 
     LibtorrentSessionManager() = default;
@@ -487,11 +547,53 @@ private:
     }
 
     std::mutex m_init_mu;
-    std::mutex m_reg_mu;
+    mutable std::mutex m_reg_mu;
     std::mutex m_alert_mu;
     std::unique_ptr<lt::session> m_session;
     std::map<std::string, ActiveHandleEntry> m_handles;
     std::map<uint32_t, std::vector<PendingTorrentAlert>> m_alert_inboxes;
+    static void PopulateNetworkSettingsPack(lt::settings_pack& sp, const TorrentSessionSettings& s) {
+        const std::string port_str = std::to_string(s.listen_port);
+        if (!s.outgoing_interface.empty()) {
+            sp.set_str(lt::settings_pack::outgoing_interfaces, s.outgoing_interface);
+            sp.set_str(lt::settings_pack::listen_interfaces, s.outgoing_interface + ":" + port_str);
+        } else {
+            sp.set_str(lt::settings_pack::listen_interfaces, "0.0.0.0:" + port_str + ",[::]:" + port_str);
+        }
+        std::string ptype = s.proxy_type;
+        for (char& c : ptype) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const bool has_host = !s.proxy_hostname.empty();
+        bool proxy_active = false;
+        if (has_host && ptype == "socks5") {
+            sp.set_int(lt::settings_pack::proxy_type,
+                       s.proxy_username.empty() ? lt::settings_pack::socks5 : lt::settings_pack::socks5_pw);
+            proxy_active = true;
+        } else if (has_host && ptype == "http") {
+            sp.set_int(lt::settings_pack::proxy_type,
+                       s.proxy_username.empty() ? lt::settings_pack::http : lt::settings_pack::http_pw);
+            proxy_active = true;
+        } else {
+            sp.set_int(lt::settings_pack::proxy_type, lt::settings_pack::none);
+        }
+        if (proxy_active) {
+            sp.set_str(lt::settings_pack::proxy_hostname, s.proxy_hostname);
+            sp.set_int(lt::settings_pack::proxy_port, static_cast<int>(s.proxy_port > 0 ? s.proxy_port : 1080));
+            sp.set_str(lt::settings_pack::proxy_username, s.proxy_username);
+            sp.set_str(lt::settings_pack::proxy_password, s.proxy_password);
+            sp.set_bool(lt::settings_pack::proxy_peer_connections, true);
+            sp.set_bool(lt::settings_pack::proxy_tracker_connections, true);
+            sp.set_bool(lt::settings_pack::proxy_hostnames, true);
+            sp.set_bool(lt::settings_pack::anonymous_mode, s.anonymous_mode);
+        } else {
+            sp.set_str(lt::settings_pack::proxy_hostname, "");
+            sp.set_int(lt::settings_pack::proxy_port, 0);
+            sp.set_str(lt::settings_pack::proxy_username, "");
+            sp.set_str(lt::settings_pack::proxy_password, "");
+            sp.set_bool(lt::settings_pack::anonymous_mode, false);
+        }
+    }
+
+    TorrentSessionSettings m_net_settings;
     bool m_loopback_allowed{false};
     int m_last_global_dl{-1};
     int m_last_global_ul{-1};
@@ -516,7 +618,10 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
     bool sequential_download,
     std::atomic<int>* task_priority,
     std::atomic<uint64_t>* priority_speed_limit_bps,
-    int magnet_metadata_timeout_sec) {
+    int magnet_metadata_timeout_sec,
+    bool skip_hash_check,
+    bool first_last_piece_priority,
+    int content_layout) {
 
     // Wire global_limiter, task_priority, and upload/download limits directly into libtorrent
     auto compute_priority_connections = [&](uint32_t base_peers) -> int {
@@ -534,7 +639,8 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
 
     // 1. Pre-flight validation for non-magnet torrents
     if (!torrent_info.is_magnet) {
-        if (torrent_info.total_length == 0 || torrent_info.num_pieces() == 0 || torrent_info.piece_length == 0) {
+        const bool missing_pieces = !torrent_info.is_v2_only && torrent_info.num_pieces() == 0;
+        if (torrent_info.total_length == 0 || missing_pieces || torrent_info.piece_length == 0) {
             task.state = TaskState::kFailed;
             task.error_code = "ERR_TORRENT_MALFORMED";
             task.error_message = "Invalid torrent metainfo: zero length or zero pieces";
@@ -566,6 +672,12 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
     }
 
     std::filesystem::path save_dir = PathSanitizer::Utf8ToPath(task.save_dir.empty() ? "." : task.save_dir);
+    if (content_layout == 1 && !torrent_info.name.empty()) {
+        const auto safe_folder = PathSanitizer::Utf8ToPath(PathSanitizer::SanitizeFileName(torrent_info.name));
+        if (!safe_folder.empty() && save_dir.filename() != safe_folder) {
+            save_dir /= safe_folder;
+        }
+    }
     std::error_code ec_dir;
     std::filesystem::create_directories(save_dir, ec_dir);
 
@@ -573,6 +685,9 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
     atp.save_path = save_dir.string();
     if (sequential_download) {
         atp.flags |= lt::torrent_flags::sequential_download;
+    }
+    if (skip_hash_check) {
+        atp.flags |= lt::torrent_flags::seed_mode;
     }
 
     // Load fast-resume if present
@@ -627,7 +742,14 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
         if (!torrent_info.files.empty()) {
             atp.file_priorities.resize(static_cast<size_t>(ti->num_files()), lt::default_priority);
             for (size_t i = 0; i < std::min(torrent_info.files.size(), atp.file_priorities.size()); ++i) {
-                atp.file_priorities[i] = torrent_info.files[i].selected ? lt::default_priority : lt::dont_download;
+                if (!torrent_info.files[i].selected) {
+                    atp.file_priorities[i] = lt::dont_download;
+                } else {
+                    const uint8_t raw_p = torrent_info.files[i].priority;
+                    atp.file_priorities[i] = (raw_p >= 1 && raw_p <= 7)
+                        ? static_cast<lt::download_priority_t>(raw_p)
+                        : lt::default_priority;
+                }
             }
         }
     }
@@ -644,6 +766,9 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
 
     handle.set_max_connections(compute_priority_connections(max_peers));
     mgr.RegisterHandle(task.task_id, handle, resume_path);
+    if (first_last_piece_priority && !torrent_info.is_magnet) {
+        (void)SetFirstLastPiecePriority(task.task_id, true);
+    }
 
     auto cleanup_handle = [&](bool remove_files) {
         mgr.UnregisterHandle(task.task_id);
@@ -661,9 +786,18 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
         while (!handle.status().has_metadata) {
             if (pause_requested.load() || cancel_requested.load()) {
                 cleanup_handle(false);
-                task.state = pause_requested.load() ? TaskState::kPaused : TaskState::kCanceled;
-                task.pause_reason = pause_requested.load() ? PauseReason::kUser : PauseReason::kNone;
+                task.state = cancel_requested.load() ? TaskState::kCanceled : TaskState::kPaused;
+                task.pause_reason = cancel_requested.load() ? PauseReason::kNone : PauseReason::kUser;
                 return Result<void>::Err("ERR_CANCELED", "Magnet metadata fetch interrupted");
+            }
+            for (const auto& ev : mgr.DrainAlertsFor(handle)) {
+                if (ev.kind == LibtorrentSessionManager::PendingTorrentAlert::Kind::kTorrentError) {
+                    cleanup_handle(false);
+                    task.state = TaskState::kFailed;
+                    task.error_code = "ERR_STORAGE_WRITE";
+                    task.error_message = ev.error_msg;
+                    return Result<void>::Err(task.error_code, task.error_message);
+                }
             }
             const auto meta_elapsed = std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::steady_clock::now() - meta_start).count();
@@ -689,7 +823,10 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
             torrent_info.name = ti_ptr->name();
             torrent_info.total_length = static_cast<uint64_t>(ti_ptr->total_size());
             torrent_info.piece_length = static_cast<uint64_t>(ti_ptr->piece_length());
-            torrent_info.pieces.assign(static_cast<size_t>(ti_ptr->num_pieces()), std::vector<uint8_t>(20, 0));
+            torrent_info.is_v2_only = !ti_ptr->info_hashes().has_v1() && ti_ptr->info_hashes().has_v2();
+            if (!torrent_info.is_v2_only) {
+                torrent_info.pieces.assign(static_cast<size_t>(ti_ptr->num_pieces()), std::vector<uint8_t>(20, 0));
+            }
             torrent_info.files.clear();
             const auto& fs = ti_ptr->layout();
             for (int i = 0; i < fs.num_files(); ++i) {
@@ -699,6 +836,22 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
                 fe.offset_in_torrent = static_cast<uint64_t>(fs.file_offset(lt::file_index_t(i)));
                 fe.selected = true;
                 torrent_info.files.push_back(std::move(fe));
+            }
+            if (!task.part_path.empty()) {
+                try {
+                    const auto info_sec = ti_ptr->info_section();
+                    if (!info_sec.empty()) {
+                        std::vector<char> meta_buf;
+                        const std::string prefix = "d4:info";
+                        meta_buf.reserve(prefix.size() + static_cast<size_t>(info_sec.size()) + 1);
+                        meta_buf.insert(meta_buf.end(), prefix.begin(), prefix.end());
+                        meta_buf.insert(meta_buf.end(), info_sec.begin(), info_sec.end());
+                        meta_buf.push_back('e');
+                        WriteFileAtomic(PathSanitizer::Utf8ToPath(task.part_path), meta_buf);
+                    }
+                } catch (const std::exception& ex) {
+                    RADIUM_LOG_WARN("TorrentEngine", std::string("Failed to cache magnet metainfo: ") + ex.what());
+                }
             }
         }
 
@@ -722,6 +875,9 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
             }
             handle.prioritize_files(prios);
         }
+        if (first_last_piece_priority) {
+            (void)SetFirstLastPiecePriority(task.task_id, true);
+        }
     }
 
     uint64_t total_bytes = torrent_info.selected_bytes();
@@ -733,37 +889,43 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
     bool tracker_errored = false;
     const auto dl_start = std::chrono::steady_clock::now();
 
-    uint64_t last_dl_bytes_for_limiter = 0;
-    auto apply_rate_limits = [&](uint64_t cur_dl_bytes) {
+    (void)global_limiter;
+    auto apply_rate_limits = [&]() {
         const uint64_t g_dl = global_speed_limit_bps ? global_speed_limit_bps->load(std::memory_order_relaxed) : 0;
         const int64_t g_ul = g_global_upload_limit_bps.load(std::memory_order_relaxed);
         mgr.SetGlobalRateLimits(
             g_dl > 0 ? static_cast<int>(std::min<uint64_t>(g_dl, INT_MAX)) : 0,
             g_ul > 0 ? static_cast<int>(std::min<int64_t>(g_ul, INT_MAX)) : 0);
 
+        const auto overrides = mgr.GetTaskLimitOverrides(task.task_id);
+
         uint64_t eff_dl = speed_limit_bps.load(std::memory_order_relaxed);
+        if (overrides.download_limit > 0) {
+            eff_dl = static_cast<uint64_t>(overrides.download_limit);
+        }
         if (g_dl > 0 && (eff_dl == 0 || g_dl < eff_dl)) eff_dl = g_dl;
-        if (priority_speed_limit_bps) {
+        if (priority_speed_limit_bps && overrides.download_limit <= 0) {
             uint64_t p = priority_speed_limit_bps->load(std::memory_order_relaxed);
             if (p > 0 && (eff_dl == 0 || p < eff_dl)) eff_dl = p;
         }
         handle.set_download_limit(eff_dl > 0 ? static_cast<int>(std::min<uint64_t>(eff_dl, INT_MAX)) : -1);
-        handle.set_max_connections(compute_priority_connections(max_peers));
 
-        if (global_limiter && global_speed_limit_bps && g_dl > 0 && cur_dl_bytes > last_dl_bytes_for_limiter) {
-            const uint64_t delta = cur_dl_bytes - last_dl_bytes_for_limiter;
-            last_dl_bytes_for_limiter = cur_dl_bytes;
-            global_limiter->Consume(static_cast<size_t>(std::min<uint64_t>(delta, 1048576ULL)),
-                                    *global_speed_limit_bps, cancel_requested);
-        } else {
-            last_dl_bytes_for_limiter = cur_dl_bytes;
+        if (overrides.upload_limit > 0) {
+            int eff_ul = overrides.upload_limit;
+            if (g_ul > 0 && g_ul < eff_ul) eff_ul = static_cast<int>(g_ul);
+            handle.set_upload_limit(eff_ul);
         }
+
+        const int target_conns = (overrides.max_connections > 0)
+            ? overrides.max_connections
+            : compute_priority_connections(max_peers);
+        handle.set_max_connections(target_conns);
     };
 
     // 3. Download loop
     while (!pause_requested.load() && !cancel_requested.load()) {
         lt::torrent_status st = handle.status();
-        apply_rate_limits(static_cast<uint64_t>(std::max<int64_t>(0, st.total_payload_download)));
+        apply_rate_limits();
 
         {
             for (const auto& ev : mgr.DrainAlertsFor(handle)) {
@@ -886,7 +1048,7 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
                 }
             }
             lt::torrent_status st = handle.status();
-            apply_rate_limits(static_cast<uint64_t>(std::max<int64_t>(0, st.total_payload_download)));
+            apply_rate_limits();
             task.uploaded_bytes = static_cast<uint64_t>(st.total_payload_upload);
             task.upload_speed_bps = static_cast<uint64_t>(std::max(0, st.upload_payload_rate));
             if (on_progress) {
@@ -900,7 +1062,7 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
                 tp.upload_speed_bps = task.upload_speed_bps;
                 tp.completed_pieces = task.total_segments;
                 tp.total_pieces = task.total_segments;
-                tp.status_detail = "Seeding to BitTorrent swarm...";
+                tp.status_detail = task.status_detail;
                 on_progress(tp);
             }
             const double ratio = (task.total_bytes > 0)
@@ -970,15 +1132,24 @@ Result<TorrentSwarmDetails> TorrentEngine::GetSwarmDetails(const std::string& ta
         ti.tier = ae.tier;
         ti.status = ae.verified ? "Active" : "Announcing";
         if (!ae.endpoints.empty()) {
-            const auto& ep = ae.endpoints.front();
-            const auto& ih = ep.info_hashes[lt::protocol_version::V1];
-            ti.seeders = static_cast<uint32_t>(std::max(0, ih.scrape_complete));
-            ti.leechers = static_cast<uint32_t>(std::max(0, ih.scrape_incomplete));
-            details.total_seeds += ti.seeders;
-            details.total_leechers += ti.leechers;
+            uint32_t tr_seeds = 0;
+            uint32_t tr_leechers = 0;
+            for (const auto& ep : ae.endpoints) {
+                for (lt::protocol_version ver : {lt::protocol_version::V1, lt::protocol_version::V2}) {
+                    const auto& ih = ep.info_hashes[ver];
+                    tr_seeds = std::max(tr_seeds, static_cast<uint32_t>(std::max(0, ih.scrape_complete)));
+                    tr_leechers = std::max(tr_leechers, static_cast<uint32_t>(std::max(0, ih.scrape_incomplete)));
+                }
+            }
+            ti.seeders = tr_seeds;
+            ti.leechers = tr_leechers;
+            details.total_seeds = std::max(details.total_seeds, ti.seeders);
+            details.total_leechers = std::max(details.total_leechers, ti.leechers);
         }
         details.trackers.push_back(std::move(ti));
     }
+    details.total_seeds = std::max(details.total_seeds, static_cast<uint32_t>(std::max(0, st.list_seeds)));
+    details.total_leechers = std::max(details.total_leechers, static_cast<uint32_t>(std::max(0, st.list_peers)));
 
     std::vector<lt::peer_info> peers;
     handle.get_peer_info(peers);
@@ -1018,7 +1189,8 @@ Result<void> TorrentEngine::SetTaskLimits(
     int max_connections,
     int upload_limit_bps,
     int download_limit_bps) {
-    auto handle = LibtorrentSessionManager::Instance().FindHandle(task_id);
+    auto handle = LibtorrentSessionManager::Instance().SetTaskLimitOverrides(
+        task_id, max_connections, upload_limit_bps, download_limit_bps);
     if (!handle.is_valid()) {
         return Result<void>::Err("ERR_TASK_NOT_FOUND", "Torrent task not found in active session registry");
     }
@@ -1038,10 +1210,32 @@ Result<void> TorrentEngine::SetFirstLastPiecePriority(const std::string& task_id
         return Result<void>::Err("ERR_NO_METADATA", "Torrent metadata is not yet available");
     }
     const lt::download_priority_t prio = high_priority ? lt::top_priority : lt::default_priority;
-    const int n = ti->num_pieces();
-    handle.piece_priority(lt::piece_index_t{0}, prio);
-    if (n > 1) {
-        handle.piece_priority(lt::piece_index_t{n - 1}, prio);
+    const auto& fs = ti->layout();
+    const int num_files = fs.num_files();
+    bool prioritized_any = false;
+    for (int i = 0; i < num_files; ++i) {
+        const lt::file_index_t fi(i);
+        if (handle.file_priority(fi) == lt::dont_download) continue;
+        const std::int64_t fsize = fs.file_size(fi);
+        if (fsize <= 0) continue;
+        const auto first_req = fs.map_file(fi, 0, 1);
+        const auto last_req = fs.map_file(fi, fsize - 1, 1);
+        if (static_cast<int>(first_req.piece) >= 0 && static_cast<int>(first_req.piece) < ti->num_pieces()) {
+            handle.piece_priority(first_req.piece, prio);
+            prioritized_any = true;
+        }
+        if (last_req.piece != first_req.piece &&
+            static_cast<int>(last_req.piece) >= 0 && static_cast<int>(last_req.piece) < ti->num_pieces()) {
+            handle.piece_priority(last_req.piece, prio);
+            prioritized_any = true;
+        }
+    }
+    if (!prioritized_any) {
+        const int n = ti->num_pieces();
+        handle.piece_priority(lt::piece_index_t{0}, prio);
+        if (n > 1) {
+            handle.piece_priority(lt::piece_index_t{n - 1}, prio);
+        }
     }
     return Result<void>::Ok();
 }
@@ -1161,6 +1355,40 @@ size_t TorrentIpBlocklist::LoadFromText(const std::string& text) {
                 parsed.push_back(V4Range{start, end});
                 continue;
             }
+            const size_t slash_after_colon = candidate_range.find('/');
+            if (slash_after_colon != std::string_view::npos) {
+                uint32_t base = 0;
+                uint32_t prefix = 0;
+                if (ParseIpv4HostOrder(candidate_range.substr(0, slash_after_colon), base) &&
+                    ParseUnsignedIntBl(candidate_range.substr(slash_after_colon + 1), prefix) &&
+                    prefix <= 32u) {
+                    const uint32_t mask = (prefix == 0u) ? 0u : (~0u << (32u - prefix));
+                    const uint32_t a = base & mask;
+                    const uint32_t b = a | (~mask);
+                    parsed.push_back(V4Range{a, b});
+                    continue;
+                }
+            }
+        }
+
+        const size_t slash_pos = line.find('/');
+        if (slash_pos != std::string_view::npos) {
+            uint32_t base = 0;
+            uint32_t prefix = 0;
+            if (ParseIpv4HostOrder(line.substr(0, slash_pos), base) &&
+                ParseUnsignedIntBl(line.substr(slash_pos + 1), prefix) &&
+                prefix <= 32u) {
+                const uint32_t mask = (prefix == 0u) ? 0u : (~0u << (32u - prefix));
+                const uint32_t a = base & mask;
+                const uint32_t b = a | (~mask);
+                parsed.push_back(V4Range{a, b});
+                continue;
+            }
+        }
+
+        if (ParseRangePairBl(line, start, end)) {
+            parsed.push_back(V4Range{start, end});
+            continue;
         }
 
         const size_t comma1 = line.find(',');
@@ -1202,7 +1430,14 @@ size_t TorrentIpBlocklist::LoadFromText(const std::string& text) {
 }
 
 void TorrentEngine::SetGlobalUploadLimitBps(int64_t bps) {
-    g_global_upload_limit_bps.store(bps > 0 ? bps : 0, std::memory_order_relaxed);
+    const int64_t clamped = bps > 0 ? bps : 0;
+    g_global_upload_limit_bps.store(clamped, std::memory_order_relaxed);
+    LibtorrentSessionManager::Instance().ApplyGlobalUploadLimit(
+        clamped > 0 ? static_cast<int>(std::min<int64_t>(clamped, INT_MAX)) : 0);
+}
+
+void TorrentEngine::ApplySessionSettings(const TorrentSessionSettings& settings) {
+    LibtorrentSessionManager::Instance().ApplyNetworkSettings(settings);
 }
 
 void TorrentEngine::RefreshIpFilter() {
@@ -1435,6 +1670,48 @@ bool RssTorrentFeedParser::MatchesFilter(
         if (!matched) return false;
     }
     return true;
+}
+
+std::unordered_set<std::string> RssTorrentFeedParser::LoadSeenGuids(const std::filesystem::path& path) {
+    std::unordered_set<std::string> out;
+    std::ifstream ifs(path);
+    std::string line;
+    while (std::getline(ifs, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (!line.empty()) out.insert(std::move(line));
+    }
+    return out;
+}
+
+bool RssTorrentFeedParser::SaveSeenGuids(
+    const std::filesystem::path& path,
+    const std::unordered_set<std::string>& seen) {
+    std::error_code ec;
+    if (!path.parent_path().empty()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return false;
+    for (const auto& g : seen) {
+        ofs << g << '\n';
+    }
+    return ofs.good();
+}
+
+std::vector<RssTorrentArticle> RssTorrentFeedParser::FilterNewArticles(
+    const std::vector<RssTorrentArticle>& articles,
+    const std::string& include_words,
+    const std::string& exclude_words,
+    const std::string& episode_filter,
+    std::unordered_set<std::string>& seen_guids) {
+    std::vector<RssTorrentArticle> out;
+    for (const auto& art : articles) {
+        if (art.id.empty() || seen_guids.count(art.id)) continue;
+        if (!MatchesFilter(art.title, include_words, exclude_words, episode_filter)) continue;
+        seen_guids.insert(art.id);
+        out.push_back(art);
+    }
+    return out;
 }
 
 } // namespace radium::torrent

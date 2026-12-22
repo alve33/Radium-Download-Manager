@@ -530,93 +530,34 @@ void PaintDetailsPanelWin32(HDC hdc, DesktopView& view, const RectI& rect, HFONT
     }
 }
 
-void PaintMainWindow(HWND hwnd, DesktopView& view) {
-    PAINTSTRUCT ps{};
-    HDC hdc_screen = BeginPaint(hwnd, &ps);
+namespace {
 
-    RECT client_rc{};
-    GetClientRect(hwnd, &client_rc);
-    int w = client_rc.right - client_rc.left;
-    int h = client_rc.bottom - client_rc.top;
+struct PaintFrameContext {
+    HWND hwnd;
+    HDC hdc;
+    DesktopView& view;
+    Win32WindowContext* ctx;
+    const std::decay_t<decltype(std::declval<DesktopView&>().GetPalette())>& pal;
+    const std::decay_t<decltype(std::declval<DesktopView&>().ComputeLayoutGeometry(0))>& geom;
+    const std::decay_t<decltype(std::declval<DesktopView&>().GetMetrics())>& m;
+    const std::decay_t<decltype(std::declval<DesktopView&>().GetFilteredAndSortedSummaries())>& all_tasks;
+    const RECT& client_rc;
+    const RECT& paint_rc;
+    int w;
+    int h;
+    size_t visible_count;
+    HFONT hFontTitle;
+    HFONT hFontBody;
+    HFONT hFontBold;
+    HFONT hFontSmall;
+    HFONT hFontSmallBold;
+};
 
-    auto* ctx = reinterpret_cast<Win32WindowContext*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    const auto& pal = view.GetPalette();
-    auto geom = view.ComputeLayoutGeometry(view.GetScrollOffset());
-    const auto& m = view.GetMetrics();
-    const auto& all_tasks = view.GetFilteredAndSortedSummaries();
-    int row_h_calc = std::max(1, geom.task_row_height);
-    size_t visible_count = static_cast<size_t>(std::max(1, geom.table_body_rect.height() / row_h_calc));
-    ShowScrollBar(hwnd, SB_VERT, FALSE);
-
-    HDC hdc = nullptr;
-    win32::UniqueHDc owned_hdc;
-    win32::UniqueHBitmap owned_hbm;
-    win32::UniqueSelectObject owned_bm_sel(nullptr, nullptr);
-    bool using_cached_backbuffer = false;
-    if (ctx) {
-        hdc = ctx->render_cache.EnsureBackbuffer(hdc_screen, w, h);
-        using_cached_backbuffer = (hdc != nullptr);
-    }
-    if (!hdc) {
-        owned_hdc.reset(CreateCompatibleDC(hdc_screen));
-        owned_hbm.reset(CreateCompatibleBitmap(hdc_screen, std::max(1, w), std::max(1, h)));
-        hdc = owned_hdc.get();
-        owned_bm_sel = win32::UniqueSelectObject(hdc, owned_hbm.get());
-    }
-    SetLayout(hdc_screen, 0);
-    SetLayout(hdc, 0);
-
-    // Clip offscreen drawing and base fill strictly to invalidated rectangle (ps.rcPaint)
-    RECT paint_rc = ps.rcPaint;
-    if (paint_rc.right <= paint_rc.left || paint_rc.bottom <= paint_rc.top) {
-        paint_rc = client_rc;
-    }
-    FillRectSolid(hdc, paint_rc, pal.app_background);
-    SetBkMode(hdc, TRANSPARENT);
-
-    HFONT hFontTitle = nullptr;
-    HFONT hFontBody = nullptr;
-    HFONT hFontBold = nullptr;
-    HFONT hFontSmall = nullptr;
-    HFONT hFontSmallBold = nullptr;
-    win32::UniqueHFont owned_title_font, owned_body_font, owned_bold_font, owned_small_font, owned_small_bold_font;
-    if (ctx) {
-        ctx->render_cache.EnsureFonts(m);
-        hFontTitle = ctx->render_cache.hFontTitle.get();
-        hFontBody = ctx->render_cache.hFontBody.get();
-        hFontBold = ctx->render_cache.hFontBold.get();
-        hFontSmall = ctx->render_cache.hFontSmall.get();
-        hFontSmallBold = ctx->render_cache.hFontSmallBold.get();
-    }
-    if (!hFontTitle) {
-        owned_title_font.reset(CreateFontW(
-            -m.font_title_px, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
-        owned_body_font.reset(CreateFontW(
-            -m.font_body_px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
-        owned_bold_font.reset(CreateFontW(
-            -m.font_body_strong_px, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
-        owned_small_font.reset(CreateFontW(
-            -m.font_caption_px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
-        owned_small_bold_font.reset(CreateFontW(
-            -m.font_caption_px, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
-        hFontTitle = owned_title_font.get();
-        hFontBody = owned_body_font.get();
-        hFontBold = owned_bold_font.get();
-        hFontSmall = owned_small_font.get();
-        hFontSmallBold = owned_small_bold_font.get();
-    }
-    win32::UniqueSelectObject old_font_guard(hdc, hFontBody);
-
+void PaintSidebarRegion(const PaintFrameContext& pf) {
+    HDC hdc = pf.hdc; DesktopView& view = pf.view; const auto& pal = pf.pal;
+    const auto& geom = pf.geom; const auto& m = pf.m; int h = pf.h;
+    HFONT hFontBody = pf.hFontBody; HFONT hFontBold = pf.hFontBold; HFONT hFontSmall = pf.hFontSmall; HFONT hFontSmallBold = pf.hFontSmallBold;
+    (void)hFontBold;
     // Fixed left navigation rail with a flexible bottom anchored Settings item.
     RECT sidebar_rc = ToWinRect(geom.sidebar_rect);
     FillRectSolid(hdc, sidebar_rc, pal.surface_primary);
@@ -823,6 +764,15 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
     const std::wstring settings_text = Utf8ToW(GetLocalizationManager().Translate("Settings"));
     DrawTextW(hdc, settings_text.c_str(), -1, &settings_label_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
+}
+
+void PaintToolbarControlsRegion(const PaintFrameContext& pf) {
+    HDC hdc = pf.hdc; DesktopView& view = pf.view; const auto& pal = pf.pal;
+    const auto& geom = pf.geom; const auto& m = pf.m;
+    HWND hwnd = pf.hwnd; (void)hwnd;
+    const bool compact_sidebar_paint = geom.sidebar_rect.width() <= DesignSystem::ScaleForDpi(168, m.dpi); (void)compact_sidebar_paint;
+    HFONT hFontBody = pf.hFontBody; HFONT hFontBold = pf.hFontBold; HFONT hFontSmall = pf.hFontSmall; HFONT hFontSmallBold = pf.hFontSmallBold;
+    (void)hFontBody; (void)hFontBold; (void)hFontSmall; (void)hFontSmallBold;
     // 1. Toolbar in the main content region.
     RECT tb_rc = ToWinRect(geom.toolbar_rect);
     FillRectSolid(hdc, tb_rc, (pal.mode == ThemeMode::kLight) ? ColorRgba{0xFF, 0xFF, 0xFF, 255} : pal.surface_primary);
@@ -938,6 +888,17 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
         }
     }
 
+}
+
+void PaintToolbarActionsAndSearchRegion(const PaintFrameContext& pf) {
+    HDC hdc = pf.hdc; DesktopView& view = pf.view; const auto& pal = pf.pal;
+    const auto& geom = pf.geom; const auto& m = pf.m;
+    HFONT hFontBody = pf.hFontBody; HFONT hFontBold = pf.hFontBold; HFONT hFontSmall = pf.hFontSmall; HFONT hFontSmallBold = pf.hFontSmallBold;
+    HWND hwnd = pf.hwnd; (void)hwnd;
+    const bool compact_sidebar_paint = geom.sidebar_rect.width() <= DesignSystem::ScaleForDpi(168, m.dpi); (void)compact_sidebar_paint;
+    Win32WindowContext* ctx = pf.ctx; (void)ctx;
+    (void)hFontBody; (void)hFontBold; (void)hFontSmall; (void)hFontSmallBold;
+    RECT tb_rc = ToWinRect(geom.toolbar_rect); (void)tb_rc;
     // 1.5 Dynamic Context Action Buttons (macOS segmented action cluster)
     int first_icon_idx = -1;
     int last_icon_idx = -1;
@@ -1078,6 +1039,13 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
         DrawTextW(hdc, search_disp.c_str(), -1, &search_txt_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
+}
+
+void PaintTableHeaderRegion(const PaintFrameContext& pf) {
+    HDC hdc = pf.hdc; DesktopView& view = pf.view; const auto& pal = pf.pal;
+    const auto& geom = pf.geom; const auto& m = pf.m;
+    HFONT hFontSmallBold = pf.hFontSmallBold;
+    PAINTSTRUCT ps{}; ps.rcPaint = pf.paint_rc;
     // 2. Table Column Headers (Apple muted uppercase subheadings)
     RECT header_rc = ToWinRect(geom.table_header_rect);
     DrawCheckboxGdi(hdc, ToWinRect(geom.select_all_checkbox_rect), view.IsSelectAllChecked(), pal);
@@ -1109,6 +1077,15 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
     FillRectSolid(hdc, hdr_div, pal.border_subtle);
     }
 
+}
+
+std::vector<FormattedTaskRow> PaintTaskRowsRegion(const PaintFrameContext& pf) {
+    HDC hdc = pf.hdc; DesktopView& view = pf.view; const auto& pal = pf.pal;
+    const auto& geom = pf.geom; const auto& m = pf.m;
+    Win32WindowContext* ctx = pf.ctx; (void)ctx;
+    HFONT hFontTitle = pf.hFontTitle; HFONT hFontBody = pf.hFontBody; HFONT hFontBold = pf.hFontBold; HFONT hFontSmall = pf.hFontSmall; HFONT hFontSmallBold = pf.hFontSmallBold;
+    (void)hFontTitle; (void)hFontBody; (void)hFontBold; (void)hFontSmall; (void)hFontSmallBold;
+    PAINTSTRUCT ps{}; ps.rcPaint = pf.paint_rc;
     // 3. Task Rows
     RECT table_body_winrc = ToWinRect(geom.table_body_rect);
     RECT clip_check_rc{};
@@ -1379,6 +1356,15 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
         }
     }
 
+    return rows;
+}
+
+void PaintScrollbarAndFooterRegion(const PaintFrameContext& pf, const std::vector<FormattedTaskRow>& rows) {
+    HDC hdc = pf.hdc; DesktopView& view = pf.view; const auto& pal = pf.pal;
+    const auto& geom = pf.geom; const auto& m = pf.m; Win32WindowContext* ctx = pf.ctx;
+    const auto& all_tasks = pf.all_tasks; size_t visible_count = pf.visible_count; int w = pf.w;
+    HFONT hFontBody = pf.hFontBody; HFONT hFontBold = pf.hFontBold; HFONT hFontSmall = pf.hFontSmall; HFONT hFontSmallBold = pf.hFontSmallBold;
+    (void)hFontBody; (void)hFontBold; (void)hFontSmall; (void)hFontSmallBold; (void)rows;
     // 3.4 Custom Slim Fluent Scrollbar
     if (all_tasks.size() > visible_count) {
         int track_top = geom.table_body_rect.top + 4;
@@ -1521,6 +1507,13 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
     }
     }
 
+}
+
+void PaintModalOverlaysRegion(const PaintFrameContext& pf) {
+    HDC hdc = pf.hdc; DesktopView& view = pf.view; const auto& pal = pf.pal;
+    const auto& m = pf.m; Win32WindowContext* ctx = pf.ctx; const RECT& client_rc = pf.client_rc; int w = pf.w; int h = pf.h;
+    HFONT hFontTitle = pf.hFontTitle; HFONT hFontBody = pf.hFontBody; HFONT hFontBold = pf.hFontBold; HFONT hFontSmall = pf.hFontSmall; HFONT hFontSmallBold = pf.hFontSmallBold;
+    (void)hFontTitle; (void)hFontBody; (void)hFontBold; (void)hFontSmall; (void)hFontSmallBold;
     // 5. Settings Center Overlay (when active)
     if (view.IsSettingsCenterOpen()) {
         PaintSettingsCenterOverlayWin32(hdc, view, client_rc, hFontBody, hFontBold);
@@ -1613,6 +1606,107 @@ void PaintMainWindow(HWND hwnd, DesktopView& view) {
                     ov_rc.right - 16, ov_rc.top + DesignSystem::ScaleForDpi(118, m.dpi)};
         DrawTextW(hdc, L"Supports HTTP/HTTPS URLs, Magnet Links, and .torrent files", -1, &ov_sub, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
+
+}
+
+} // namespace
+
+void PaintMainWindow(HWND hwnd, DesktopView& view) {
+    PAINTSTRUCT ps{};
+    HDC hdc_screen = BeginPaint(hwnd, &ps);
+
+    RECT client_rc{};
+    GetClientRect(hwnd, &client_rc);
+    int w = client_rc.right - client_rc.left;
+    int h = client_rc.bottom - client_rc.top;
+
+    auto* ctx = reinterpret_cast<Win32WindowContext*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    const auto& pal = view.GetPalette();
+    auto geom = view.ComputeLayoutGeometry(view.GetScrollOffset());
+    const auto& m = view.GetMetrics();
+    const auto& all_tasks = view.GetFilteredAndSortedSummaries();
+    int row_h_calc = std::max(1, geom.task_row_height);
+    size_t visible_count = static_cast<size_t>(std::max(1, geom.table_body_rect.height() / row_h_calc));
+    ShowScrollBar(hwnd, SB_VERT, FALSE);
+
+    HDC hdc = nullptr;
+    win32::UniqueHDc owned_hdc;
+    win32::UniqueHBitmap owned_hbm;
+    win32::UniqueSelectObject owned_bm_sel(nullptr, nullptr);
+    bool using_cached_backbuffer = false;
+    if (ctx) {
+        hdc = ctx->render_cache.EnsureBackbuffer(hdc_screen, w, h);
+        using_cached_backbuffer = (hdc != nullptr);
+    }
+    if (!hdc) {
+        owned_hdc.reset(CreateCompatibleDC(hdc_screen));
+        owned_hbm.reset(CreateCompatibleBitmap(hdc_screen, std::max(1, w), std::max(1, h)));
+        hdc = owned_hdc.get();
+        owned_bm_sel = win32::UniqueSelectObject(hdc, owned_hbm.get());
+    }
+    SetLayout(hdc_screen, 0);
+    SetLayout(hdc, 0);
+
+    // Clip offscreen drawing and base fill strictly to invalidated rectangle (ps.rcPaint)
+    RECT paint_rc = ps.rcPaint;
+    if (paint_rc.right <= paint_rc.left || paint_rc.bottom <= paint_rc.top) {
+        paint_rc = client_rc;
+    }
+    FillRectSolid(hdc, paint_rc, pal.app_background);
+    SetBkMode(hdc, TRANSPARENT);
+
+    HFONT hFontTitle = nullptr;
+    HFONT hFontBody = nullptr;
+    HFONT hFontBold = nullptr;
+    HFONT hFontSmall = nullptr;
+    HFONT hFontSmallBold = nullptr;
+    win32::UniqueHFont owned_title_font, owned_body_font, owned_bold_font, owned_small_font, owned_small_bold_font;
+    if (ctx) {
+        ctx->render_cache.EnsureFonts(m);
+        hFontTitle = ctx->render_cache.hFontTitle.get();
+        hFontBody = ctx->render_cache.hFontBody.get();
+        hFontBold = ctx->render_cache.hFontBold.get();
+        hFontSmall = ctx->render_cache.hFontSmall.get();
+        hFontSmallBold = ctx->render_cache.hFontSmallBold.get();
+    }
+    if (!hFontTitle) {
+        owned_title_font.reset(CreateFontW(
+            -m.font_title_px, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+        owned_body_font.reset(CreateFontW(
+            -m.font_body_px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+        owned_bold_font.reset(CreateFontW(
+            -m.font_body_strong_px, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+        owned_small_font.reset(CreateFontW(
+            -m.font_caption_px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+        owned_small_bold_font.reset(CreateFontW(
+            -m.font_caption_px, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI"));
+        hFontTitle = owned_title_font.get();
+        hFontBody = owned_body_font.get();
+        hFontBold = owned_bold_font.get();
+        hFontSmall = owned_small_font.get();
+        hFontSmallBold = owned_small_bold_font.get();
+    }
+    win32::UniqueSelectObject old_font_guard(hdc, hFontBody);
+
+    PaintFrameContext pf{hwnd, hdc, view, ctx, pal, geom, m, all_tasks, client_rc, paint_rc, w, h, visible_count,
+                         hFontTitle, hFontBody, hFontBold, hFontSmall, hFontSmallBold};
+    PaintSidebarRegion(pf);
+    PaintToolbarControlsRegion(pf);
+    PaintToolbarActionsAndSearchRegion(pf);
+    PaintTableHeaderRegion(pf);
+    auto rows = PaintTaskRowsRegion(pf);
+    PaintScrollbarAndFooterRegion(pf, rows);
+    PaintModalOverlaysRegion(pf);
 
     old_font_guard.reset();
 
