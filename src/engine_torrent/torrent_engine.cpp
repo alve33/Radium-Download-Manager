@@ -752,6 +752,16 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
                 }
             }
         }
+        if (content_layout == 2 && ti->num_files() > 1) {
+            const auto& fs = ti->layout();
+            for (int i = 0; i < fs.num_files(); ++i) {
+                const lt::file_index_t fi(i);
+                const std::string flat = TorrentEngine::FlattenTorrentFilePath(fs.file_path(fi));
+                if (!flat.empty()) {
+                    atp.renamed_files[fi] = flat;
+                }
+            }
+        }
     }
 
     lt::error_code ec_add;
@@ -1198,6 +1208,47 @@ Result<void> TorrentEngine::SetTaskLimits(
     handle.set_upload_limit(upload_limit_bps > 0 ? upload_limit_bps : -1);
     handle.set_download_limit(download_limit_bps > 0 ? download_limit_bps : -1);
     return Result<void>::Ok();
+}
+
+std::optional<TaskLimitOverride> TorrentEngine::GetTaskLimitOverride(const std::string& task_id) {
+    auto handle = LibtorrentSessionManager::Instance().FindHandle(task_id);
+    if (!handle.is_valid()) return std::nullopt;
+    const auto ov = LibtorrentSessionManager::Instance().GetTaskLimitOverrides(task_id);
+    return TaskLimitOverride{ov.max_connections, ov.upload_limit, ov.download_limit};
+}
+
+std::string TorrentEngine::FlattenTorrentFilePath(std::string_view file_path) {
+    // Split on '/' and '\', drop empty/'.'/'..' segments for traversal safety.
+    std::vector<std::string> parts;
+    std::string cur;
+    auto flush = [&]() {
+        if (!cur.empty()) {
+            if (cur != "." && cur != "..") {
+                const std::string clean = PathSanitizer::SanitizeFileName(cur);
+                if (!clean.empty() && clean != "." && clean != "..") {
+                    parts.push_back(clean);
+                }
+            }
+            cur.clear();
+        }
+    };
+    for (char c : file_path) {
+        if (c == '/' || c == '\\') {
+            flush();
+        } else {
+            cur.push_back(c);
+        }
+    }
+    flush();
+    if (parts.empty()) return {};
+    // Strip the leading root folder component if there are multiple segments.
+    const size_t start = (parts.size() > 1) ? 1 : 0;
+    std::string out;
+    for (size_t i = start; i < parts.size(); ++i) {
+        if (!out.empty()) out.push_back('/');
+        out += parts[i];
+    }
+    return out;
 }
 
 Result<void> TorrentEngine::SetFirstLastPiecePriority(const std::string& task_id, bool high_priority) {

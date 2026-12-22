@@ -384,6 +384,8 @@ Result<void> DesktopView::SetDraftSettingByKey(std::string_view key, std::string
         m_draft_settings.torrent_outgoing_interface = std::string(value_str);
     } else if (key == "torrent_anonymous_mode") {
         m_draft_settings.torrent_anonymous_mode = parse_bool(value_str);
+    } else if (key == "torrent_skip_add_dialog") {
+        m_draft_settings.torrent_skip_add_dialog = parse_bool(value_str);
     } else if (key == "sponsorblock_mode") {
         if (value_str != "off" && value_str != "mark" && value_str != "skip") {
             return Result<void>::Err("ERR_SETTINGS_SPONSORBLOCK", "SponsorBlock mode must be off, mark, or skip.");
@@ -1021,6 +1023,13 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
         SettingControlType::kToggleSwitch,
         s.torrent_anonymous_mode ? "Enabled" : "Disabled", "Disabled",
         s.torrent_anonymous_mode, s.torrent_anonymous_mode != saved.torrent_anonymous_mode);
+    add_item(
+        "torrent_skip_add_dialog", SettingsCategory::kBrowserIntegration, "BitTorrent Policy",
+        "Skip Add Torrent Dialog",
+        "Add new .torrent files immediately using the default/last save folder with all files selected.",
+        SettingControlType::kToggleSwitch,
+        s.torrent_skip_add_dialog ? "Enabled" : "Disabled", "Disabled",
+        s.torrent_skip_add_dialog, s.torrent_skip_add_dialog != saved.torrent_skip_add_dialog);
     add_item(
         "sponsorblock_mode", SettingsCategory::kBrowserIntegration, "Video & Streams",
         "SponsorBlock Segments",

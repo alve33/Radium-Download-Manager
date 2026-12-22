@@ -52,7 +52,7 @@
 
 #include "engine_stream/video_core_helpers.hpp"
 #include "engine_torrent/torrent_engine.hpp"
-#include "engine_torrent/torrent_rss_filter.hpp"
+#include "ui/dialogs/add_torrent_dialog.hpp"
 #include "mega/mega_engine.h"
 #include "ui/application/context_menu_handler.hpp"
 #include "ui/application/win32_window_context.hpp"
@@ -551,18 +551,14 @@ bool HandleCtxTorrent(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional
                         auto tinfo = std::move(*parsed.value);
                         std::string default_dir = ctx->controller->GetSettings().default_download_dir;
                         bool start_torrent = true;
+                        AddTorrentDialogResult dlg_res;
                         if (ShowAddTorrentDialogWin32(hwnd, *ctx->view, *ctx->controller, tinfo, tor_path, default_dir,
-                                                      start_torrent, &default_dir, &start_torrent)) {
+                                                      start_torrent, &default_dir, &start_torrent, nullptr, &dlg_res)) {
                             TaskModel t;
                             t.task_type = TaskType::kTorrent;
                             t.url = tor_path;
                             t.file_name = tinfo.name.empty() ? PathSanitizer::PathToUtf8(std::filesystem::path(tor_path).filename()) : tinfo.name;
-                            t.save_dir = default_dir;
-                            t.total_bytes = tinfo.selected_bytes();
-                            for (const auto& file : tinfo.files) {
-                                t.torrent_file_paths.push_back(file.relative_path.generic_string());
-                                t.torrent_file_selection.push_back(file.selected ? 1 : 0);
-                            }
+                            ApplyAddTorrentDialogResultToTask(t, tinfo, dlg_res, ctx->controller);
                             auto res = ctx->controller->AddTask(std::move(t), start_torrent, false);
                             if (res.ok()) {
                                 ctx->view->SelectTask(res.value->task_id);
@@ -748,7 +744,7 @@ bool HandleCtxBatchAndQueue(HWND hwnd, Win32WindowContext* ctx, int cmd, std::op
     return true;
 }
 
-bool HandleCtxToolsAndLinks(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel>& sel_task, bool has_sel, const std::string& sel) {
+bool HandleCtxTrayAndHelperTools(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel>& sel_task, bool has_sel, const std::string& sel) {
     (void)hwnd; (void)ctx; (void)cmd; (void)sel_task; (void)has_sel; (void)sel;
             if (cmd == IDM_CTX_TRAY_PROGRESS) {
                 auto tasks = ctx->controller->ListTasks();
@@ -889,7 +885,13 @@ bool HandleCtxToolsAndLinks(HWND hwnd, Win32WindowContext* ctx, int cmd, std::op
                 } else {
                     MessageBoxW(hwnd, report.c_str(), L"Managed Helper Tools Status", MB_OK | MB_ICONINFORMATION);
                 }
-            } else if (cmd == IDM_CTX_REPORT_BUG_DIAG) {
+    }
+    return true;
+}
+
+bool HandleCtxDiagAndLinkGrabber(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel>& sel_task, bool has_sel, const std::string& sel) {
+    (void)hwnd; (void)ctx; (void)cmd; (void)sel_task; (void)has_sel; (void)sel;
+            if (cmd == IDM_CTX_REPORT_BUG_DIAG) {
                 const auto ab = ctx->view->GetAboutDialogView();
                 radium::ui::RunReportBugWithDiagnosticsFlow(
                     hwnd,
@@ -1032,7 +1034,14 @@ bool HandleCtxToolsAndLinks(HWND hwnd, Win32WindowContext* ctx, int cmd, std::op
     return true;
 }
 
-bool HandleCtxSettingsAndAdvanced(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel>& sel_task, bool has_sel, const std::string& sel) {
+bool HandleCtxToolsAndLinks(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel>& sel_task, bool has_sel, const std::string& sel) {
+    if (cmd == IDM_CTX_REPORT_BUG_DIAG || cmd == IDM_CTX_LINK_GRABBER) {
+        return HandleCtxDiagAndLinkGrabber(hwnd, ctx, cmd, sel_task, has_sel, sel);
+    }
+    return HandleCtxTrayAndHelperTools(hwnd, ctx, cmd, sel_task, has_sel, sel);
+}
+
+bool HandleCtxMegaFolderPicker(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel>& sel_task, bool has_sel, const std::string& sel) {
     (void)hwnd; (void)ctx; (void)cmd; (void)sel_task; (void)has_sel; (void)sel;
             if (cmd == IDM_CTX_MEGA_FOLDER_PICKER) {
                 struct MegaDlgState {
@@ -1217,7 +1226,13 @@ bool HandleCtxSettingsAndAdvanced(HWND hwnd, Win32WindowContext* ctx, int cmd, s
                     SetForegroundWindow(hwnd);
                     if (st.accepted) ctx->view->SetFeedbackMessage("Added selected MEGA folder files to queue");
                 }
-            } else if (cmd == IDM_CTX_MANAGE_DEVICES) {
+    }
+    return true;
+}
+
+bool HandleCtxDevicesAndTorrentCfg(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel>& sel_task, bool has_sel, const std::string& sel) {
+    (void)hwnd; (void)ctx; (void)cmd; (void)sel_task; (void)has_sel; (void)sel;
+            if (cmd == IDM_CTX_MANAGE_DEVICES) {
                 struct DevDlgState {
                     DownloadController* controller{nullptr};
                     HWND hList{nullptr};
@@ -1380,7 +1395,13 @@ bool HandleCtxSettingsAndAdvanced(HWND hwnd, Win32WindowContext* ctx, int cmd, s
                         MessageBoxW(hwnd, summary.c_str(), L"Torrent RSS Feed", MB_OK | MB_ICONINFORMATION);
                     }
                 }
-            } else if (cmd == IDM_CTX_STATISTICS) {
+    }
+    return true;
+}
+
+bool HandleCtxStatsAndWizard(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel>& sel_task, bool has_sel, const std::string& sel) {
+    (void)hwnd; (void)ctx; (void)cmd; (void)sel_task; (void)has_sel; (void)sel;
+            if (cmd == IDM_CTX_STATISTICS) {
                 const auto tasks = ctx->controller->ListTasks();
                 if (tasks.empty()) {
                     MessageBoxW(hwnd, L"No downloads recorded yet.", L"Download Statistics", MB_OK | MB_ICONINFORMATION);
@@ -1578,7 +1599,13 @@ bool HandleCtxSettingsAndAdvanced(HWND hwnd, Win32WindowContext* ctx, int cmd, s
                         }
                     }
                 }
-            } else if (cmd == IDM_CTX_MINI_MODE) {
+    }
+    return true;
+}
+
+bool HandleCtxMiniModeAndSettings(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel>& sel_task, bool has_sel, const std::string& sel) {
+    (void)hwnd; (void)ctx; (void)cmd; (void)sel_task; (void)has_sel; (void)sel;
+            if (cmd == IDM_CTX_MINI_MODE) {
                 static HWND hMiniWnd = nullptr;
                 static POINT s_mini_pos{80, 80};
                 if (hMiniWnd && IsWindow(hMiniWnd)) {
@@ -1687,6 +1714,14 @@ bool HandleCtxSettingsAndAdvanced(HWND hwnd, Win32WindowContext* ctx, int cmd, s
             else if (cmd == IDM_CTX_ABOUT) ctx->view->OpenSettingsCenter(SettingsCategory::kAboutAndDiagnostics);
             InvalidateRect(hwnd, nullptr, FALSE);
     return true;
+}
+
+bool HandleCtxSettingsAndAdvanced(HWND hwnd, Win32WindowContext* ctx, int cmd, std::optional<TaskModel>& sel_task, bool has_sel, const std::string& sel) {
+    if (cmd == IDM_CTX_MEGA_FOLDER_PICKER) return HandleCtxMegaFolderPicker(hwnd, ctx, cmd, sel_task, has_sel, sel);
+    if (cmd == IDM_CTX_MANAGE_DEVICES || cmd == IDM_CTX_TORRENT_BLOCKLIST || cmd == IDM_CTX_TORRENT_RSS) return HandleCtxDevicesAndTorrentCfg(hwnd, ctx, cmd, sel_task, has_sel, sel);
+    if (cmd == IDM_CTX_STATISTICS || cmd == IDM_CTX_TASK_DETAILS || cmd == IDM_CTX_FIRST_RUN_WIZARD || cmd == IDM_CTX_LOAD_THEME_JSON || cmd == IDM_CTX_EXTRACT_7ZIP || cmd == IDM_CTX_TORRENT_FIRST_LAST || cmd == IDM_CTX_TORRENT_LIMITS || cmd == IDM_CTX_TORRENT_SEED_LIMIT) return HandleCtxStatsAndWizard(hwnd, ctx, cmd, sel_task, has_sel, sel);
+    if (cmd == IDM_CTX_MINI_MODE || cmd == IDM_CTX_SETTINGS || cmd == IDM_CTX_BROWSER_STAT || cmd == IDM_CTX_STARTUP_LOG || cmd == IDM_CTX_ABOUT) return HandleCtxMiniModeAndSettings(hwnd, ctx, cmd, sel_task, has_sel, sel);
+    return false;
 }
 
 const std::unordered_map<int, ContextCmdHandler>& GetContextCommandTable() {

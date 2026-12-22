@@ -3,7 +3,6 @@
 #include "remote/lan_send_to.hpp"
 #include "remote/remote_control.hpp"
 #include "engine_torrent/torrent_engine.hpp"
-#include "engine_torrent/torrent_rss_filter.hpp"
 #include "common/crypto_utils.hpp"
 #include "common/json_mini.hpp"
 #include "common/logger.hpp"
@@ -939,21 +938,35 @@ if(tok){show(true);load();timer=setInterval(load,2500)}else{show(false)}
     if (method == "POST" && path == "/api/torrents/rss/filter") {
         auto j = json::Parse(body);
         const std::string xml = j["xml"].as_string();
-        torrent::rss::RssFilterRule rule;
+        std::string include_alt;
         if (j["include"].is_array()) {
-            for (const auto& v : j["include"].as_array()) rule.include_terms.push_back(v.as_string());
+            for (const auto& v : j["include"].as_array()) {
+                const std::string term = v.as_string();
+                if (!term.empty()) {
+                    if (!include_alt.empty()) include_alt.push_back('|');
+                    include_alt += term;
+                }
+            }
         }
+        std::string exclude_words;
         if (j["exclude"].is_array()) {
-            for (const auto& v : j["exclude"].as_array()) rule.exclude_terms.push_back(v.as_string());
+            for (const auto& v : j["exclude"].as_array()) {
+                const std::string term = v.as_string();
+                if (!term.empty()) {
+                    if (!exclude_words.empty()) exclude_words.push_back(' ');
+                    exclude_words += term;
+                }
+            }
         }
-        auto items = torrent::rss::ParseRssFeed(xml);
+        const std::string episode_filter = j["episode"].as_string();
+        auto items = torrent::RssTorrentFeedParser::ParseFeedXml(xml);
         json::Array arr;
         for (const auto& it : items) {
-            if (!torrent::rss::MatchesFilter(it, rule)) continue;
+            if (!torrent::RssTorrentFeedParser::MatchesFilter(it.title, include_alt, exclude_words, episode_filter)) continue;
             json::Object o;
-            o["guid"] = it.guid;
+            o["guid"] = it.id;
             o["title"] = it.title;
-            o["url"] = it.url;
+            o["url"] = it.torrent_url;
             arr.push_back(json::Value(std::move(o)));
         }
         json::Object res;

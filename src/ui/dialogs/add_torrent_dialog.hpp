@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace radium { class DownloadController; }
+namespace radium { class DownloadController; struct TaskModel; }
 namespace radium::torrent { struct TorrentInfo; }
 namespace radium::ui {
 
@@ -15,10 +15,8 @@ class DesktopView;
 
 struct AddTorrentDialogResult {
     std::string save_dir;
-    bool use_incomplete_path{false};
     bool remember_save_path{true};
     std::string category;
-    std::string tags;
     bool start_immediately{true};
     bool add_to_queue_top{false};
     bool skip_hash_check{false};
@@ -28,6 +26,12 @@ struct AddTorrentDialogResult {
     bool never_show_again{false};
     std::vector<uint8_t> file_priorities;
 };
+
+void ApplyAddTorrentDialogResultToTask(
+    TaskModel& task,
+    const torrent::TorrentInfo& tinfo,
+    const AddTorrentDialogResult& dlg_res,
+    DownloadController* controller = nullptr);
 
 bool ShowAddTorrentDialogWin32(
     HWND hwnd_parent,

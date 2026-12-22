@@ -267,6 +267,7 @@ public:
         obj["torrentProxyPasswordEncrypted"] = settings.torrent_proxy_password_encrypted;
         obj["torrentOutgoingInterface"] = settings.torrent_outgoing_interface;
         obj["torrentAnonymousMode"] = settings.torrent_anonymous_mode;
+        obj["torrentSkipAddDialog"] = settings.torrent_skip_add_dialog;
         obj["sponsorblockMode"] = settings.sponsorblock_mode;
         obj["singleUseUrlAutoDetect"] = settings.single_use_url_auto_detect;
         obj["tailRaceEnabled"] = settings.tail_race_enabled;

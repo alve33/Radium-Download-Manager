@@ -87,6 +87,12 @@ struct TorrentSessionSettings {
     bool anonymous_mode{false};
 };
 
+struct TaskLimitOverride {
+    int max_connections{0};
+    int upload_limit_bps{-1};
+    int download_limit_bps{-1};
+};
+
 class TorrentEngine {
 public:
     TorrentEngine() = default;
@@ -124,6 +130,10 @@ public:
         int max_connections,
         int upload_limit_bps,
         int download_limit_bps);
+    static std::optional<TaskLimitOverride> GetTaskLimitOverride(const std::string& task_id);
+    // Strips the leading root folder component for multi-file torrents when content_layout == 2
+    // ("Don't create subfolder"), sanitizing every segment against path traversal.
+    static std::string FlattenTorrentFilePath(std::string_view file_path);
     static Result<void> SetFirstLastPiecePriority(const std::string& task_id, bool high_priority);
     static void SetGlobalUploadLimitBps(int64_t bps);
     static void ApplySessionSettings(const TorrentSessionSettings& settings);

@@ -72,24 +72,9 @@ Result<TaskModel> DesktopView::SubmitAddDownloadDialog(const AddDownloadDialogIn
                 t.task_type = TaskType::kTorrent;
                 t.url = input.url;
                 t.file_name = tinfo.name.empty() ? std::filesystem::path(input.url).filename().string() : tinfo.name;
-                t.save_dir = target_save;
-                t.category = dlg_res.category.empty() ? "Torrents" : dlg_res.category;
-                t.total_bytes = tinfo.selected_bytes();
-                t.torrent_sequential = dlg_res.sequential_download;
-                t.torrent_first_last_priority = dlg_res.first_last_piece_priority;
-                t.torrent_skip_hash_check = dlg_res.skip_hash_check;
-                t.torrent_content_layout = dlg_res.content_layout;
-                if (dlg_res.add_to_queue_top) t.queue_order = -1;
-                for (const auto& file : tinfo.files) {
-                    t.torrent_file_paths.push_back(file.relative_path.generic_string());
-                    t.torrent_file_selection.push_back(file.selected ? 1 : 0);
-                    t.torrent_file_priorities.push_back(file.selected ? file.priority : 0);
-                }
+                ApplyAddTorrentDialogResultToTask(t, tinfo, dlg_res, &m_controller);
                 auto res = m_controller.AddTask(std::move(t), start_torrent, false);
                 if (res.ok()) {
-                    if (dlg_res.remember_save_path) {
-                        m_controller.RememberDownloadDirectory(target_save);
-                    }
                     m_selected_task_id = res.value->task_id;
                     ScrollTaskIntoView(res.value->task_id, true);
                     m_last_feedback_message = "Added download: " + res.value->file_name;

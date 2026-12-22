@@ -442,7 +442,7 @@ LRESULT HandleCommandMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
     return 0;
 }
 
-LRESULT HandlePointerAndKeyboard(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
+LRESULT HandleHoverDragWheelMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
     (void)hwnd; (void)wParam; (void)lParam; (void)ctx;
     switch (msg) {
         case WM_SETCURSOR: {
@@ -635,106 +635,259 @@ LRESULT HandlePointerAndKeyboard(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         case WM_VSCROLL: {
             return 0;
         }
-        case WM_LBUTTONDOWN:
-        case WM_LBUTTONDBLCLK: {
-            int x = GET_X_LPARAM(lParam);
-            int y = GET_Y_LPARAM(lParam);
-            if (!ctx->conflict_dialog_task_id.empty()) {
-                if (ctx->conflict_dialog_processing) {
-                    return 0;
-                }
-                RECT cr{}; GetClientRect(hwnd, &cr);
-                auto lay = ComputeConflictDialogLayout(cr.right, cr.bottom, GetDpiForWindow(hwnd));
-                auto inside = [x, y](const RECT& r) { return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom; };
-                if (inside(lay.close) || inside(lay.abort)) ResolveConflictDialog(*ctx, ConflictPolicy::kFailIfExists);
-                else if (inside(lay.rename)) ResolveConflictDialog(*ctx, ConflictPolicy::kAutoRename);
-                else if (inside(lay.overwrite)) ResolveConflictDialog(*ctx, ConflictPolicy::kOverwrite);
-                else if (inside(lay.checkbox)) ctx->conflict_dialog_remember = !ctx->conflict_dialog_remember;
+    }
+    handled = false;
+    return 0;
+}
+
+LRESULT HandleKeyboardShortcutMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
+    (void)hwnd; (void)wParam; (void)lParam; (void)ctx;
+    switch (msg) {
+        case WM_KEYDOWN: {
+            bool ctrl_down = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            bool shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (wParam == VK_ESCAPE && !ctx->conflict_dialog_task_id.empty()) {
+                ResolveConflictDialog(*ctx, ConflictPolicy::kFailIfExists);
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
-            size_t scroll_offset = ctx->view->GetScrollOffset();
+            if (wParam == VK_ESCAPE && ctx->view->IsSettingsCenterOpen()) {
+                ctx->view->CloseSettingsCenter(true);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (ctrl_down && (wParam == 'K' || wParam == 'F')) {
+                if (ctx->hSearchEdit) {
+                    SetFocus(ctx->hSearchEdit);
+                    SendMessageW(ctx->hSearchEdit, EM_SETSEL, 0, -1);
+                }
+                return 0;
+            } else if (ctrl_down && wParam == 'N') {
+                ShowAddUrlQuickDialogWin32(hwnd, *ctx->view, *ctx->controller);
+            } else if (ctrl_down && wParam == VK_OEM_COMMA) {
+                ctx->view->OpenSettingsCenter(SettingsCategory::kGeneral);
+            } else if (wParam == VK_DOWN) ctx->view->HandleKeyShortcut("VK_DOWN");
+            else if (wParam == VK_UP) ctx->view->HandleKeyShortcut("VK_UP");
+            else if (wParam == VK_HOME) ctx->view->HandleKeyShortcut("VK_HOME");
+            else if (wParam == VK_END) ctx->view->HandleKeyShortcut("VK_END");
+            else if (wParam == VK_SPACE) ctx->view->HandleKeyShortcut("VK_SPACE");
+            else if (wParam == VK_DELETE) {
+                if (shift_down) {
+                    ctx->view->HandleKeyShortcut("Shift+Delete");
+                } else {
+                    ctx->view->HandleKeyShortcut("VK_DELETE");
+                }
+            } else if (wParam == VK_F5) ctx->view->HandleKeyShortcut("VK_F5");
+            else if (wParam == VK_RETURN) ctx->view->ActionOpenCompletedFile(false);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+    }
+    handled = false;
+    return 0;
+}
 
-            // Custom Slim Scrollbar Hit Test
-            auto geom = ctx->view->ComputeLayoutGeometry(scroll_offset);
-            const bool on_scrollbar = (x >= geom.table_body_rect.right - 16 && x <= geom.table_body_rect.right && y >= geom.table_body_rect.top && y <= geom.table_body_rect.bottom);
-            if (on_scrollbar) {
-                const auto& all_tasks = ctx->view->GetFilteredAndSortedSummaries();
-                int row_h_calc = std::max(1, geom.task_row_height);
-                size_t visible_count = static_cast<size_t>(std::max(1, geom.table_body_rect.height() / row_h_calc));
-                if (all_tasks.size() > visible_count) {
-                    size_t max_offset = all_tasks.size() - visible_count;
-                    int track_top = geom.table_body_rect.top + 4;
-                    int track_bottom = geom.table_body_rect.bottom - 4;
-                    int track_h = std::max(10, track_bottom - track_top);
-                    int thumb_h = std::max(24, static_cast<int>(track_h * visible_count / all_tasks.size()));
-                    int thumb_travel = track_h - thumb_h;
-                    int thumb_y = track_top + (thumb_travel > 0 ? static_cast<int>(thumb_travel * std::min(scroll_offset, max_offset) / max_offset) : 0);
-
-                    if (y >= thumb_y && y <= thumb_y + thumb_h) {
-                        ctx->is_dragging_vscroll = true;
-                        ctx->vscroll_drag_start_y = y;
-                        ctx->vscroll_drag_start_offset = scroll_offset;
-                        SetCapture(hwnd);
-                        return 0;
-                    } else if (y < thumb_y) {
-                        ctx->view->ScrollBy(-static_cast<int>(visible_count));
-                        InvalidateRect(hwnd, nullptr, FALSE);
-                        return 0;
-                    } else {
-                        ctx->view->ScrollBy(static_cast<int>(visible_count));
-                        InvalidateRect(hwnd, nullptr, FALSE);
-                        return 0;
+bool HandleSettingsCenterExtraControls(HWND hwnd, Win32WindowContext* ctx, const HitTestResult& hit, const SettingItemView* clicked_itm) {
+                    if (clicked_itm && clicked_itm->control_type == SettingControlType::kActionButton &&
+                        hit.task_id == "debrid_set_key") {
+                        std::wstring val;
+                        if (ShowSimpleInputDialogWin32(hwnd, L"Debrid API Key", L"Enter API key for selected Debrid provider:", L"", val)) {
+                            std::string plain = WToUtf8(val);
+                            if (plain.empty()) {
+                                auto d = ctx->view->GetDraftSettings();
+                                d.debrid_api_key_encrypted.clear();
+                                (void)ctx->controller->UpdateSettings(d);
+                            } else {
+                                auto enc = CryptoUtils::ProtectSecret(plain);
+                                if (enc.ok()) {
+                                    auto d = ctx->view->GetDraftSettings();
+                                    d.debrid_api_key_encrypted = CryptoUtils::Base64Encode(
+                                        std::string_view(reinterpret_cast<const char*>(enc.value->data()), enc.value->size()));
+                                    (void)ctx->controller->UpdateSettings(d);
+                                }
+                            }
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        }
+                        return true;
                     }
-                }
-            }
+                    if (clicked_itm && clicked_itm->control_type == SettingControlType::kDropdown) {
+                        RECT ctrl_rc = ToWinRect(clicked_itm->control_rect);
+                        POINT pt{ctrl_rc.left, ctrl_rc.bottom + 2};
+                        ClientToScreen(hwnd, &pt);
+                        HMENU hMenu = CreatePopupMenu();
+                        if (hit.task_id == "theme") {
+                            const auto& current_theme = ctx->view->GetDraftSettings().theme;
+                            AppendMenuW(hMenu, MF_STRING | (current_theme == "system" ? MF_CHECKED : 0), 1, L"System (follow Windows)");
+                            AppendMenuW(hMenu, MF_STRING | (current_theme == "light" ? MF_CHECKED : 0), 2, L"Light");
+                            AppendMenuW(hMenu, MF_STRING | (current_theme == "dark" || current_theme == "coral_dark" ? MF_CHECKED : 0), 3, L"Dark");
+                            int choice = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
+                            DestroyMenu(hMenu);
+                            if (choice == 1) ctx->view->SetDraftSettingByKey("theme", "system");
+                            else if (choice == 2) ctx->view->SetDraftSettingByKey("theme", "light");
+                            else if (choice == 3) ctx->view->SetDraftSettingByKey("theme", "dark");
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return true;
+                        } else if (hit.task_id == "conflict_policy") {
+                            auto pol = ctx->view->GetDraftSettings().conflict_policy;
+                            AppendMenuW(hMenu, MF_STRING | (pol == ConflictPolicy::kAutoRename ? MF_CHECKED : 0), 1, L"Auto-Rename (Numbered Copy)");
+                            AppendMenuW(hMenu, MF_STRING | (pol == ConflictPolicy::kOverwrite ? MF_CHECKED : 0), 2, L"Overwrite Existing File");
+                            AppendMenuW(hMenu, MF_STRING | (pol == ConflictPolicy::kFailIfExists ? MF_CHECKED : 0), 3, L"Skip if Exists");
+                            AppendMenuW(hMenu, MF_STRING | (pol == ConflictPolicy::kPrompt ? MF_CHECKED : 0), 4, L"Ask When File Exists");
+                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
+                            DestroyMenu(hMenu);
+                            if (c == 1) ctx->view->SetDraftSettingByKey("conflict_policy", "auto_rename");
+                            else if (c == 2) ctx->view->SetDraftSettingByKey("conflict_policy", "overwrite");
+                            else if (c == 3) ctx->view->SetDraftSettingByKey("conflict_policy", "fail_if_exists");
+                            else if (c == 4) ctx->view->SetDraftSettingByKey("conflict_policy", "prompt");
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return true;
+                        } else if (hit.task_id == "proxy_mode") {
+                            auto pm = ctx->view->GetDraftSettings().proxy_mode;
+                            AppendMenuW(hMenu, MF_STRING | (pm == "direct" ? MF_CHECKED : 0), 1, L"Direct (No Proxy)");
+                            AppendMenuW(hMenu, MF_STRING | (pm == "system" ? MF_CHECKED : 0), 2, L"Use Windows System Proxy");
+                            AppendMenuW(hMenu, MF_STRING | (pm == "manual" ? MF_CHECKED : 0), 3, L"Manual HTTP/SOCKS Proxy");
+                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
+                            DestroyMenu(hMenu);
+                            if (c == 1) ctx->view->SetDraftSettingByKey("proxy_mode", "direct");
+                            else if (c == 2) ctx->view->SetDraftSettingByKey("proxy_mode", "system");
+                            else if (c == 3) {
+                                auto current = ctx->view->GetDraftSettings().proxy_server;
+                                std::wstring proxy_value;
+                                if (ShowSimpleInputDialogWin32(hwnd, L"Manual Proxy Server",
+                                    L"Enter the HTTP proxy host and port (for example 127.0.0.1:8080):",
+                                    Utf8ToW(current), proxy_value)) {
+                                    auto saved_proxy = ctx->view->SetDraftSettingByKey("proxy_server", WToUtf8(proxy_value));
+                                    if (saved_proxy.ok() && !proxy_value.empty()) ctx->view->SetDraftSettingByKey("proxy_mode", "manual");
+                                }
+                            }
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return true;
+                        } else if (hit.task_id == "default_connections_per_task") {
+                            auto conns = ctx->view->GetDraftSettings().default_connections_per_task;
+                            const uint32_t presets[] = {1, 2, 4, 8, 16, 24, 32};
+                            for (size_t i = 0; i < 7; ++i) {
+                                std::wstring lbl = std::to_wstring(presets[i]) + L" Connections" + (presets[i] == 8 ? L" (Recommended)" : L"");
+                                AppendMenuW(hMenu, MF_STRING | (conns == presets[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(10 + i), lbl.c_str());
+                            }
+                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
+                            DestroyMenu(hMenu);
+                            if (c >= 10 && c < 17) {
+                                ctx->view->SetDraftSettingByKey("default_connections_per_task", std::to_string(presets[c - 10]));
+                            }
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return true;
+                        } else if (hit.task_id == "max_concurrent_tasks") {
+                            auto mc = ctx->view->GetDraftSettings().max_concurrent_tasks;
+                            const uint32_t presets[] = {1, 2, 3, 4, 5, 6, 8, 10, 12, 16};
+                            for (size_t i = 0; i < 10; ++i) {
+                                std::wstring lbl = std::to_wstring(presets[i]) + L" Tasks" + (presets[i] == 3 ? L" (Default)" : (presets[i] == 6 ? L" (Recommended)" : L""));
+                                AppendMenuW(hMenu, MF_STRING | (mc == presets[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(20 + i), lbl.c_str());
+                            }
+                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
+                            DestroyMenu(hMenu);
+                            if (c >= 20 && c < 30) {
+                                ctx->view->SetDraftSettingByKey("max_concurrent_tasks", std::to_string(presets[c - 20]));
+                            }
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return true;
+                        } else if (hit.task_id == "max_auto_retries") {
+                            auto retries = ctx->view->GetDraftSettings().max_auto_retries;
+                            const uint32_t presets[] = {0, 1, 2, 3, 5, 8, 10, 15, 20, 30, 50};
+                            for (size_t i = 0; i < 11; ++i) {
+                                std::wstring lbl = (presets[i] == 0) ? L"0 (No Retries)" : (std::to_wstring(presets[i]) + L" Retries" + (presets[i] == 5 ? L" (Default)" : L""));
+                                AppendMenuW(hMenu, MF_STRING | (retries == presets[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(80 + i), lbl.c_str());
+                            }
+                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
+                            DestroyMenu(hMenu);
+                            if (c >= 80 && c < 91) {
+                                ctx->view->SetDraftSettingByKey("max_auto_retries", std::to_string(presets[c - 80]));
+                            }
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return true;
+                        } else if (hit.task_id == "retry_interval_sec") {
+                            auto sec = ctx->view->GetDraftSettings().retry_interval_sec;
+                            const uint32_t presets[] = {5, 10, 15, 30, 60, 120};
+                            for (size_t i = 0; i < 6; ++i) {
+                                std::wstring lbl = std::to_wstring(presets[i]) + L" Seconds" + (presets[i] == 15 ? L" (Default)" : L"");
+                                AppendMenuW(hMenu, MF_STRING | (sec == presets[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(100 + i), lbl.c_str());
+                            }
+                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
+                            DestroyMenu(hMenu);
+                            if (c >= 100 && c < 106) {
+                                ctx->view->SetDraftSettingByKey("retry_interval_sec", std::to_string(presets[c - 100]));
+                            }
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return true;
+                        } else if (hit.task_id == "min_split_bytes") {
+                            auto msb = ctx->view->GetDraftSettings().min_split_bytes;
+                            const uint64_t presets[] = {65536ULL, 131072ULL, 262144ULL, 524288ULL, 1048576ULL, 2097152ULL, 5242880ULL};
+                            const wchar_t* lbls[] = {L"64 KiB", L"128 KiB (Default)", L"256 KiB", L"512 KiB", L"1 MiB", L"2 MiB", L"5 MiB"};
+                            for (size_t i = 0; i < 7; ++i) {
+                                AppendMenuW(hMenu, MF_STRING | (msb == presets[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(110 + i), lbls[i]);
+                            }
+                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
+                            DestroyMenu(hMenu);
+                            if (c >= 110 && c < 117) {
+                                ctx->view->SetDraftSettingByKey("min_split_bytes", std::to_string(presets[c - 110]));
+                            }
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return true;
+                        } else if (hit.task_id == "speed_limit_bps") {
+                            auto sp = ctx->view->GetDraftSettings().speed_limit_bps;
+                            struct SpDef { uint64_t bps; const wchar_t* lbl; };
+                            const SpDef sp_presets[] = {
+                                {0ULL, L"Unlimited"},
+                                {1048576ULL, L"1 MB/s (8 Mbps)"},
+                                {5242880ULL, L"5 MB/s (40 Mbps)"},
+                                {10485760ULL, L"10 MB/s (80 Mbps)"},
+                                {26214400ULL, L"25 MB/s (200 Mbps)"},
+                                {52428800ULL, L"50 MB/s (400 Mbps)"}
+                            };
+                            for (size_t i = 0; i < 6; ++i) {
+                                AppendMenuW(hMenu, MF_STRING | (sp == sp_presets[i].bps ? MF_CHECKED : 0), static_cast<UINT_PTR>(30 + i), sp_presets[i].lbl);
+                            }
+                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
+                            DestroyMenu(hMenu);
+                            if (c >= 30 && c < 36) {
+                                ctx->view->SetDraftSettingByKey("speed_limit_bps", std::to_string(sp_presets[c - 30].bps));
+                            }
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return true;
+                        } else if (hit.task_id == "stall_timeout_ms") {
+                            auto st = ctx->view->GetDraftSettings().stall_timeout_ms;
+                            const int timeouts[] = {1500, 3000, 5000, 10000, 15000};
+                            for (size_t i = 0; i < 5; ++i) {
+                                std::wstring lbl = std::to_wstring(timeouts[i] / 1000) + L" Seconds" + (timeouts[i] == 3000 ? L" (Default)" : L"");
+                                AppendMenuW(hMenu, MF_STRING | (st == timeouts[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(40 + i), lbl.c_str());
+                            }
+                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
+                            DestroyMenu(hMenu);
+                            if (c >= 40 && c < 45) {
+                                ctx->view->SetDraftSettingByKey("stall_timeout_ms", std::to_string(timeouts[c - 40]));
+                            }
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return true;
+                        } else if (hit.task_id == "queue_completion_action") {
+                            auto qa = ctx->view->GetDraftSettings().queue_completion_action;
+                            AppendMenuW(hMenu, MF_STRING | (qa == "NONE" ? MF_CHECKED : 0), 51, L"None (Do Nothing)");
+                            AppendMenuW(hMenu, MF_STRING | (qa == "SLEEP" ? MF_CHECKED : 0), 52, L"Put PC to Sleep");
+                            AppendMenuW(hMenu, MF_STRING | (qa == "SHUTDOWN" ? MF_CHECKED : 0), 53, L"Shutdown PC");
+                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
+                            DestroyMenu(hMenu);
+                            if (c == 51) ctx->view->SetDraftSettingByKey("queue_completion_action", "NONE");
+                            else if (c == 52) ctx->view->SetDraftSettingByKey("queue_completion_action", "SLEEP");
+                            else if (c == 53) ctx->view->SetDraftSettingByKey("queue_completion_action", "SHUTDOWN");
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return true;
+                        } else {
+                            DestroyMenu(hMenu);
+                        }
+                    }
+    return false;
+}
 
-            int div_idx = ctx->view->HitTestColumnDivider(x, y, scroll_offset);
-            if (div_idx >= 0 && msg == WM_LBUTTONDOWN) {
-                SetCapture(hwnd);
-                ctx->view->StartColumnResize(div_idx, x);
-                return 0;
-            }
-
-            auto hit = ctx->view->HitTestPoint(x, y, scroll_offset);
-            if (hit.type == HitTargetType::kSidebarLanguageButton) {
-                if (msg == WM_LBUTTONDOWN) {
-                    ctx->language_button_pressed = true;
-                }
-                return 0;
-            }
-            if (hit.type == HitTargetType::kThemeToggleButton) {
-                auto changed = ctx->view->ToggleTheme();
-                if (changed.ok()) {
-                    const auto cur_s = ctx->controller->GetSettings();
-                    const std::string active_preset = cur_s.theme_preset.empty() ? cur_s.theme : cur_s.theme_preset;
-                    ctx->view->SetTheme(active_preset, IsWindowsAppThemeLight());
-                    ApplyNativeWindowTheme(hwnd, ctx->view->GetPalette());
-                    ApplyThemePresetById(hwnd, active_preset);
-                }
-                InvalidateRect(hwnd, nullptr, TRUE);
-                return 0;
-            }
-            if (hit.type == HitTargetType::kToolsMenuButton && msg == WM_LBUTTONDOWN) {
-                geom = ctx->view->ComputeLayoutGeometry(scroll_offset);
-                POINT pt{geom.tools_button_rect.left, geom.tools_button_rect.bottom + 2};
-                ClientToScreen(hwnd, &pt);
-                ShowGlobalToolsMenuWin32(hwnd, ctx, pt);
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
-            }
-
-            // Track pressed toolbar button for press animation feedback
-            if (msg == WM_LBUTTONDOWN) {
-                int new_pressed = -1;
-                if (hit.type == HitTargetType::kToolbarButton) new_pressed = hit.index;
-                else if (hit.type == HitTargetType::kAddDownloadButton) new_pressed = 0;
-                else if (hit.type == HitTargetType::kThemeToggleButton) new_pressed = -2;
-                ctx->view->GetAnimationState().pressed_toolbar_idx = new_pressed;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-
-            if (ctx->view->IsSettingsCenterOpen()) {
+LRESULT HandleSettingsCenterClick(HWND hwnd, UINT msg, Win32WindowContext* ctx, const HitTestResult& hit, int x, int y, size_t scroll_offset) {
+    (void)msg; (void)x; (void)y; (void)scroll_offset;
                 if (hit.type == HitTargetType::kSettingsItemControl) {
                     if (hit.task_id == "default_download_dir") {
                         std::string chosen_dir = ctx->view->GetDraftSettings().default_download_dir;
@@ -874,201 +1027,7 @@ LRESULT HandlePointerAndKeyboard(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                         }
                         return 0;
                     }
-                    if (clicked_itm && clicked_itm->control_type == SettingControlType::kActionButton &&
-                        hit.task_id == "debrid_set_key") {
-                        std::wstring val;
-                        if (ShowSimpleInputDialogWin32(hwnd, L"Debrid API Key", L"Enter API key for selected Debrid provider:", L"", val)) {
-                            std::string plain = WToUtf8(val);
-                            if (plain.empty()) {
-                                auto d = ctx->view->GetDraftSettings();
-                                d.debrid_api_key_encrypted.clear();
-                                (void)ctx->controller->UpdateSettings(d);
-                            } else {
-                                auto enc = CryptoUtils::ProtectSecret(plain);
-                                if (enc.ok()) {
-                                    auto d = ctx->view->GetDraftSettings();
-                                    d.debrid_api_key_encrypted = CryptoUtils::Base64Encode(
-                                        std::string_view(reinterpret_cast<const char*>(enc.value->data()), enc.value->size()));
-                                    (void)ctx->controller->UpdateSettings(d);
-                                }
-                            }
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                        }
-                        return 0;
-                    }
-                    if (clicked_itm && clicked_itm->control_type == SettingControlType::kDropdown) {
-                        RECT ctrl_rc = ToWinRect(clicked_itm->control_rect);
-                        POINT pt{ctrl_rc.left, ctrl_rc.bottom + 2};
-                        ClientToScreen(hwnd, &pt);
-                        HMENU hMenu = CreatePopupMenu();
-                        if (hit.task_id == "theme") {
-                            const auto& current_theme = ctx->view->GetDraftSettings().theme;
-                            AppendMenuW(hMenu, MF_STRING | (current_theme == "system" ? MF_CHECKED : 0), 1, L"System (follow Windows)");
-                            AppendMenuW(hMenu, MF_STRING | (current_theme == "light" ? MF_CHECKED : 0), 2, L"Light");
-                            AppendMenuW(hMenu, MF_STRING | (current_theme == "dark" || current_theme == "coral_dark" ? MF_CHECKED : 0), 3, L"Dark");
-                            int choice = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (choice == 1) ctx->view->SetDraftSettingByKey("theme", "system");
-                            else if (choice == 2) ctx->view->SetDraftSettingByKey("theme", "light");
-                            else if (choice == 3) ctx->view->SetDraftSettingByKey("theme", "dark");
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return 0;
-                        } else if (hit.task_id == "conflict_policy") {
-                            auto pol = ctx->view->GetDraftSettings().conflict_policy;
-                            AppendMenuW(hMenu, MF_STRING | (pol == ConflictPolicy::kAutoRename ? MF_CHECKED : 0), 1, L"Auto-Rename (Numbered Copy)");
-                            AppendMenuW(hMenu, MF_STRING | (pol == ConflictPolicy::kOverwrite ? MF_CHECKED : 0), 2, L"Overwrite Existing File");
-                            AppendMenuW(hMenu, MF_STRING | (pol == ConflictPolicy::kFailIfExists ? MF_CHECKED : 0), 3, L"Skip if Exists");
-                            AppendMenuW(hMenu, MF_STRING | (pol == ConflictPolicy::kPrompt ? MF_CHECKED : 0), 4, L"Ask When File Exists");
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c == 1) ctx->view->SetDraftSettingByKey("conflict_policy", "auto_rename");
-                            else if (c == 2) ctx->view->SetDraftSettingByKey("conflict_policy", "overwrite");
-                            else if (c == 3) ctx->view->SetDraftSettingByKey("conflict_policy", "fail_if_exists");
-                            else if (c == 4) ctx->view->SetDraftSettingByKey("conflict_policy", "prompt");
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return 0;
-                        } else if (hit.task_id == "proxy_mode") {
-                            auto pm = ctx->view->GetDraftSettings().proxy_mode;
-                            AppendMenuW(hMenu, MF_STRING | (pm == "direct" ? MF_CHECKED : 0), 1, L"Direct (No Proxy)");
-                            AppendMenuW(hMenu, MF_STRING | (pm == "system" ? MF_CHECKED : 0), 2, L"Use Windows System Proxy");
-                            AppendMenuW(hMenu, MF_STRING | (pm == "manual" ? MF_CHECKED : 0), 3, L"Manual HTTP/SOCKS Proxy");
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c == 1) ctx->view->SetDraftSettingByKey("proxy_mode", "direct");
-                            else if (c == 2) ctx->view->SetDraftSettingByKey("proxy_mode", "system");
-                            else if (c == 3) {
-                                auto current = ctx->view->GetDraftSettings().proxy_server;
-                                std::wstring proxy_value;
-                                if (ShowSimpleInputDialogWin32(hwnd, L"Manual Proxy Server",
-                                    L"Enter the HTTP proxy host and port (for example 127.0.0.1:8080):",
-                                    Utf8ToW(current), proxy_value)) {
-                                    auto saved_proxy = ctx->view->SetDraftSettingByKey("proxy_server", WToUtf8(proxy_value));
-                                    if (saved_proxy.ok() && !proxy_value.empty()) ctx->view->SetDraftSettingByKey("proxy_mode", "manual");
-                                }
-                            }
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return 0;
-                        } else if (hit.task_id == "default_connections_per_task") {
-                            auto conns = ctx->view->GetDraftSettings().default_connections_per_task;
-                            const uint32_t presets[] = {1, 2, 4, 8, 16, 24, 32};
-                            for (size_t i = 0; i < 7; ++i) {
-                                std::wstring lbl = std::to_wstring(presets[i]) + L" Connections" + (presets[i] == 8 ? L" (Recommended)" : L"");
-                                AppendMenuW(hMenu, MF_STRING | (conns == presets[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(10 + i), lbl.c_str());
-                            }
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c >= 10 && c < 17) {
-                                ctx->view->SetDraftSettingByKey("default_connections_per_task", std::to_string(presets[c - 10]));
-                            }
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return 0;
-                        } else if (hit.task_id == "max_concurrent_tasks") {
-                            auto mc = ctx->view->GetDraftSettings().max_concurrent_tasks;
-                            const uint32_t presets[] = {1, 2, 3, 4, 5, 6, 8, 10, 12, 16};
-                            for (size_t i = 0; i < 10; ++i) {
-                                std::wstring lbl = std::to_wstring(presets[i]) + L" Tasks" + (presets[i] == 3 ? L" (Default)" : (presets[i] == 6 ? L" (Recommended)" : L""));
-                                AppendMenuW(hMenu, MF_STRING | (mc == presets[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(20 + i), lbl.c_str());
-                            }
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c >= 20 && c < 30) {
-                                ctx->view->SetDraftSettingByKey("max_concurrent_tasks", std::to_string(presets[c - 20]));
-                            }
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return 0;
-                        } else if (hit.task_id == "max_auto_retries") {
-                            auto retries = ctx->view->GetDraftSettings().max_auto_retries;
-                            const uint32_t presets[] = {0, 1, 2, 3, 5, 8, 10, 15, 20, 30, 50};
-                            for (size_t i = 0; i < 11; ++i) {
-                                std::wstring lbl = (presets[i] == 0) ? L"0 (No Retries)" : (std::to_wstring(presets[i]) + L" Retries" + (presets[i] == 5 ? L" (Default)" : L""));
-                                AppendMenuW(hMenu, MF_STRING | (retries == presets[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(80 + i), lbl.c_str());
-                            }
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c >= 80 && c < 91) {
-                                ctx->view->SetDraftSettingByKey("max_auto_retries", std::to_string(presets[c - 80]));
-                            }
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return 0;
-                        } else if (hit.task_id == "retry_interval_sec") {
-                            auto sec = ctx->view->GetDraftSettings().retry_interval_sec;
-                            const uint32_t presets[] = {5, 10, 15, 30, 60, 120};
-                            for (size_t i = 0; i < 6; ++i) {
-                                std::wstring lbl = std::to_wstring(presets[i]) + L" Seconds" + (presets[i] == 15 ? L" (Default)" : L"");
-                                AppendMenuW(hMenu, MF_STRING | (sec == presets[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(100 + i), lbl.c_str());
-                            }
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c >= 100 && c < 106) {
-                                ctx->view->SetDraftSettingByKey("retry_interval_sec", std::to_string(presets[c - 100]));
-                            }
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return 0;
-                        } else if (hit.task_id == "min_split_bytes") {
-                            auto msb = ctx->view->GetDraftSettings().min_split_bytes;
-                            const uint64_t presets[] = {65536ULL, 131072ULL, 262144ULL, 524288ULL, 1048576ULL, 2097152ULL, 5242880ULL};
-                            const wchar_t* lbls[] = {L"64 KiB", L"128 KiB (Default)", L"256 KiB", L"512 KiB", L"1 MiB", L"2 MiB", L"5 MiB"};
-                            for (size_t i = 0; i < 7; ++i) {
-                                AppendMenuW(hMenu, MF_STRING | (msb == presets[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(110 + i), lbls[i]);
-                            }
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c >= 110 && c < 117) {
-                                ctx->view->SetDraftSettingByKey("min_split_bytes", std::to_string(presets[c - 110]));
-                            }
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return 0;
-                        } else if (hit.task_id == "speed_limit_bps") {
-                            auto sp = ctx->view->GetDraftSettings().speed_limit_bps;
-                            struct SpDef { uint64_t bps; const wchar_t* lbl; };
-                            const SpDef sp_presets[] = {
-                                {0ULL, L"Unlimited"},
-                                {1048576ULL, L"1 MB/s (8 Mbps)"},
-                                {5242880ULL, L"5 MB/s (40 Mbps)"},
-                                {10485760ULL, L"10 MB/s (80 Mbps)"},
-                                {26214400ULL, L"25 MB/s (200 Mbps)"},
-                                {52428800ULL, L"50 MB/s (400 Mbps)"}
-                            };
-                            for (size_t i = 0; i < 6; ++i) {
-                                AppendMenuW(hMenu, MF_STRING | (sp == sp_presets[i].bps ? MF_CHECKED : 0), static_cast<UINT_PTR>(30 + i), sp_presets[i].lbl);
-                            }
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c >= 30 && c < 36) {
-                                ctx->view->SetDraftSettingByKey("speed_limit_bps", std::to_string(sp_presets[c - 30].bps));
-                            }
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return 0;
-                        } else if (hit.task_id == "stall_timeout_ms") {
-                            auto st = ctx->view->GetDraftSettings().stall_timeout_ms;
-                            const int timeouts[] = {1500, 3000, 5000, 10000, 15000};
-                            for (size_t i = 0; i < 5; ++i) {
-                                std::wstring lbl = std::to_wstring(timeouts[i] / 1000) + L" Seconds" + (timeouts[i] == 3000 ? L" (Default)" : L"");
-                                AppendMenuW(hMenu, MF_STRING | (st == timeouts[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(40 + i), lbl.c_str());
-                            }
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c >= 40 && c < 45) {
-                                ctx->view->SetDraftSettingByKey("stall_timeout_ms", std::to_string(timeouts[c - 40]));
-                            }
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return 0;
-                        } else if (hit.task_id == "queue_completion_action") {
-                            auto qa = ctx->view->GetDraftSettings().queue_completion_action;
-                            AppendMenuW(hMenu, MF_STRING | (qa == "NONE" ? MF_CHECKED : 0), 51, L"None (Do Nothing)");
-                            AppendMenuW(hMenu, MF_STRING | (qa == "SLEEP" ? MF_CHECKED : 0), 52, L"Put PC to Sleep");
-                            AppendMenuW(hMenu, MF_STRING | (qa == "SHUTDOWN" ? MF_CHECKED : 0), 53, L"Shutdown PC");
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c == 51) ctx->view->SetDraftSettingByKey("queue_completion_action", "NONE");
-                            else if (c == 52) ctx->view->SetDraftSettingByKey("queue_completion_action", "SLEEP");
-                            else if (c == 53) ctx->view->SetDraftSettingByKey("queue_completion_action", "SHUTDOWN");
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return 0;
-                        } else {
-                            DestroyMenu(hMenu);
-                        }
-                    }
+                    if (HandleSettingsCenterExtraControls(hwnd, ctx, hit, clicked_itm)) return 0;
                 }
                 if (hit.type == HitTargetType::kSettingsRestoreDefaultsButton) {
                     if (MessageBoxW(hwnd, L"Restore all Radium settings to their factory defaults?", L"Confirm Restore Defaults", MB_YESNO | MB_ICONQUESTION) == IDYES) {
@@ -1080,6 +1039,113 @@ LRESULT HandlePointerAndKeyboard(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 ctx->view->HandleMouseClick(x, y, msg == WM_LBUTTONDBLCLK, scroll_offset);
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
+    return 0;
+}
+
+LRESULT HandleLeftButtonDownMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
+    (void)hwnd; (void)wParam; (void)lParam; (void)ctx;
+    switch (msg) {
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
+            int x = GET_X_LPARAM(lParam);
+            int y = GET_Y_LPARAM(lParam);
+            if (!ctx->conflict_dialog_task_id.empty()) {
+                if (ctx->conflict_dialog_processing) {
+                    return 0;
+                }
+                RECT cr{}; GetClientRect(hwnd, &cr);
+                auto lay = ComputeConflictDialogLayout(cr.right, cr.bottom, GetDpiForWindow(hwnd));
+                auto inside = [x, y](const RECT& r) { return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom; };
+                if (inside(lay.close) || inside(lay.abort)) ResolveConflictDialog(*ctx, ConflictPolicy::kFailIfExists);
+                else if (inside(lay.rename)) ResolveConflictDialog(*ctx, ConflictPolicy::kAutoRename);
+                else if (inside(lay.overwrite)) ResolveConflictDialog(*ctx, ConflictPolicy::kOverwrite);
+                else if (inside(lay.checkbox)) ctx->conflict_dialog_remember = !ctx->conflict_dialog_remember;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            size_t scroll_offset = ctx->view->GetScrollOffset();
+
+            // Custom Slim Scrollbar Hit Test
+            auto geom = ctx->view->ComputeLayoutGeometry(scroll_offset);
+            const bool on_scrollbar = (x >= geom.table_body_rect.right - 16 && x <= geom.table_body_rect.right && y >= geom.table_body_rect.top && y <= geom.table_body_rect.bottom);
+            if (on_scrollbar) {
+                const auto& all_tasks = ctx->view->GetFilteredAndSortedSummaries();
+                int row_h_calc = std::max(1, geom.task_row_height);
+                size_t visible_count = static_cast<size_t>(std::max(1, geom.table_body_rect.height() / row_h_calc));
+                if (all_tasks.size() > visible_count) {
+                    size_t max_offset = all_tasks.size() - visible_count;
+                    int track_top = geom.table_body_rect.top + 4;
+                    int track_bottom = geom.table_body_rect.bottom - 4;
+                    int track_h = std::max(10, track_bottom - track_top);
+                    int thumb_h = std::max(24, static_cast<int>(track_h * visible_count / all_tasks.size()));
+                    int thumb_travel = track_h - thumb_h;
+                    int thumb_y = track_top + (thumb_travel > 0 ? static_cast<int>(thumb_travel * std::min(scroll_offset, max_offset) / max_offset) : 0);
+
+                    if (y >= thumb_y && y <= thumb_y + thumb_h) {
+                        ctx->is_dragging_vscroll = true;
+                        ctx->vscroll_drag_start_y = y;
+                        ctx->vscroll_drag_start_offset = scroll_offset;
+                        SetCapture(hwnd);
+                        return 0;
+                    } else if (y < thumb_y) {
+                        ctx->view->ScrollBy(-static_cast<int>(visible_count));
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    } else {
+                        ctx->view->ScrollBy(static_cast<int>(visible_count));
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                }
+            }
+
+            int div_idx = ctx->view->HitTestColumnDivider(x, y, scroll_offset);
+            if (div_idx >= 0 && msg == WM_LBUTTONDOWN) {
+                SetCapture(hwnd);
+                ctx->view->StartColumnResize(div_idx, x);
+                return 0;
+            }
+
+            auto hit = ctx->view->HitTestPoint(x, y, scroll_offset);
+            if (hit.type == HitTargetType::kSidebarLanguageButton) {
+                if (msg == WM_LBUTTONDOWN) {
+                    ctx->language_button_pressed = true;
+                }
+                return 0;
+            }
+            if (hit.type == HitTargetType::kThemeToggleButton) {
+                auto changed = ctx->view->ToggleTheme();
+                if (changed.ok()) {
+                    const auto cur_s = ctx->controller->GetSettings();
+                    const std::string active_preset = cur_s.theme_preset.empty() ? cur_s.theme : cur_s.theme_preset;
+                    ctx->view->SetTheme(active_preset, IsWindowsAppThemeLight());
+                    ApplyNativeWindowTheme(hwnd, ctx->view->GetPalette());
+                    ApplyThemePresetById(hwnd, active_preset);
+                }
+                InvalidateRect(hwnd, nullptr, TRUE);
+                return 0;
+            }
+            if (hit.type == HitTargetType::kToolsMenuButton && msg == WM_LBUTTONDOWN) {
+                geom = ctx->view->ComputeLayoutGeometry(scroll_offset);
+                POINT pt{geom.tools_button_rect.left, geom.tools_button_rect.bottom + 2};
+                ClientToScreen(hwnd, &pt);
+                ShowGlobalToolsMenuWin32(hwnd, ctx, pt);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+
+            // Track pressed toolbar button for press animation feedback
+            if (msg == WM_LBUTTONDOWN) {
+                int new_pressed = -1;
+                if (hit.type == HitTargetType::kToolbarButton) new_pressed = hit.index;
+                else if (hit.type == HitTargetType::kAddDownloadButton) new_pressed = 0;
+                else if (hit.type == HitTargetType::kThemeToggleButton) new_pressed = -2;
+                ctx->view->GetAnimationState().pressed_toolbar_idx = new_pressed;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+
+            if (ctx->view->IsSettingsCenterOpen()) {
+                return HandleSettingsCenterClick(hwnd, msg, ctx, hit, x, y, scroll_offset);
             }
 
             if (hit.type == HitTargetType::kSortDropdown) {
@@ -1173,46 +1239,19 @@ LRESULT HandlePointerAndKeyboard(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        case WM_KEYDOWN: {
-            bool ctrl_down = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            bool shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            if (wParam == VK_ESCAPE && !ctx->conflict_dialog_task_id.empty()) {
-                ResolveConflictDialog(*ctx, ConflictPolicy::kFailIfExists);
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
-            }
-            if (wParam == VK_ESCAPE && ctx->view->IsSettingsCenterOpen()) {
-                ctx->view->CloseSettingsCenter(true);
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
-            }
-            if (ctrl_down && (wParam == 'K' || wParam == 'F')) {
-                if (ctx->hSearchEdit) {
-                    SetFocus(ctx->hSearchEdit);
-                    SendMessageW(ctx->hSearchEdit, EM_SETSEL, 0, -1);
-                }
-                return 0;
-            } else if (ctrl_down && wParam == 'N') {
-                ShowAddUrlQuickDialogWin32(hwnd, *ctx->view, *ctx->controller);
-            } else if (ctrl_down && wParam == VK_OEM_COMMA) {
-                ctx->view->OpenSettingsCenter(SettingsCategory::kGeneral);
-            } else if (wParam == VK_DOWN) ctx->view->HandleKeyShortcut("VK_DOWN");
-            else if (wParam == VK_UP) ctx->view->HandleKeyShortcut("VK_UP");
-            else if (wParam == VK_HOME) ctx->view->HandleKeyShortcut("VK_HOME");
-            else if (wParam == VK_END) ctx->view->HandleKeyShortcut("VK_END");
-            else if (wParam == VK_SPACE) ctx->view->HandleKeyShortcut("VK_SPACE");
-            else if (wParam == VK_DELETE) {
-                if (shift_down) {
-                    ctx->view->HandleKeyShortcut("Shift+Delete");
-                } else {
-                    ctx->view->HandleKeyShortcut("VK_DELETE");
-                }
-            } else if (wParam == VK_F5) ctx->view->HandleKeyShortcut("VK_F5");
-            else if (wParam == VK_RETURN) ctx->view->ActionOpenCompletedFile(false);
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
-        }
     }
+    handled = false;
+    return 0;
+}
+
+LRESULT HandlePointerAndKeyboard(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
+    LRESULT res = 0;
+    handled = true;
+    res = HandleHoverDragWheelMessages(hwnd, msg, wParam, lParam, ctx, handled); if (handled) return res;
+    handled = true;
+    res = HandleKeyboardShortcutMessages(hwnd, msg, wParam, lParam, ctx, handled); if (handled) return res;
+    handled = true;
+    res = HandleLeftButtonDownMessages(hwnd, msg, wParam, lParam, ctx, handled); if (handled) return res;
     handled = false;
     return 0;
 }
@@ -1340,7 +1379,7 @@ LRESULT HandleAccessibility(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, W
     return 0;
 }
 
-LRESULT HandleCustomAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
+LRESULT HandleDownloadConflictAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
     (void)hwnd; (void)wParam; (void)lParam; (void)ctx;
     switch (msg) {
         case WM_DROPFILES: {
@@ -1361,18 +1400,14 @@ LRESULT HandleCustomAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                             auto tinfo = std::move(*parsed.value);
                             std::string default_dir = ctx->controller->GetSettings().default_download_dir;
                             bool start_torrent = true;
+                            AddTorrentDialogResult dlg_res;
                             if (ShowAddTorrentDialogWin32(hwnd, *ctx->view, *ctx->controller, tinfo, tor_path, default_dir,
-                                                          start_torrent, &default_dir, &start_torrent)) {
+                                                          start_torrent, &default_dir, &start_torrent, nullptr, &dlg_res)) {
                                 TaskModel t;
                                 t.task_type = TaskType::kTorrent;
                                 t.url = tor_path;
                                 t.file_name = tinfo.name.empty() ? PathSanitizer::PathToUtf8(p.filename()) : tinfo.name;
-                                t.save_dir = default_dir;
-                                t.total_bytes = tinfo.selected_bytes();
-                                for (const auto& file : tinfo.files) {
-                                    t.torrent_file_paths.push_back(file.relative_path.generic_string());
-                                    t.torrent_file_selection.push_back(file.selected ? 1 : 0);
-                                }
+                                ApplyAddTorrentDialogResultToTask(t, tinfo, dlg_res, ctx->controller);
                                 auto res = ctx->controller->AddTask(std::move(t), start_torrent, false);
                                 if (res.ok()) {
                                     ctx->view->SelectTask(res.value->task_id);
@@ -1525,6 +1560,14 @@ LRESULT HandleCustomAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return 0;
         }
+    }
+    handled = false;
+    return 0;
+}
+
+LRESULT HandleNewDownloadAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
+    (void)hwnd; (void)wParam; (void)lParam; (void)ctx;
+    switch (msg) {
         case WM_RADIUM_SHOW_NEW_DOWNLOAD: {
             if (ctx && ctx->view) {
                 ctx->view->SetFirstLaunchOnboardingEligible(false);
@@ -1620,7 +1663,9 @@ LRESULT HandleCustomAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                             item.start_immediately = true;
                             EnqueueConflictPrompt(*ctx, std::move(item));
                             InvalidateRect(hwnd, nullptr, FALSE);
-                        } else if (ShowAddTorrentDialogWin32(hwnd, *ctx->view, *ctx->controller, tinfo, offer->url, target_dir, true, &target_dir)) {
+                        } else {
+                            AddTorrentDialogResult dlg_res;
+                            if (ShowAddTorrentDialogWin32(hwnd, *ctx->view, *ctx->controller, tinfo, offer->url, target_dir, true, &target_dir, nullptr, nullptr, &dlg_res)) {
                             auto post_report = ctx->controller->InspectIncomingTorrent(tinfo, target_dir);
                             if (post_report.has_conflict() &&
                                 ctx->controller->GetSettings().conflict_policy == ConflictPolicy::kPrompt) {
@@ -1628,10 +1673,10 @@ LRESULT HandleCustomAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                 item.draft_task = offer->draft_task;
                                 item.draft_task.task_type = TaskType::kTorrent;
                                 item.draft_task.file_name = tinfo.name.empty() ? offer->file_name : tinfo.name;
-                                item.draft_task.save_dir = target_dir;
+                                ApplyAddTorrentDialogResultToTask(item.draft_task, tinfo, dlg_res, ctx->controller);
                                 item.torrent_info = std::move(tinfo);
                                 item.report = std::move(post_report);
-                                item.start_immediately = true;
+                                item.start_immediately = dlg_res.start_immediately;
                                 EnqueueConflictPrompt(*ctx, std::move(item));
                                 InvalidateRect(hwnd, nullptr, FALSE);
                             } else {
@@ -1639,17 +1684,13 @@ LRESULT HandleCustomAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                 t.task_type = TaskType::kTorrent;
                                 t.url = offer->url;
                                 t.file_name = tinfo.name.empty() ? offer->file_name : tinfo.name;
-                                t.save_dir = target_dir;
-                                t.total_bytes = tinfo.selected_bytes();
-                                for (const auto& file : tinfo.files) {
-                                    t.torrent_file_paths.push_back(file.relative_path.generic_string());
-                                    t.torrent_file_selection.push_back(file.selected ? 1 : 0);
-                                }
-                                auto res = ctx->controller->AddTask(std::move(t), true, false);
+                                ApplyAddTorrentDialogResultToTask(t, tinfo, dlg_res, ctx->controller);
+                                auto res = ctx->controller->AddTask(std::move(t), dlg_res.start_immediately, false);
                                 if (res.ok()) {
                                     ctx->view->SelectTask(res.value->task_id);
                                     ctx->view->ScrollTaskIntoView(res.value->task_id, true);
                                 }
+                            }
                             }
                         }
                     } else {
@@ -1696,6 +1737,14 @@ LRESULT HandleCustomAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return 0;
         }
+    }
+    handled = false;
+    return 0;
+}
+
+LRESULT HandleTorrentFetchCompleteMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
+    (void)hwnd; (void)wParam; (void)lParam; (void)ctx;
+    switch (msg) {
         case WM_RADIUM_TORRENT_FETCH_COMPLETE: {
             auto payload = TakeOwnedPayload<TorrentFetchPayload>(lParam);
             if (!payload) return 0;
@@ -1752,9 +1801,10 @@ LRESULT HandleCustomAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             bool start_torrent = true;
             std::string selected_category;
+            AddTorrentDialogResult dlg_res;
             if (!ShowAddTorrentDialogWin32(hwnd, *ctx->view, *ctx->controller, tinfo,
                                           payload->metainfo_path, target_dir, start_torrent,
-                                          &target_dir, &start_torrent, &selected_category)) {
+                                          &target_dir, &start_torrent, &selected_category, &dlg_res)) {
                 remove_offer_task();
                 remove_metainfo();
                 return 0;
@@ -1764,19 +1814,11 @@ LRESULT HandleCustomAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             task.task_type = TaskType::kTorrent;
             task.url = payload->metainfo_path;
             task.file_name = tinfo.name.empty() ? payload->offer.file_name : tinfo.name;
-            task.category = selected_category.empty() ? "Torrents" : selected_category;
-            task.save_dir = target_dir;
             task.part_path = std::filesystem::path(payload->metainfo_path).parent_path().string();
-            task.total_bytes = tinfo.selected_bytes();
             task.downloaded_bytes = 0;
             task.headers.clear();
             task.auth_headers.clear();
-            task.torrent_file_paths.clear();
-            task.torrent_file_selection.clear();
-            for (const auto& file : tinfo.files) {
-                task.torrent_file_paths.push_back(file.relative_path.generic_string());
-                task.torrent_file_selection.push_back(file.selected ? 1 : 0);
-            }
+            ApplyAddTorrentDialogResultToTask(task, tinfo, dlg_res, ctx->controller);
             auto post_report = ctx->controller->InspectIncomingTorrent(tinfo, target_dir);
             if (post_report.has_conflict() &&
                 ctx->controller->GetSettings().conflict_policy == ConflictPolicy::kPrompt) {
@@ -1801,10 +1843,28 @@ LRESULT HandleCustomAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ctx->view->ScrollTaskIntoView(added.value->task_id, true);
             return 0;
         }
+    }
+    handled = false;
+    return 0;
+}
+
+LRESULT HandleTimerTrayPaintClipboardMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
+    (void)hwnd; (void)wParam; (void)lParam; (void)ctx;
+    switch (msg) {
         case WM_RADIUM_SELECT_TORRENT_METADATA: {
             auto* request = reinterpret_cast<TorrentMetadataSelectionRequest*>(lParam);
             if (request && request->info) {
-                request->accepted = ShowAddTorrentDialogWin32(hwnd, *ctx->view, *ctx->controller, *request->info);
+                AddTorrentDialogResult dlg_res;
+                request->accepted = ShowAddTorrentDialogWin32(
+                    hwnd, *ctx->view, *ctx->controller, *request->info,
+                    "", "", true, nullptr, nullptr, nullptr, &dlg_res);
+                if (request->accepted && dlg_res.never_show_again && ctx->controller) {
+                    auto s = ctx->controller->GetSettings();
+                    if (!s.torrent_skip_add_dialog) {
+                        s.torrent_skip_add_dialog = true;
+                        ctx->controller->UpdateSettings(s);
+                    }
+                }
             }
             return 0;
         }
@@ -1956,6 +2016,28 @@ LRESULT HandleCustomAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
     }
+    handled = false;
+    return 0;
+}
+
+LRESULT HandleTorrentAndTimerAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
+    LRESULT res = 0;
+    handled = true;
+    res = HandleTorrentFetchCompleteMsg(hwnd, msg, wParam, lParam, ctx, handled); if (handled) return res;
+    handled = true;
+    res = HandleTimerTrayPaintClipboardMsg(hwnd, msg, wParam, lParam, ctx, handled); if (handled) return res;
+    handled = false;
+    return 0;
+}
+
+LRESULT HandleCustomAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
+    LRESULT res = 0;
+    handled = true;
+    res = HandleDownloadConflictAppMessages(hwnd, msg, wParam, lParam, ctx, handled); if (handled) return res;
+    handled = true;
+    res = HandleNewDownloadAppMessages(hwnd, msg, wParam, lParam, ctx, handled); if (handled) return res;
+    handled = true;
+    res = HandleTorrentAndTimerAppMessages(hwnd, msg, wParam, lParam, ctx, handled); if (handled) return res;
     handled = false;
     return 0;
 }

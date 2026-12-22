@@ -557,25 +557,7 @@ bool ResolveConflictDialog(Win32WindowContext& ctx, ConflictPolicy choice) {
         if (ShowAddTorrentDialogWin32(ctx.hwnd, *ctx.view, *ctx.controller, tinfo,
                                       resolved.url, target_dir, start_torrent,
                                       &target_dir, &start_torrent, &selected_category, &dlg_res)) {
-            resolved.save_dir = target_dir;
-            resolved.category = selected_category.empty() ? "Torrents" : selected_category;
-            resolved.total_bytes = tinfo.selected_bytes();
-            resolved.torrent_sequential = dlg_res.sequential_download;
-            resolved.torrent_first_last_priority = dlg_res.first_last_piece_priority;
-            resolved.torrent_skip_hash_check = dlg_res.skip_hash_check;
-            resolved.torrent_content_layout = dlg_res.content_layout;
-            if (dlg_res.add_to_queue_top) resolved.queue_order = -1;
-            resolved.torrent_file_paths.clear();
-            resolved.torrent_file_selection.clear();
-            resolved.torrent_file_priorities.clear();
-            for (const auto& f : tinfo.files) {
-                resolved.torrent_file_paths.push_back(f.relative_path.generic_string());
-                resolved.torrent_file_selection.push_back(f.selected ? 1 : 0);
-                resolved.torrent_file_priorities.push_back(f.selected ? f.priority : 0);
-            }
-            if (dlg_res.remember_save_path) {
-                ctx.controller->RememberDownloadDirectory(target_dir);
-            }
+            ApplyAddTorrentDialogResultToTask(resolved, tinfo, dlg_res, ctx.controller);
             auto add_res = ctx.controller->AddTask(std::move(resolved), start_torrent, true);
             if (add_res.ok()) {
                 ctx.view->SelectTask(add_res.value->task_id);

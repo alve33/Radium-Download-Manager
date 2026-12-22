@@ -345,6 +345,7 @@ struct AppSettings {
     std::string torrent_proxy_password_encrypted;
     std::string torrent_outgoing_interface;
     bool torrent_anonymous_mode{false};
+    bool torrent_skip_add_dialog{false};
     std::string sponsorblock_mode{"off"};    // "off", "mark", "skip"
     bool single_use_url_auto_detect{true};
     bool tail_race_enabled{true};
@@ -422,6 +423,7 @@ struct AppSettings {
                torrent_proxy_password_encrypted == other.torrent_proxy_password_encrypted &&
                torrent_outgoing_interface == other.torrent_outgoing_interface &&
                torrent_anonymous_mode == other.torrent_anonymous_mode &&
+               torrent_skip_add_dialog == other.torrent_skip_add_dialog &&
                sponsorblock_mode == other.sponsorblock_mode &&
                single_use_url_auto_detect == other.single_use_url_auto_detect &&
                tail_race_enabled == other.tail_race_enabled &&

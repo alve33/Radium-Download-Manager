@@ -71,7 +71,6 @@
 #include "engine_stream/rtsp_mms_adapter.hpp"
 #include "engine_torrent/bencode.hpp"
 #include "engine_torrent/torrent_engine.hpp"
-#include "engine_torrent/torrent_rss_filter.hpp"
 #include "engine_torrent/torrent_parser.hpp"
 #include <array>
 #include <utility>

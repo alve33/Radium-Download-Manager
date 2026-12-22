@@ -878,6 +878,158 @@ bool TestTorrentWebSeedsNonExistent() {
     return !r.ok() && r.error && r.error->code == "ERR_TASK_NOT_FOUND";
 }
 
+bool TestSetTaskLimitsOverridePersistence() {
+    // Build a valid minimal v1 single-file .torrent in memory and run ExecuteTorrentDownload briefly
+    const std::string piece_data(16384, 'A');
+    const auto sha1 = radium::CryptoUtils::ComputeBufferSha1Raw(
+        reinterpret_cast<const uint8_t*>(piece_data.data()), piece_data.size());
+    std::string pieces(reinterpret_cast<const char*>(sha1.data()), sha1.size());
+    const std::string bencoded =
+        "d8:announce27:http://127.0.0.1:9/announce"
+        "4:infod6:lengthi16384e4:name10:limits.bin12:piece lengthi16384e6:pieces20:" + pieces + "ee";
+    auto parsed = radium::torrent::TorrentParser::ParseTorrentBuffer(bencoded);
+    if (!parsed.ok() || !parsed.value) return false;
+    auto tinfo = *parsed.value;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_task_limits_override_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    radium::TaskModel task;
+    task.task_id = "limits-override-task-1";
+    task.task_type = radium::TaskType::kTorrent;
+    task.url = "memory://limits.bin";
+    task.save_dir = tmp_dir.string();
+
+    std::atomic<bool> pause_req{false};
+    std::atomic<bool> cancel_req{false};
+    std::atomic<uint64_t> speed_limit{0};
+
+    std::thread worker([&]() {
+        (void)radium::torrent::TorrentEngine::ExecuteTorrentDownload(
+            task, tinfo, pause_req, cancel_req, speed_limit, nullptr,
+            nullptr, nullptr, 32, false, 0.0, 0, nullptr, false, nullptr, nullptr, 0);
+    });
+
+    // Wait for handle registration
+    bool registered = false;
+    for (int i = 0; i < 40; ++i) {
+        if (radium::torrent::TorrentEngine::GetTaskLimitOverride(task.task_id).has_value()) {
+            registered = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    bool ok = false;
+    if (registered) {
+        auto r = radium::torrent::TorrentEngine::SetTaskLimits(task.task_id, 77, 128000, 512000);
+        // Sleep past multiple 250ms apply_rate_limits() ticks
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        auto ov = radium::torrent::TorrentEngine::GetTaskLimitOverride(task.task_id);
+        ok = r.ok() && ov.has_value() &&
+             ov->max_connections == 77 &&
+             ov->upload_limit_bps == 128000 &&
+             ov->download_limit_bps == 512000;
+    }
+    cancel_req.store(true);
+    worker.join();
+    std::filesystem::remove_all(tmp_dir, ec);
+    return ok;
+}
+
+bool TestCancelVsPauseTerminalStates() {
+    const std::string piece_data(16384, 'B');
+    const auto sha1 = radium::CryptoUtils::ComputeBufferSha1Raw(
+        reinterpret_cast<const uint8_t*>(piece_data.data()), piece_data.size());
+    std::string pieces(reinterpret_cast<const char*>(sha1.data()), sha1.size());
+    const std::string bencoded =
+        "d8:announce27:http://127.0.0.1:9/announce"
+        "4:infod6:lengthi16384e4:name10:cancel.bin12:piece lengthi16384e6:pieces20:" + pieces + "ee";
+    auto parsed = radium::torrent::TorrentParser::ParseTorrentBuffer(bencoded);
+    if (!parsed.ok() || !parsed.value) return false;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_cancel_vs_pause_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    // 1. Cancel case
+    bool cancel_ok = false;
+    {
+        auto tinfo = *parsed.value;
+        radium::TaskModel task;
+        task.task_id = "cancel-state-task";
+        task.task_type = radium::TaskType::kTorrent;
+        task.url = "memory://cancel.bin";
+        task.save_dir = tmp_dir.string();
+        std::atomic<bool> pause_req{false};
+        std::atomic<bool> cancel_req{true};
+        std::atomic<uint64_t> speed_limit{0};
+        auto res = radium::torrent::TorrentEngine::ExecuteTorrentDownload(
+            task, tinfo, pause_req, cancel_req, speed_limit, nullptr);
+        cancel_ok = !res.ok() && task.state == radium::TaskState::kCanceled;
+    }
+
+    // 2. Pause case
+    bool pause_ok = false;
+    {
+        auto tinfo = *parsed.value;
+        radium::TaskModel task;
+        task.task_id = "pause-state-task";
+        task.task_type = radium::TaskType::kTorrent;
+        task.url = "memory://cancel.bin";
+        task.save_dir = tmp_dir.string();
+        std::atomic<bool> pause_req{true};
+        std::atomic<bool> cancel_req{false};
+        std::atomic<uint64_t> speed_limit{0};
+        auto res = radium::torrent::TorrentEngine::ExecuteTorrentDownload(
+            task, tinfo, pause_req, cancel_req, speed_limit, nullptr);
+        pause_ok = !res.ok() && task.state == radium::TaskState::kPaused;
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    return cancel_ok && pause_ok;
+}
+
+bool TestContentLayoutFlattenAndSkipDialogSetting() {
+    // 1. FlattenTorrentFilePath strips leading folder and blocks traversal
+    const bool f1 = radium::torrent::TorrentEngine::FlattenTorrentFilePath("RootDir/sub/movie.mp4") == "sub/movie.mp4";
+    const bool f2 = radium::torrent::TorrentEngine::FlattenTorrentFilePath("RootDir\\file.txt") == "file.txt";
+    const bool f3 = radium::torrent::TorrentEngine::FlattenTorrentFilePath("RootDir/../../evil/secret.txt") == "evil/secret.txt";
+    const bool f4 = radium::torrent::TorrentEngine::FlattenTorrentFilePath("single.iso") == "single.iso";
+    if (!(f1 && f2 && f3 && f4)) return false;
+
+    // 2. torrent_skip_add_dialog persistence round-trip
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "radium_skip_add_dlg_rt";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    bool ok = false;
+    {
+        radium::ControllerConfig cfg;
+        cfg.state_db_path = tmp_dir / "state.db";
+        cfg.default_download_dir = tmp_dir / "downloads";
+        cfg.temp_root_dir = tmp_dir / "temp";
+        {
+            radium::DownloadController c1(cfg);
+            if (!c1.Initialize().ok()) { std::filesystem::remove_all(tmp_dir, ec); return false; }
+            auto s = c1.GetSettings();
+            s.torrent_skip_add_dialog = true;
+            c1.UpdateSettings(s);
+            c1.Shutdown();
+        }
+        {
+            radium::DownloadController c2(cfg);
+            if (!c2.Initialize().ok()) { std::filesystem::remove_all(tmp_dir, ec); return false; }
+            ok = c2.GetSettings().torrent_skip_add_dialog;
+            c2.Shutdown();
+        }
+    }
+    std::filesystem::remove_all(tmp_dir, ec);
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -896,5 +1048,8 @@ int main(int argc, char** argv) {
         {"TestUnifiedBlocklistCidrAndRssSeenGuids", TestUnifiedBlocklistCidrAndRssSeenGuids},
         {"TestTorrentPowerUserSettingsRoundTrip", TestTorrentPowerUserSettingsRoundTrip},
         {"TestTorrentWebSeedsNonExistent", TestTorrentWebSeedsNonExistent},
+        {"TestSetTaskLimitsOverridePersistence", TestSetTaskLimitsOverridePersistence},
+        {"TestCancelVsPauseTerminalStates", TestCancelVsPauseTerminalStates},
+        {"TestContentLayoutFlattenAndSkipDialogSetting", TestContentLayoutFlattenAndSkipDialogSetting},
     });
 }

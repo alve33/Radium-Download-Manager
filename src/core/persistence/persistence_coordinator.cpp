@@ -163,6 +163,7 @@ void DownloadController::LoadPersistedSettingsLocked() {
         m_settings.torrent_proxy_password_encrypted = val["torrentProxyPasswordEncrypted"].as_string("");
         m_settings.torrent_outgoing_interface = val["torrentOutgoingInterface"].as_string("");
         m_settings.torrent_anonymous_mode = val["torrentAnonymousMode"].as_bool(false);
+        m_settings.torrent_skip_add_dialog = val["torrentSkipAddDialog"].as_bool(false);
         {
             const std::string sb = val["sponsorblockMode"].as_string("off");
             m_settings.sponsorblock_mode = (sb == "off" || sb == "mark" || sb == "skip") ? sb : "off";
