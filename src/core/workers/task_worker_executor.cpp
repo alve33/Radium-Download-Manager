@@ -745,6 +745,24 @@ void DownloadController::ExecuteHttpTask(
             } else if (ctrl->pause_requested.load()) {
                 local_task.state = TaskState::kPaused;
                 local_task.status_detail = "Paused";
+            } else if (res.error->code == "ERR_STREAM_MANIFEST_NOT_VIDEO") {
+                const bool is_dash_manifest = (res.error->message.find("<MPD>") != std::string::npos);
+                RADIUM_LOG_WARN("Controller", "HTTP task " + task_id +
+                                " returned a streaming manifest; auto-retrying as " +
+                                (is_dash_manifest ? "STREAM_DASH" : "STREAM_HLS") + " (URL: " + local_task.url + ")");
+                std::error_code rm_ec;
+                if (!local_task.part_path.empty()) {
+                    std::filesystem::remove(local_task.part_path, rm_ec);
+                    local_task.part_path.clear();
+                }
+                local_task.task_type = is_dash_manifest ? TaskType::kStreamDash : TaskType::kStreamHls;
+                local_task.category = "Video";
+                local_task.downloaded_bytes = 0;
+                local_task.total_bytes = 0;
+                local_task.error_code.clear();
+                local_task.error_message.clear();
+                local_task.status_detail = is_dash_manifest ? "Switching to DASH stream..." : "Switching to HLS stream...";
+                ExecuteStreamOrYouTubeTask(task_id, local_task, is_dash_manifest ? "STREAM_DASH" : "STREAM_HLS", ctrl);
             } else {
                 local_task.state = TaskState::kFailed;
                 local_task.error_code = res.error->code;

@@ -1351,8 +1351,15 @@ struct IpcRpcDispatch {
             }
         }
         std::string file_name;
+        auto is_fragment_name = [](const std::string& fn) {
+            auto dot = fn.rfind('.');
+            std::string stem = (dot == std::string::npos) ? fn : fn.substr(0, dot);
+            if (stem.size() >= 4) return false;
+            return std::any_of(stem.begin(), stem.end(), [](unsigned char c) { return !std::isalnum(c); });
+        };
         if (params.contains("fileName") && !params["fileName"].as_string().empty() &&
-            params["fileName"].as_string() != "video.mp4" && params["fileName"].as_string() != "youtube_video.mp4") {
+            params["fileName"].as_string() != "video.mp4" && params["fileName"].as_string() != "youtube_video.mp4" &&
+            !is_fragment_name(params["fileName"].as_string())) {
             file_name = PathSanitizer::SanitizeFileName(params["fileName"].as_string());
         } else if (!title.empty()) {
             std::string sanitized_title = PathSanitizer::SanitizeFileName(title);
