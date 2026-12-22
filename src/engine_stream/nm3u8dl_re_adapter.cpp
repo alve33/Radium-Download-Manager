@@ -3793,30 +3793,67 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
         int yt_exit = run_ytdlp_proc(yt_args);
         std::filesystem::path actual_output = find_output_file();
         bool has_output = !actual_output.empty();
-        auto check_manifest_in_output = [&](std::filesystem::path& out_path, bool& has_out) -> bool {
-            if (!has_out) return false;
+        auto extract_m3u8_variant = [&](const std::filesystem::path& out_path) -> std::string {
+            if (out_path.empty()) return {};
             std::error_code f_ec;
             uint64_t fsz = std::filesystem::file_size(out_path, f_ec);
-            if (f_ec || fsz == 0 || fsz > 512ULL * 1024ULL) return false;
+            if (f_ec || fsz == 0 || fsz > 512ULL * 1024ULL) return {};
             std::ifstream ifs(out_path, std::ios::binary);
-            char head[32]{};
-            ifs.read(head, sizeof(head));
-            std::streamsize n = ifs.gcount();
-            std::string hs(head, static_cast<size_t>(std::max<std::streamsize>(0, n)));
-            size_t ws = hs.find_first_not_of(" \t\r\n");
-            if (ws != std::string::npos && hs.compare(ws, 7, "#EXTM3U") == 0) {
-                RADIUM_LOG_WARN("Nm3u8dlAdapter", "yt-dlp downloaded an #EXTM3U HLS playlist (" + std::to_string(fsz) +
-                                 " bytes) as " + PathSanitizer::PathToUtf8(out_path.filename()) + "; removing invalid output.");
-                std::filesystem::remove(out_path, f_ec);
-                out_path.clear();
-                has_out = false;
-                return true;
+            std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            size_t ws = body.find_first_not_of(" \t\r\n");
+            if (ws == std::string::npos || body.compare(ws, 7, "#EXTM3U") != 0) return {};
+            int best_score = -1;
+            std::string best_url;
+            int pending_h = 0;
+            std::istringstream iss(body);
+            std::string line;
+            while (std::getline(iss, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+                if (line.empty()) continue;
+                if (line.rfind("#EXT-X-STREAM-INF:", 0) == 0) {
+                    pending_h = 0;
+                    auto rpos = line.find("RESOLUTION=");
+                    if (rpos != std::string::npos) {
+                        auto xpos = line.find('x', rpos + 11);
+                        if (xpos != std::string::npos) {
+                            try { pending_h = std::stoi(line.substr(xpos + 1)); } catch (...) { pending_h = 0; }
+                        }
+                    }
+                } else if (line[0] != '#' && (line.rfind("http://", 0) == 0 || line.rfind("https://", 0) == 0)) {
+                    int score = pending_h > 0 ? pending_h : 1;
+                    if (target_height > 0 && pending_h == target_height) score = 1000000;
+                    else if (target_height > 0 && pending_h > 0 && pending_h < target_height) score = 500000 + pending_h;
+                    if (score > best_score) {
+                        best_score = score;
+                        best_url = line;
+                    }
+                    pending_h = 0;
+                }
             }
-            return false;
+            return best_url;
         };
-        const bool initial_was_hls_playlist = check_manifest_in_output(actual_output, has_output);
-        if (initial_was_hls_playlist && last_yt_err.empty()) {
-            last_yt_err = "yt-dlp downloaded an #EXTM3U HLS playlist instead of a video container";
+        auto maybe_switch_to_hls = [&](const std::filesystem::path& out_path) -> std::optional<Result<std::filesystem::path>> {
+            std::string picked_m3u8 = extract_m3u8_variant(out_path);
+            if (picked_m3u8.empty()) return std::nullopt;
+            if (task.url == picked_m3u8) return std::nullopt;
+            RADIUM_LOG_WARN("Nm3u8dlAdapter", "yt-dlp saved an #EXTM3U HLS playlist as " +
+                            PathSanitizer::PathToUtf8(out_path.filename()) +
+                            "; switching to native HLS download: " + picked_m3u8);
+            std::error_code rm_ec;
+            if (std::filesystem::exists(yt_cookies_file, rm_ec)) std::filesystem::remove(yt_cookies_file, rm_ec);
+            std::filesystem::remove_all(task_tmp_dir, rm_ec);
+            task.url = picked_m3u8;
+            task.task_type = TaskType::kStreamHls;
+            task.stream_options.cached_manifest_body.clear();
+            task.error_code.clear();
+            task.error_message.clear();
+            task.status_detail = "Switching to HLS stream...";
+            return ExecuteStreamDownload(task, pause_requested, cancel_requested, speed_limit_bps, on_progress);
+        };
+        if (has_output) {
+            if (auto hls_res = maybe_switch_to_hls(actual_output)) {
+                return *hls_res;
+            }
         }
 
         // Fallback retry 1: If extraction failed and cookies were used, retry without cookies
