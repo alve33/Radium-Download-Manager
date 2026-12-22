@@ -3,6 +3,7 @@
 #include "brisk_engine/portable_part_handoff.hpp"
 #include "brisk_engine/range_repair.hpp"
 #include "brisk_engine/single_use_url.hpp"
+#include "brisk_engine/site_handlers.hpp"
 #include "brisk_engine/site_rule_engine.hpp"
 #include "brisk_engine/http_integrity_helpers.hpp"
 #include "brisk_engine/lightweight_thread.hpp"
@@ -1389,15 +1390,29 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                                              orig_u.value->host != final_u.value->host ||
                                              orig_u.value->port != final_u.value->port);
                         if (cross_origin) {
-                            RADIUM_LOG_INFO("HttpEngine", "Cross-origin redirect detected (" + task.url + " -> " + meta.final_url + "); scrubbing credentials");
-                            static const char* kSensitiveHeaders[] = {
-                                "cookie", "cookie2", "authorization", "proxy-authorization",
-                                "Cookie", "Cookie2", "Authorization", "Proxy-Authorization"
+                            const bool same_party = SiteHandlers::SameParty(task.url, meta.final_url);
+                            const bool https_downgrade = (orig_u.value->scheme == "https" && final_u.value->scheme != "https");
+                            const bool scrub_cookies = (!same_party || https_downgrade);
+                            RADIUM_LOG_INFO("HttpEngine", std::string("Cross-origin redirect detected (") + task.url + " -> " + meta.final_url +
+                                (scrub_cookies ? "); scrubbing credentials" : "); preserving same-site cookies, scrubbing auth headers"));
+                            static const char* kAuthHeaders[] = {
+                                "authorization", "proxy-authorization",
+                                "Authorization", "Proxy-Authorization"
                             };
-                            for (const char* h : kSensitiveHeaders) {
+                            for (const char* h : kAuthHeaders) {
                                 req_headers.erase(h);
                                 task.headers.erase(h);
                                 task.auth_headers.erase(h);
+                            }
+                            if (scrub_cookies) {
+                                static const char* kCookieHeaders[] = {
+                                    "cookie", "cookie2", "Cookie", "Cookie2"
+                                };
+                                for (const char* h : kCookieHeaders) {
+                                    req_headers.erase(h);
+                                    task.headers.erase(h);
+                                    task.auth_headers.erase(h);
+                                }
                             }
                         }
                     }
