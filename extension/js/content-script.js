@@ -10,12 +10,25 @@ function isVideoOrDocFullscreen(video, doc) {
     if (fsEl) return true;
   }
   if (video) {
+    if (video.webkitDisplayingFullscreen) return true;
     if (typeof video.closest === "function") {
-      if (video.closest(".ytp-fullscreen") || video.closest(".fullscreen")) return true;
+      if (video.closest(".ytp-fullscreen, .fullscreen, .vjs-fullscreen, .plyr--fullscreen-active, .jw-flag-fullscreen, .is-fullscreen, [data-fullscreen='true']")) {
+        return true;
+      }
     }
     let p = video.parentElement;
     while (p) {
-      if (p.classList && typeof p.classList.contains === "function" && (p.classList.contains("ytp-fullscreen") || p.classList.contains("fullscreen"))) {
+      if (p.classList && typeof p.classList.contains === "function" && (
+        p.classList.contains("ytp-fullscreen") ||
+        p.classList.contains("fullscreen") ||
+        p.classList.contains("vjs-fullscreen") ||
+        p.classList.contains("plyr--fullscreen-active") ||
+        p.classList.contains("jw-flag-fullscreen") ||
+        p.classList.contains("is-fullscreen")
+      )) {
+        return true;
+      }
+      if (typeof p.getAttribute === "function" && p.getAttribute("data-fullscreen") === "true") {
         return true;
       }
       p = p.parentElement;
@@ -55,6 +68,261 @@ function isFacebookHomepage(doc, viewport) {
   return pathname === "/" || pathname === "" || pathname === "/home.php";
 }
 
+function resolveQualityDisplayHeight(q) {
+  if (!q || typeof q !== "object") return 0;
+  if (Number.isFinite(Number(q.height)) && Number(q.height) >= 144) {
+    return Math.round(Number(q.height));
+  }
+  const fields = [q.resolution, q.label, q.id, q.videoFilter];
+  for (const raw of fields) {
+    const s = String(raw || "").trim();
+    if (!s) continue;
+    const wh = s.match(/(\d{3,4})\s*[x×]\s*(\d{3,4})/i);
+    if (wh) {
+      const h = parseInt(wh[2], 10);
+      if (h >= 144 && h <= 8640) return h;
+    }
+    const pm = s.match(/(?:^|\D)(\d{3,4})p(?:\b|\D)/i);
+    if (pm) {
+      const h = parseInt(pm[1], 10);
+      if (h >= 144 && h <= 8640) return h;
+    }
+    if (/\b8k\b/i.test(s)) return 4320;
+    if (/\b4k\b|\buhd\b/i.test(s)) return 2160;
+    if (/\b2k\b|\bqhd\b/i.test(s)) return 1440;
+    if (/\bfhd\b/i.test(s)) return 1080;
+  }
+  return 0;
+}
+
+function formatQualityBadge(q) {
+  if (!q || typeof q !== "object") return "";
+  const h = resolveQualityDisplayHeight(q);
+  if (h > 0) return `${h}p`;
+  const rawRes = String(q.resolution || "").trim();
+  if (rawRes && rawRes.toLowerCase() !== "auto" && rawRes.toLowerCase() !== "best") {
+    return rawRes;
+  }
+  const rawLabel = String(q.label || "").trim();
+  if (rawLabel && rawLabel.toLowerCase() !== "auto" && rawLabel.toLowerCase() !== "best") {
+    return rawLabel.split("(")[0].trim() || rawLabel;
+  }
+  return "HD";
+}
+
+function formatOverlayButtonLabel(q, isDrm = false, actionMode = "download") {
+  if (isDrm) return "DRM Protected (Unsupported)";
+  if (actionMode === "open_source") return "Open source to download";
+  if (!q) return "Download with Radium";
+  const badge = formatQualityBadge(q);
+  const szStr = (q.size > 0) ? ` (~${(q.size / 1048576).toFixed(0)} MB)` : "";
+  return badge ? `Download [${badge}${szStr}]` : "Download with Radium";
+}
+
+function isAdOrSidebarElement(el) {
+  if (!el || typeof el.closest !== "function") return false;
+  try {
+    return Boolean(el.closest(
+      "aside, [role='complementary'], [class*='sidebar' i], [id*='sidebar' i], " +
+      "[class*='ad-container' i], [class*='ad-box' i], [class*='ad_box' i], " +
+      "[class*='ad-wrapper' i], [class*='advert' i], [class*='banner' i], " +
+      "[id*='banner' i], [class*='promo' i], [class*='sponsor' i], " +
+      "[data-ad], [data-ad-slot], [data-zone], [class*='exo-' i], " +
+      "[class*='juicy' i], [class*='tsyndicate' i]"
+    ));
+  } catch (_) {
+    return false;
+  }
+}
+
+function isLikelyAdVideo(video, rect, src) {
+  if (!video) return false;
+  const s = String(src || "").toLowerCase();
+  // Catch ad/decoy videos served from .js endpoints (e.g. megatube.xxx/EeIbsoU4z4.js?...)
+  if (/\.js(\?|#|$)/i.test(s) && !/\.m3u8|\.mpd/i.test(s)) {
+    return true;
+  }
+  const w = Number(rect && rect.width || 0);
+  const h = Number(rect && rect.height || 0);
+  // Reject classic sidebar ad banner dimensions (e.g. 300x250, 320x250, 300x180)
+  if (w > 0 && h > 0 && w <= 325 && h <= 265) {
+    return true;
+  }
+  if (isAdOrSidebarElement(video)) {
+    // Only reject if it's not a huge primary player
+    if (w < 500 || h < 280) return true;
+  }
+  // Short looping muted clip without real duration
+  if (Number.isFinite(video.duration) && video.duration > 0 && video.duration < 3 && video.muted) {
+    return true;
+  }
+  return false;
+}
+
+function extractPageMediaHints(doc) {
+  const hints = [];
+  if (!doc || typeof doc.querySelectorAll !== "function") return hints;
+  const seen = new Set();
+  const addHint = (url, kind, source) => {
+    const clean = String(url || "").trim().replace(/\\u0026/gi, "&").replace(/\\\//g, "/");
+    if (!clean || !/^https?:\/\//i.test(clean)) return;
+    if (/\.(jpg|jpeg|png|gif|webp|svg|ico|css|woff2?|srt|vtt)(\?|#|$)/i.test(clean)) return;
+    if (seen.has(clean)) return;
+    seen.add(clean);
+    hints.push({ url: clean, kind, source });
+  };
+  try {
+    const metas = doc.querySelectorAll(
+      "meta[property='og:video'], meta[property='og:video:url'], meta[property='og:video:secure_url'], " +
+      "meta[name='twitter:player'], meta[name='twitter:player:stream']"
+    );
+    metas.forEach((m) => {
+      const content = m.getAttribute && m.getAttribute("content");
+      const prop = (m.getAttribute && (m.getAttribute("property") || m.getAttribute("name"))) || "meta";
+      if (content) {
+        const isEmbed = /twitter:player$/i.test(prop);
+        addHint(content, isEmbed ? "embed" : "media", prop);
+      }
+    });
+  } catch (_) {}
+
+  try {
+    const ldScripts = doc.querySelectorAll("script[type='application/ld+json']");
+    ldScripts.forEach((sc) => {
+      const txt = sc.textContent || "";
+      if (!txt) return;
+      try {
+        const parsed = JSON.parse(txt);
+        const stack = Array.isArray(parsed) ? [...parsed] : [parsed];
+        while (stack.length > 0) {
+          const node = stack.pop();
+          if (!node || typeof node !== "object") continue;
+          if (node["@graph"] && Array.isArray(node["@graph"])) stack.push(...node["@graph"]);
+          const t = String(node["@type"] || "").toLowerCase();
+          if (t.includes("video")) {
+            if (node.contentUrl) addHint(node.contentUrl, "media", "jsonld:contentUrl");
+            if (node.embedUrl) addHint(node.embedUrl, "embed", "jsonld:embedUrl");
+          }
+        }
+      } catch (_) {}
+    });
+  } catch (_) {}
+
+  try {
+    const scripts = doc.querySelectorAll("script:not([src])");
+    scripts.forEach((sc) => {
+      const txt = sc.textContent || "";
+      if (!txt || txt.length > 250000) return;
+      const re = /https?:\\?\/\\?\/[^"'\s<>\\]+\.(?:m3u8|mp4|mpd)(?:\?[^"'\s<>\\]*)?/gi;
+      let m;
+      let count = 0;
+      while ((m = re.exec(txt)) !== null && count < 12) {
+        addHint(m[0], "media", "script");
+        count++;
+      }
+      // KVS / generic player config patterns like video_url: 'https://...'
+      const kvsRe = /(?:video_url|video_alt_url\d*|hls_url|hlsUrl|embed_url)\s*[:=]\s*['"](https?:\/\/[^'"]+)['"]/gi;
+      while ((m = kvsRe.exec(txt)) !== null && count < 20) {
+        const u = m[1];
+        if (!/preview|_t\.mp4/i.test(u)) {
+          addHint(u, /embed/i.test(m[0]) ? "embed" : "media", "player_config");
+          count++;
+        }
+      }
+    });
+  } catch (_) {}
+  return hints;
+}
+
+function findEmbeddedVideoIframe(doc, minWidth = 280, minHeight = 160) {
+  if (!doc || typeof doc.querySelectorAll !== "function") return null;
+  let iframes = [];
+  try {
+    iframes = Array.from(doc.querySelectorAll("iframe"));
+  } catch (_) {
+    return null;
+  }
+  let best = null;
+  let bestScore = -1;
+  for (const frame of iframes) {
+    if (!frame || isAdOrSidebarElement(frame)) continue;
+    const src = String(frame.src || (frame.getAttribute && (frame.getAttribute("src") || frame.getAttribute("data-src"))) || "").trim();
+    if (!src || /^about:/i.test(src) || /^javascript:/i.test(src)) continue;
+    const srcLow = src.toLowerCase();
+    // Skip obvious ad / captcha / social widget iframes
+    if (/doubleclick|googlesyndication|adservice|amazon-adsystem|recaptcha|hcaptcha|turnstile|facebook\.com\/plugins|twitter\.com\/widgets|disqus/i.test(srcLow)) {
+      continue;
+    }
+    const rect = (typeof frame.getBoundingClientRect === "function") ? frame.getBoundingClientRect() : { width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 };
+    const w = Number(rect.width || 0);
+    const h = Number(rect.height || 0);
+    if (w < minWidth || h < minHeight) continue;
+    const hasAllowFs = frame.hasAttribute && (frame.hasAttribute("allowfullscreen") || String(frame.getAttribute("allow") || "").includes("fullscreen"));
+    const looksVideoUrl = /\/embed|\/player|\/video|\/v\/|watch\?|play=|xvideos|pornhub|eporner|dataraid|peertube|dailymotion|vimeo|streamtape|dood|filemoon|mixdrop|vidcloud|jwplayer/i.test(srcLow);
+    if (!hasAllowFs && !looksVideoUrl && (w < 400 || h < 220)) continue;
+    const score = (looksVideoUrl ? 200000 : 0) + (hasAllowFs ? 100000 : 0) + (w * h);
+    if (score > bestScore) {
+      bestScore = score;
+      best = { el: frame, src, rect, kind: "iframe" };
+    }
+  }
+  return best;
+}
+
+function detectExternalVideoTarget(doc) {
+  if (!doc || typeof doc.querySelectorAll !== "function") return null;
+  const pageUrl = (doc.location && doc.location.href) ? doc.location.href : "";
+  const isVideoPage = /\/video|\/videos|\/watch|\/v\/|[?&](?:play|v|key)=/i.test(pageUrl);
+  const hints = extractPageMediaHints(doc);
+  const directMedia = hints.find(h => h.kind === "media");
+  const embedMeta = hints.find(h => h.kind === "embed");
+
+  // Find a prominent poster/thumbnail anchor linking to an external host (e.g. milfporn.tv)
+  let bestAnchor = null;
+  let bestArea = 0;
+  try {
+    const anchors = doc.querySelectorAll("a[href] img");
+    let pageHost = "";
+    try { pageHost = new URL(pageUrl).hostname.toLowerCase().replace(/^www\./, ""); } catch (_) {}
+    anchors.forEach((img) => {
+      const a = img.closest ? img.closest("a[href]") : null;
+      if (!a || isAdOrSidebarElement(a) || isAdOrSidebarElement(img)) return;
+      const href = String(a.href || (a.getAttribute && a.getAttribute("href")) || "").trim();
+      if (!/^https?:\/\//i.test(href)) return;
+      let hrefHost = "";
+      try { hrefHost = new URL(href).hostname.toLowerCase().replace(/^www\./, ""); } catch (_) { return; }
+      if (!hrefHost || hrefHost === pageHost) return;
+      if (/google|doubleclick|adsystem|exoclick|juicyads|trafficjunky|tsyndicate|outbrain|taboola|clickadu|popads/i.test(hrefHost)) return;
+      const rect = (typeof img.getBoundingClientRect === "function") ? img.getBoundingClientRect() : { width: 0, height: 0 };
+      const area = Number(rect.width || 0) * Number(rect.height || 0);
+      if (rect.width >= 260 && rect.height >= 145 && area > bestArea) {
+        bestArea = area;
+        bestAnchor = { anchor: a, img, href, rect };
+      }
+    });
+  } catch (_) {}
+
+  if (!isVideoPage && !directMedia && !embedMeta && !bestAnchor) return null;
+
+  if (directMedia && bestAnchor) {
+    return { targetEl: bestAnchor.img, sourceUrl: directMedia.url, actionMode: "download", reason: directMedia.source };
+  }
+  if (embedMeta && bestAnchor) {
+    return { targetEl: bestAnchor.img, sourceUrl: embedMeta.url, actionMode: "download", reason: embedMeta.source };
+  }
+  if (bestAnchor) {
+    return { targetEl: bestAnchor.img, sourceUrl: bestAnchor.href, actionMode: "open_source", reason: "external_thumbnail_link" };
+  }
+  if (directMedia || embedMeta) {
+    const picked = directMedia || embedMeta;
+    const targetEl = doc.querySelector(".player, #player, .video-player, .video-holder, main, article") || doc.body;
+    if (targetEl) {
+      return { targetEl, sourceUrl: picked.url, actionMode: "download", reason: picked.source };
+    }
+  }
+  return null;
+}
+
 function getPlayerTargetRect(video) {
   const fallback = {
     width: (video && video.width) || 640,
@@ -67,7 +335,7 @@ function getPlayerTargetRect(video) {
   if (!video || typeof video.getBoundingClientRect !== "function") return fallback;
   let rect = video.getBoundingClientRect();
   if (typeof video.closest === "function") {
-    const player = video.closest("#movie_player, .html5-video-player, ytd-player");
+    const player = video.closest("#movie_player, .html5-video-player, ytd-player, .jwplayer, .video-js, .plyr, .fp-player, .kt-player, #player");
     if (player && typeof player.getBoundingClientRect === "function") {
       const pRect = player.getBoundingClientRect();
       if (pRect && pRect.width >= 160 && pRect.height >= 90) {
@@ -78,13 +346,13 @@ function getPlayerTargetRect(video) {
   return rect || fallback;
 }
 
-function positionOverlayHost(video, hostEl) {
+function positionOverlayHost(video, hostEl, fallbackDoc = null) {
   if (!video || !hostEl) return;
-  const doc = (video && video.ownerDocument) ? video.ownerDocument : (typeof document !== "undefined" ? document : null);
+  const doc = (video && video.ownerDocument) ? video.ownerDocument : (fallbackDoc || (typeof document !== "undefined" ? document : null));
 
-  const fsElement = doc && (doc.fullscreenElement || doc.webkitFullscreenElement || doc.mozFullScreenElement || doc.msFullscreenElement);
-  const parent = fsElement || (doc && doc.body);
-  if (parent && hostEl.parentElement !== parent) {
+  const isFullscreen = isVideoOrDocFullscreen(video, doc);
+  const parent = doc && doc.body;
+  if (!isFullscreen && parent && hostEl.parentElement !== parent) {
     try { parent.appendChild(hostEl); } catch (_) {}
   }
 
@@ -98,21 +366,21 @@ function positionOverlayHost(video, hostEl) {
   const maxLeft = Math.max(8, (viewport && viewport.innerWidth ? viewport.innerWidth : 1920) - (hostEl.offsetWidth || 240) - 8);
   const maxTop = Math.max(8, (viewport && viewport.innerHeight ? viewport.innerHeight : 1080) - (hostEl.offsetHeight || 40) - 8);
   const fbHomepage = isFacebookHomepage(doc, viewport);
-  const defaultLeft = fbHomepage
-    ? Math.round((Number.isFinite(rect.right) ? rect.right : ((Number.isFinite(rect.left) ? rect.left : 20) + (Number.isFinite(rect.width) ? rect.width : 640))) + 8)
-    : Math.round(Number.isFinite(rect.left) ? rect.left : 20);
-  const defaultTop = fbHomepage
-    ? Math.round(Number.isFinite(rect.top) ? rect.top : 20)
-    : Math.round((Number.isFinite(rect.top) ? rect.top : 20) - 34);
+  const rectLeft = Number.isFinite(rect.left) ? rect.left : 20;
+  const rectTop = Number.isFinite(rect.top) ? rect.top : 20;
+  const rectRight = Number.isFinite(rect.right) ? rect.right : (rectLeft + (Number.isFinite(rect.width) ? rect.width : 640));
+  // Anchor INSIDE the player top-left with a 10px margin so it never lands over a sidebar ad or sticky header.
+  const defaultLeft = fbHomepage ? Math.round(rectRight + 8) : Math.round(rectLeft + 10);
+  const defaultTop = fbHomepage ? Math.round(rectTop) : Math.round(rectTop + 10);
   // Manual placement persists across player movement and fullscreen transitions.
   const desiredLeft = hostEl.__radiumManualPosition ? hostEl.__radiumManualPosition.left : defaultLeft;
   const desiredTop = hostEl.__radiumManualPosition ? hostEl.__radiumManualPosition.top : defaultTop;
   const leftPx = Math.max(8, Math.min(maxLeft, desiredLeft));
   const topPx = Math.max(8, Math.min(maxTop, desiredTop));
 
-  const visCss = (!hostEl.__radiumManualPosition && (isCollapsed || isOffscreen))
-    ? "display:none;opacity:0;pointer-events:none;"
-      : "display:inline-flex;opacity:1;visibility:visible;pointer-events:auto;";
+  const visCss = isFullscreen || (!hostEl.__radiumManualPosition && (isCollapsed || isOffscreen))
+    ? "display:none;visibility:hidden;opacity:0;pointer-events:none;"
+    : "display:inline-flex;opacity:1;visibility:visible;pointer-events:auto;";
   const nextCss = `position:fixed;top:${topPx}px;left:${leftPx}px;z-index:2147483647;${visCss}`;
   if (hostEl.__radiumLastCss !== nextCss) {
     hostEl.__radiumLastCss = nextCss;
@@ -265,9 +533,15 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
   let bestScore = -1;
 
   for (const video of videos) {
-    notifyDirectVideoElementDiscovered(video, doc);
-
+    const src = extractVideoElementSrc(video);
     const rect = getPlayerTargetRect(video);
+
+    // Filter out sidebar ad banners and .js-disguised decoy clips before notifying or scoring
+    if (isLikelyAdVideo(video, rect, src)) {
+      continue;
+    }
+
+    notifyDirectVideoElementDiscovered(video, doc);
 
     const isPlayerCandidate = (rect.width >= minWidth && rect.height >= minHeight) ||
       (isYouTube && (rect.width >= 160 || (video.parentElement && video.parentElement.id === "movie_player")));
@@ -302,10 +576,14 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
       }
     }
 
-    const src = extractVideoElementSrc(video);
-    // On video sites like YouTube, video elements initially stream via MSE blob: or delayed src.
-    // Never skip attaching the overlay button to an active video player just because src is pending.
-    if (!src && !isYouTube && (!video.readyState || video.readyState === 0 || rect.width < 320 || rect.height < 180)) {
+    // Pre-play detection: never skip a player-sized video just because src is pending or user hasn't clicked play.
+    const pageHints = (!src && !isYouTube) ? extractPageMediaHints(doc) : [];
+    const effectiveHintSrc = pageHints.find(h => h.kind === "media")?.url || "";
+    if (!src && !isYouTube && !effectiveHintSrc && (!video.readyState || video.readyState === 0) && (rect.width < 320 || rect.height < 180)) {
+      if (doc.__radiumLastPendingReason !== "video_not_ready_no_src") {
+        doc.__radiumLastPendingReason = "video_not_ready_no_src";
+        try { console.debug("[Radium] Detection pending: <video> has no src/readyState and no page media hints yet."); } catch (_) {}
+      }
       continue;
     }
 
@@ -313,6 +591,7 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
     const playingScore = (!video.paused && !video.ended) ? 1000000 : 0;
     const readyScore = (video.readyState >= 2) ? 500000 : 0;
     const fsScore = inFullscreen ? 2000000 : 0;
+    const mainSizeBonus = (rect.width >= 480 && rect.height >= 260) ? 300000 : 0;
     let visibleArea = (rect.width || 0) * (rect.height || 0);
     if (viewportW > 0 && viewportH > 0 && Number.isFinite(rect.left) && Number.isFinite(rect.top) &&
         Number.isFinite(rect.right) && Number.isFinite(rect.bottom)) {
@@ -320,21 +599,48 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
       const visH = Math.max(0, Math.min(rect.bottom, viewportH) - Math.max(rect.top, 0));
       visibleArea = visW * visH;
     }
-    const score = fsScore + playingScore + readyScore + visibleArea;
+    const score = fsScore + playingScore + readyScore + mainSizeBonus + visibleArea;
     if (score > bestScore) {
       bestScore = score;
-      bestCandidate = { video, src, rect };
+      bestCandidate = { video, src: src || effectiveHintSrc, rect, actionMode: "download" };
+    }
+  }
+
+  // Fallback 1: Pre-play page hints / cross-origin iframe player (e.g. pornkai.com)
+  if (!bestCandidate) {
+    const iframeHit = findEmbeddedVideoIframe(doc);
+    if (iframeHit) {
+      bestCandidate = { video: iframeHit.el, src: iframeHit.src, rect: iframeHit.rect, actionMode: "download", isIframeTarget: true };
+    }
+  }
+
+  // Fallback 2: External thumbnail/poster link or meta/JSON-LD target (e.g. milfporn.tv)
+  if (!bestCandidate) {
+    const extTarget = detectExternalVideoTarget(doc);
+    if (extTarget && extTarget.targetEl) {
+      bestCandidate = {
+        video: extTarget.targetEl,
+        src: extTarget.sourceUrl,
+        rect: getPlayerTargetRect(extTarget.targetEl),
+        actionMode: extTarget.actionMode || "download",
+        externalTargetReason: extTarget.reason
+      };
     }
   }
 
   if (!bestCandidate) {
+    if (doc.__radiumLastPendingReason !== "no_video_or_embed_found") {
+      doc.__radiumLastPendingReason = "no_video_or_embed_found";
+      try { console.debug("[Radium] Detection pending: no playable <video>, player iframe, or external video target found yet."); } catch (_) {}
+    }
     removeDuplicateHosts(null);
     return [];
   }
+  doc.__radiumLastPendingReason = "";
 
   const attached = [];
   {
-    const { video, src } = bestCandidate;
+    const { video, src, actionMode = "download", isIframeTarget = false } = bestCandidate;
     const isBlob = Boolean(src && src.startsWith("blob:"));
     const isDrm = Boolean(video.mediaKeys);
 
@@ -342,7 +648,7 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
     if (video.__radiumHostEl && video.__radiumHostEl.isConnected) {
       video.__radiumHostEl.id = "radium-singleton-video-btn";
       removeDuplicateHosts(video.__radiumHostEl);
-      positionOverlayHost(video, video.__radiumHostEl);
+      positionOverlayHost(video, video.__radiumHostEl, doc);
       return [{
         video,
         hostEl: video.__radiumHostEl,
@@ -351,7 +657,7 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
         isBlob,
         isDrm,
         src,
-        reposition: () => positionOverlayHost(video, video.__radiumHostEl)
+        reposition: () => positionOverlayHost(video, video.__radiumHostEl, doc)
       }];
     }
 
@@ -362,7 +668,7 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
         video.__radiumHostEl.id = "radium-singleton-video-btn";
         removeDuplicateHosts(video.__radiumHostEl);
         targetContainer.appendChild(video.__radiumHostEl);
-        positionOverlayHost(video, video.__radiumHostEl);
+        positionOverlayHost(video, video.__radiumHostEl, doc);
         return [{
           video,
           hostEl: video.__radiumHostEl,
@@ -371,7 +677,7 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
           isBlob,
           isDrm,
           src,
-          reposition: () => positionOverlayHost(video, video.__radiumHostEl)
+          reposition: () => positionOverlayHost(video, video.__radiumHostEl, doc)
         }];
       }
     }
@@ -386,7 +692,7 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
     if (isDrm) {
       hostEl.setAttribute("data-radium-drm", "true");
     }
-    positionOverlayHost(video, hostEl);
+    positionOverlayHost(video, hostEl, doc);
 
     // Closed Shadow DOM ensures zero CSS leakage into or from the host webpage
     const shadow = hostEl.attachShadow ? hostEl.attachShadow({ mode: "closed" }) : hostEl;
@@ -407,6 +713,8 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
         padding: 2px 4px;
         box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
         font-family: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+        transform: scale(0.9);
+        transform-origin: top left;
       }
       .radium-drag-handle {
         color: #A7A8AF;
@@ -536,15 +844,14 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
 
     const lastCand = (typeof window !== "undefined" && window.__radiumLastCandidate) ? window.__radiumLastCandidate : null;
     const topQ = (lastCand && Array.isArray(lastCand.qualities) && lastCand.qualities.length > 0)
-      ? (lastCand.qualities.find(q => !q.isAudioOnly && String(q.resolution || "").toLowerCase().includes("1080")) ||
+      ? (lastCand.qualities.find(q => !q.isAudioOnly && resolveQualityDisplayHeight(q) === 1080) ||
          lastCand.qualities.find(q => !q.isAudioOnly) ||
          lastCand.qualities[0])
       : null;
-    const qSuffix = (topQ && topQ.resolution) ? ` [${topQ.resolution}]` : "";
 
     const btn = doc.createElement("button");
     btn.type = "button";
-    btn.textContent = isDrm ? "DRM Protected (Unsupported)" : `Download with Radium${qSuffix}`;
+    btn.textContent = formatOverlayButtonLabel(topQ, isDrm, actionMode);
     btn.disabled = isDrm;
     const baseBtnStyle =
       "background:transparent;color:#F2F2F3;border:none;border-radius:4px;" +
@@ -557,9 +864,20 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
     selectEl.setAttribute("aria-label", "Select video quality");
     selectEl.style.display = "none"; // Shown when qualities arrive
 
+    if (topQ) {
+      hostEl.__radiumSelectedQuality = topQ;
+    }
+
     const invokeClick = (ev) => {
       if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
       if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+
+      if (actionMode === "open_source" && src) {
+        try {
+          if (win && typeof win.open === "function") win.open(src, "_blank", "noopener,noreferrer");
+        } catch (_) {}
+        return;
+      }
 
       const liveDrm = Boolean(video.mediaKeys) || isDrm;
       if (liveDrm) {
@@ -568,16 +886,20 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
         return;
       }
 
-      const liveSrc = extractVideoElementSrc(video);
+      const liveSrc = isIframeTarget ? src : (extractVideoElementSrc(video) || src);
       const liveIsBlob = liveSrc.startsWith("blob:");
 
       const cand = (typeof window !== "undefined") ? window.__radiumLastCandidate : null;
       let chosenQ = hostEl.__radiumSelectedQuality || null;
-      if (!chosenQ && selectEl && selectEl.value && cand && Array.isArray(cand.qualities)) {
-        chosenQ = cand.qualities.find(q =>
+      if (selectEl && selectEl.value && cand && Array.isArray(cand.qualities)) {
+        const matched = cand.qualities.find(q =>
           String(q.id || "").toLowerCase() === String(selectEl.value).toLowerCase() ||
           String(q.resolution || "").toLowerCase() === String(selectEl.value).toLowerCase()
-        ) || null;
+        );
+        if (matched) {
+          chosenQ = matched;
+          hostEl.__radiumSelectedQuality = matched;
+        }
       }
 
       if (onDownloadClick) {
@@ -588,20 +910,21 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
             safeTopLoc = window.top.location.href;
           }
         } catch (_) {}
+        const chosenBadge = chosenQ ? formatQualityBadge(chosenQ) : undefined;
         onDownloadClick({
           videoSrc: (chosenQ && chosenQ.videoUrl) ? chosenQ.videoUrl : (liveIsBlob ? "" : liveSrc),
           isMseBlob: liveIsBlob,
           pageTitle: (doc && doc.title) ? doc.title : (typeof document !== "undefined" ? document.title : "video"),
-          frameUrl: pageLoc,
+          frameUrl: isIframeTarget ? src : pageLoc,
           tabUrl: safeTopLoc || pageLoc,
-          isIframe: (typeof window !== "undefined" && window.self !== window.top),
+          isIframe: isIframeTarget || (typeof window !== "undefined" && window.self !== window.top),
           buttonEl: btn,
           selectEl,
           hostEl,
           baseBtnStyle,
-          qualityId: chosenQ ? (chosenQ.id || chosenQ.resolution) : undefined,
-          resolution: chosenQ ? chosenQ.resolution : undefined,
-          videoFilter: chosenQ ? (chosenQ.videoFilter || chosenQ.resolution) : undefined,
+          qualityId: chosenQ ? (chosenQ.id || chosenBadge) : undefined,
+          resolution: chosenBadge,
+          videoFilter: chosenQ ? (chosenQ.videoFilter || chosenBadge) : undefined,
           selectedQuality: chosenQ || undefined
         });
       }
@@ -627,10 +950,9 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
         );
         if (found) {
           hostEl.__radiumSelectedQuality = found;
-          const qText = found.resolution || found.label || "";
-          const szStr = found.size > 0 ? ` (~${(found.size / 1048576).toFixed(0)} MB)` : "";
-          btn.textContent = `Download [${qText}${szStr}]`;
-          btn.title = `Download ${qText} with Radium Download Manager`;
+          const badge = formatQualityBadge(found);
+          btn.textContent = formatOverlayButtonLabel(found, false, actionMode);
+          btn.title = `Download ${badge} with Radium Download Manager`;
         }
       }
     });
@@ -665,7 +987,7 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
       isBlob,
       isDrm,
       src,
-      reposition: () => positionOverlayHost(video, hostEl)
+      reposition: () => positionOverlayHost(video, hostEl, doc)
     });
   }
   return attached;
@@ -693,10 +1015,26 @@ function observeDynamicVideosAndFullscreen(doc, win, onDownloadClick) {
     });
   };
 
+  let resizeObserver = null;
+  const observedEls = new WeakSet();
+  if (typeof ResizeObserver === "function") {
+    resizeObserver = new ResizeObserver(() => refreshPositions());
+    if (doc && doc.body) {
+      try { resizeObserver.observe(doc.body); observedEls.add(doc.body); } catch (_) {}
+    }
+  }
+
   const rescanAndRefresh = () => {
     const singletonAttached = scanAndAttachVideoOverlays(doc, onDownloadClick);
     if (singletonAttached.length > 0) {
       activeOverlays = singletonAttached;
+      if (resizeObserver) {
+        for (const item of singletonAttached) {
+          if (item.video && !observedEls.has(item.video)) {
+            try { resizeObserver.observe(item.video); observedEls.add(item.video); } catch (_) {}
+          }
+        }
+      }
     } else {
       activeOverlays = [];
     }
@@ -713,14 +1051,14 @@ function observeDynamicVideosAndFullscreen(doc, win, onDownloadClick) {
     win.navigation.addEventListener("navigatesuccess", rescanAndRefresh);
   }
   if (doc && typeof doc.addEventListener === "function") {
-    doc.addEventListener("fullscreenchange", () => {
+    const onFullscreenChange = () => {
       refreshPositions();
       rescanAndRefresh();
-    });
-    doc.addEventListener("webkitfullscreenchange", () => {
-      refreshPositions();
-      rescanAndRefresh();
-    });
+    };
+    doc.addEventListener("fullscreenchange", onFullscreenChange);
+    doc.addEventListener("webkitfullscreenchange", onFullscreenChange);
+    doc.addEventListener("mozfullscreenchange", onFullscreenChange);
+    doc.addEventListener("MSFullscreenChange", onFullscreenChange);
     doc.addEventListener("loadedmetadata", rescanAndRefresh, true);
     doc.addEventListener("loadeddata", rescanAndRefresh, true);
     doc.addEventListener("canplay", rescanAndRefresh, true);
@@ -1113,8 +1451,61 @@ function handleLinkClick(ev) {
     const ext = lastDot !== -1 ? pathname.slice(lastDot + 1).toLowerCase() : "";
     const hasDownloadAttr = typeof anchor.hasAttribute === "function" && anchor.hasAttribute("download");
 
+    const isMagnet = /^magnet:\?/i.test(href);
+    if (isMagnet) {
+      if (anchor.__radiumClickInFlight) {
+        return;
+      }
+      anchor.__radiumClickInFlight = true;
+      setTimeout(() => { delete anchor.__radiumClickInFlight; }, 800);
+
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+      if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+
+      const magnetName = (() => {
+        try {
+          const m = href.match(/[?&]dn=([^&]+)/i);
+          return m && m[1] ? decodeURIComponent(m[1].replace(/\+/g, " ")) : "";
+        } catch (_) {
+          return "";
+        }
+      })();
+
+      console.log(`[Radium Trace] [MAGNET_CLICK_INTERCEPTED] [${correlationId}]`, {
+        url: href.slice(0, 80),
+        filename: magnetName,
+        mechanism: "MAGNET_LINK"
+      });
+
+      safeSendRuntimeMessage({
+        action: "interceptDownloadClick",
+        url: href,
+        filename: magnetName,
+        hasDownloadAttr: false,
+        referrer,
+        pageTitle,
+        bypass: false,
+        mechanism: "MAGNET_LINK",
+        isFrame,
+        correlationId
+      }, (resp, err) => {
+        if (!err && resp && resp.accepted) {
+          return;
+        }
+        if (resp && resp.reason === "DUPLICATE_CAPTURE_ID") {
+          return;
+        }
+        // Fallback to browser's protocol handler when Radium declines or is unreachable
+        if (anchor && anchor.dataset) anchor.dataset.radiumBypass = "true";
+        if (typeof window !== "undefined" && window.location && typeof window.location.assign === "function") {
+          try { window.location.assign(href); } catch (_) {}
+        }
+      });
+      return;
+    }
+
     const interceptExts = new Set([
-      "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "tgz", "iso", "exe", "msi", "dmg", "pdf",
+      "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "tgz", "iso", "exe", "msi", "dmg", "pdf", "torrent",
       "apk", "bin", "deb", "rpm", "docx", "xlsx", "pptx", "csv", "epub",
       "mp4", "mkv", "webm", "mov", "avi", "flv", "mp3", "m4a", "flac", "wav",
       "py", "json", "txt", "md", "sql", "yaml", "xml", "html", "js", "ts", "cpp", "c", "rs", "go", "java"
@@ -1592,8 +1983,9 @@ function initContentScript() {
                 if (h.__radiumBtn &&
                     !h.getAttribute("data-radium-status") &&
                     !h.getAttribute("data-radium-drm")) {
-                  h.__radiumBtn.textContent = `Download [${chosenText}${chosenSz}]`;
-                  h.__radiumBtn.title = `Download ${chosenText} with Radium Download Manager`;
+                  const chosenBadge = formatQualityBadge(chosen);
+                  h.__radiumBtn.textContent = formatOverlayButtonLabel(chosen, false, "download");
+                  h.__radiumBtn.title = `Download ${chosenBadge} with Radium Download Manager`;
                 }
 
                 // Populate or update the compact quality selection dropdown
@@ -2045,8 +2437,10 @@ function initContentScript() {
 
       if (btn && typeof setTimeout === "function") {
         setTimeout(() => {
-          btn.textContent = "Download with Radium";
+          const restoreQ = (hostEl && hostEl.__radiumSelectedQuality) || null;
+          btn.textContent = formatOverlayButtonLabel(restoreQ, false, "download");
           if (btn.style && baseStyle) btn.style.cssText = baseStyle;
+          if (hostEl && hostEl.removeAttribute) hostEl.removeAttribute("data-radium-status");
         }, 3500);
       }
     });
@@ -2068,6 +2462,13 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    resolveQualityDisplayHeight,
+    formatQualityBadge,
+    formatOverlayButtonLabel,
+    isLikelyAdVideo,
+    extractPageMediaHints,
+    findEmbeddedVideoIframe,
+    detectExternalVideoTarget,
     isFacebookHomepage,
     positionOverlayHost,
     scanAndAttachVideoOverlays,

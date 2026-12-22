@@ -196,6 +196,12 @@ async function runTests() {
   let clickedVideoPayload = null;
   let videoRect = { width: 800, height: 450, top: 40, left: 50, right: 850 };
   let fullscreenHandler = null;
+  const fakeVideo = {
+    currentSrc: "blob:https://iframe.example.com/9999-aaaa",
+    mediaKeys: null,
+    dataset: {},
+    getBoundingClientRect: () => videoRect
+  };
   const fakeDoc = {
     title: "Lesson 9 - Advanced Networking",
     location: { href: "https://iframe.example.com/player" },
@@ -214,25 +220,23 @@ async function runTests() {
         if (evt === "click") this._clickHandler = fn;
       }
     }),
-    querySelectorAll: () => [
-      {
-        currentSrc: "blob:https://iframe.example.com/9999-aaaa",
-        mediaKeys: null,
-        dataset: {},
-        getBoundingClientRect: () => videoRect
-      }
-    ]
+    querySelectorAll: () => [fakeVideo]
   };
   const obsResult = observeDynamicVideosAndFullscreen(fakeDoc, null, (payload) => { clickedVideoPayload = payload; });
   assert.strictEqual(obsResult.activeOverlays.length, 1, "Overlay attached to visible <video>");
   assert.strictEqual(obsResult.activeOverlays[0].hostEl.shadowMode, "closed", "Uses closed Shadow DOM");
-  assert(obsResult.activeOverlays[0].hostEl.style.cssText.includes("top:8px"), "Player toolbar stays above the image with viewport padding");
-  assert(obsResult.activeOverlays[0].hostEl.style.cssText.includes("left:50px"), "Player toolbar aligns to the player left edge");
+  assert(obsResult.activeOverlays[0].hostEl.style.cssText.includes("top:50px"), "Player toolbar anchors inside the player top edge (40+10)");
+  assert(obsResult.activeOverlays[0].hostEl.style.cssText.includes("left:60px"), "Player toolbar anchors inside the player left edge (50+10)");
 
-  // Simulate entering fullscreen (1920x1080 at 0,0) and verify overlay repositions
+  // Simulate entering fullscreen (1920x1080 at 0,0) and verify overlay hides completely, then restores on exit
+  fakeDoc.fullscreenElement = fakeDoc.body;
   videoRect = { width: 1920, height: 1080, top: 0, left: 0, right: 1920 };
   fullscreenHandler();
-  assert(obsResult.activeOverlays[0].hostEl.style.cssText.includes("left:8px"), "Toolbar remains within the viewport when fullscreen starts at the screen edge");
+  assert(obsResult.activeOverlays[0].hostEl.style.cssText.includes("display:none"), "Toolbar hides completely in fullscreen");
+  fakeDoc.fullscreenElement = null;
+  videoRect = { width: 800, height: 450, top: 40, left: 50, right: 850 };
+  fullscreenHandler();
+  assert(obsResult.activeOverlays[0].hostEl.style.cssText.includes("display:inline-flex"), "Toolbar restores after exiting fullscreen");
 
   assert.strictEqual(obsResult.activeOverlays[0].btn.textContent, "Download with Radium", "Overlay button text rebranded to Radium");
   obsResult.activeOverlays[0].btn._clickHandler({ stopPropagation: () => {}, preventDefault: () => {} });
@@ -1080,8 +1084,8 @@ async function runTests() {
 
   const toolbarHost = { style: {} };
   positionOverlayHost({ getBoundingClientRect: () => ({ width: 640, height: 360, top: 200, bottom: 560, left: 100, right: 740 }) }, toolbarHost);
-  assert.ok(toolbarHost.style.cssText.includes("top:166px"), "Player toolbar is positioned above the video image");
-  assert.ok(toolbarHost.style.cssText.includes("left:100px"), "Player toolbar aligns with the player container");
+  assert.ok(toolbarHost.style.cssText.includes("top:210px"), "Player toolbar anchors inside the video top-left (200+10)");
+  assert.ok(toolbarHost.style.cssText.includes("left:110px"), "Player toolbar anchors inside the player left edge (100+10)");
   const contentScript = fs.readFileSync(path.join(__dirname, "../extension/js/content-script.js"), "utf8");
   assert.ok(contentScript.includes("padding:4px 9px") && contentScript.includes("font:600 11px"), "Player download control uses compact styling");
   console.log("  -> PASS");
@@ -1129,8 +1133,8 @@ async function runTests() {
   console.log("  -> PASS");
 
   console.log("\n[19/19] Testing In-Page Quality Selector, Draggable Placement & Fullscreen Overlay...");
-  // Fullscreen controls stay visible and can be repositioned without losing manual placement.
-  const fsHost = { style: {} };
+  // Fullscreen hides overlay completely (even with manual placement), and exiting restores it.
+  const fsHost = { style: {}, __radiumManualPosition: { left: 100, top: 80 } };
   const mockFsVideo = {
     parentElement: { classList: { contains: (cls) => cls === "ytp-fullscreen" } },
     getBoundingClientRect: () => ({ width: 1920, height: 1080, top: 0, bottom: 1080, left: 0, right: 1920 })
@@ -1140,12 +1144,15 @@ async function runTests() {
     body: { appendChild: () => {} }
   };
   positionOverlayHost(mockFsVideo, fsHost);
-  assert.ok(fsHost.style.cssText.includes("display:inline-flex"), "Overlay remains accessible in fullscreen");
+  assert.ok(fsHost.style.cssText.includes("display:none"), "Overlay is completely hidden in player fullscreen");
+  assert.ok(fsHost.style.cssText.includes("visibility:hidden"), "Overlay is visibility:hidden in player fullscreen");
 
   // Exit fullscreen and verify display is restored
   mockFsVideo.parentElement.classList.contains = () => false;
+  delete fsHost.__radiumManualPosition;
   positionOverlayHost(mockFsVideo, fsHost);
-  assert.ok(fsHost.style.cssText.includes("display:inline-flex"), "Overlay remains visible after exiting fullscreen");
+  assert.ok(fsHost.style.cssText.includes("display:inline-flex"), "Overlay is restored after exiting fullscreen");
+  assert.ok(contentScript.includes("transform: scale(0.9)"), "Overlay is scaled to 90%");
   fsHost.__radiumManualPosition = { left: 320, top: 180 };
   positionOverlayHost({ getBoundingClientRect: () => ({ width: 640, height: 360, top: 500, bottom: 860, left: 700, right: 1340 }) }, fsHost);
   assert.ok(fsHost.style.cssText.includes("top:180px") && fsHost.style.cssText.includes("left:320px"), "Automatic positioning preserves manually selected coordinates");
@@ -1180,14 +1187,14 @@ async function runTests() {
   fbLocation.pathname = "/reel/1234567890";
   fbLocation.href = "https://www.facebook.com/reel/1234567890";
   positionOverlayHost(fbVideo, fbHost);
-  assert.ok(fbHost.style.cssText.includes("left:500px") && fbHost.style.cssText.includes("top:226px"),
-    "Facebook Reels keeps original top-left position after SPA navigation");
+  assert.ok(fbHost.style.cssText.includes("left:510px") && fbHost.style.cssText.includes("top:270px"),
+    "Facebook Reels anchors inside player top-left after SPA navigation");
 
   fbLocation.pathname = "/watch/";
   fbLocation.href = "https://www.facebook.com/watch/?v=123";
   positionOverlayHost(fbVideo, fbHost);
-  assert.ok(fbHost.style.cssText.includes("left:500px") && fbHost.style.cssText.includes("top:226px"),
-    "Facebook Watch keeps original top-left position");
+  assert.ok(fbHost.style.cssText.includes("left:510px") && fbHost.style.cssText.includes("top:270px"),
+    "Facebook Watch anchors inside player top-left");
 
   fbLocation.pathname = "/";
   fbLocation.href = "https://www.facebook.com/?sk=h_chr";
@@ -1877,6 +1884,234 @@ runTests().catch((err) => {
     assert.strictEqual(child720Res.groupedUnder, masterCrossRes.candidate.candidateId);
     assert.strictEqual((G.cacheData.get(773) || []).length, 1, "Tab 773 must only keep the single master.m3u8 candidate");
     console.log("  -> PASS: HLS .m4s/init segment suppression and tabId -1 manifest adoption assertions passed");
+
+    // Regression: Torrent (.torrent) and Magnet (magnet:?) interception
+    {
+      const sentMsgs = [];
+      const prevChrome = global.chrome;
+      const prevLocation = global.location;
+      global.chrome = {
+        runtime: {
+          id: "mdgmlcnpodoehidlplplfegngnjnilap",
+          lastError: null,
+          sendMessage: (msg, cb) => {
+            sentMsgs.push(msg);
+            if (cb) cb({ accepted: true, taskId: "mag-task-1", fileName: msg.filename || "" });
+          }
+        }
+      };
+      global.location = { href: "https://tracker.example.com/list" };
+      const csModule = require("../extension/js/content-script.js");
+
+      let prevented = false;
+      let stopped = false;
+      const magnetHref = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu+24.04+ISO";
+      const magnetAnchor = {
+        tagName: "A",
+        href: magnetHref,
+        pathname: "",
+        download: "",
+        dataset: {},
+        hasAttribute: () => false,
+        getAttribute: () => null,
+        closest: function (sel) { return sel === "a" ? this : null; }
+      };
+      csModule.handleLinkClick({
+        target: magnetAnchor,
+        button: 0,
+        altKey: false,
+        isTrusted: true,
+        preventDefault: () => { prevented = true; },
+        stopPropagation: () => { stopped = true; }
+      });
+      assert.strictEqual(prevented, true, "magnet: link click must call preventDefault()");
+      assert.strictEqual(stopped, true, "magnet: link click must call stopPropagation()");
+      assert.strictEqual(sentMsgs.length, 1, "magnet: link click must send one runtime message");
+      assert.strictEqual(sentMsgs[0].action, "interceptDownloadClick", "magnet: link must use interceptDownloadClick");
+      assert.strictEqual(sentMsgs[0].mechanism, "MAGNET_LINK", "magnet: link must be classified as MAGNET_LINK");
+      assert.strictEqual(sentMsgs[0].filename, "Ubuntu 24.04 ISO", "magnet: dn parameter must be decoded as filename");
+
+      // Alt-key bypass on magnet: link
+      let altPrevented = false;
+      const magnetAnchorAlt = Object.assign({}, magnetAnchor, { dataset: {} });
+      csModule.handleLinkClick({
+        target: magnetAnchorAlt,
+        button: 0,
+        altKey: true,
+        isTrusted: true,
+        preventDefault: () => { altPrevented = true; },
+        stopPropagation: () => {}
+      });
+      assert.strictEqual(altPrevented, false, "Alt+click on magnet: link must bypass interception");
+
+      // .torrent link click must be recorded for correlation with onDeterminingFilename
+      sentMsgs.length = 0;
+      const torrentAnchor = {
+        tagName: "A",
+        href: "https://tracker.example.com/files/linux.torrent",
+        pathname: "/files/linux.torrent",
+        download: "",
+        dataset: {},
+        hasAttribute: () => false,
+        getAttribute: () => null,
+        closest: function (sel) { return sel === "a" ? this : null; }
+      };
+      csModule.handleLinkClick({
+        target: torrentAnchor,
+        button: 0,
+        altKey: false,
+        isTrusted: true,
+        preventDefault: () => {},
+        stopPropagation: () => {}
+      });
+      assert.strictEqual(sentMsgs.length, 1, ".torrent link click must record click metadata");
+      assert.strictEqual(sentMsgs[0].action, "linkClicked", ".torrent link click must send linkClicked");
+
+      // Background handler must intercept .torrent downloads and cancel browser copy
+      let cancelledTorrentId = null;
+      const torrentOffer = await bgModule.onDownloadCreatedHandler(
+        {
+          id: 9012,
+          url: "https://tracker.example.com/files/linux.torrent",
+          finalUrl: "https://tracker.example.com/files/linux.torrent",
+          filename: "linux.torrent",
+          mime: "application/x-bittorrent",
+          fileSize: 32768,
+          tabId: 10
+        },
+        async (rpc) => {
+          assert.strictEqual(rpc.method, "download.offer");
+          assert.strictEqual(rpc.params.mime, "application/x-bittorrent");
+          return { accepted: true, taskId: "tor-task-1", fileName: "linux.torrent" };
+        },
+        async (id) => { cancelledTorrentId = id; },
+        null,
+        "determine"
+      );
+      assert.strictEqual(torrentOffer.intercepted, true, ".torrent download must be intercepted");
+      assert.strictEqual(cancelledTorrentId, 9012, ".torrent browser download must be cancelled after handoff");
+
+      global.chrome = prevChrome;
+      global.location = prevLocation;
+      console.log("  -> PASS: Torrent (.torrent) and Magnet (magnet:?) interception assertions passed");
+    }
+
+    // Suite [23/23]: 22 Dec 2026 Live Test Regression Suite
+    console.log("\n[23/23] Testing 22 Dec 2026 Live Test Fixes (label sync, ad rejection, iframe, external thumbnail, pre-play hints, disguised HLS & Origin header)...");
+    {
+      const csModule = require("../extension/js/content-script.js");
+      // 1. Quality label/selector sync (bustybus.com)
+      assert.strictEqual(csModule.resolveQualityDisplayHeight({ label: "2160p (9.1 Mbps)", resolution: "HD" }), 2160);
+      assert.strictEqual(csModule.formatQualityBadge({ label: "2160p (9.1 Mbps)", resolution: "HD" }), "2160p");
+      assert.strictEqual(csModule.formatOverlayButtonLabel({ label: "2160p (9.1 Mbps)", resolution: "HD" }, false, "download"), "Download [2160p]");
+      assert.strictEqual(csModule.formatOverlayButtonLabel({ resolution: "3840x2160" }, false, "download"), "Download [2160p]");
+      assert.strictEqual(csModule.formatQualityBadge({ resolution: "Auto" }), "HD", "Fallback to HD only when height is genuinely unknown");
+      assert.strictEqual(csModule.formatOverlayButtonLabel(null, false, "open_source"), "Open source to download");
+
+      // 2. Ad/sidebar video rejection (megatube.xxx)
+      const adVideo = { duration: 0.65, muted: true, closest: () => null };
+      assert.strictEqual(csModule.isLikelyAdVideo(adVideo, { width: 300, height: 250 }, "https://www.megatube.xxx/EeIbsoU4z4.js?foo=1"), true, "Reject .js-disguised 300x250 ad clip");
+      const mainVideo = { duration: 1200, muted: false, closest: () => null };
+      assert.strictEqual(csModule.isLikelyAdVideo(mainVideo, { width: 960, height: 540 }, "https://cdn.example.com/movie.mp4"), false, "Accept main 960x540 video");
+
+      // 3. Player-anchored positioning (inside top-left with +10px margin)
+      const mockPlayer = {
+        getBoundingClientRect: () => ({ left: 100, top: 80, right: 900, bottom: 530, width: 800, height: 450 }),
+        closest: () => null,
+        ownerDocument: { defaultView: { innerWidth: 1920, innerHeight: 1080 }, body: { appendChild() {} }, fullscreenElement: null, location: { hostname: "example.com", pathname: "/video/1" } }
+      };
+      const mockHost = { style: { cssText: "" }, offsetWidth: 180, offsetHeight: 34, parentElement: null };
+      csModule.positionOverlayHost(mockPlayer, mockHost, mockPlayer.ownerDocument);
+      assert.ok(mockHost.style.cssText.includes("top:90px;"), "Overlay must anchor INSIDE player top-left (80+10=90px), not above (-26px)");
+      assert.ok(mockHost.style.cssText.includes("left:110px;"), "Overlay must anchor INSIDE player top-left (100+10=110px)");
+      assert.ok(mockHost.style.cssText.includes("z-index:2147483647;"), "Overlay must stay above ads/overlays");
+
+      // 4. Pre-play metadata & script hints (lexotic.com / pornid.xxx)
+      const mockHintDoc = {
+        location: { href: "https://example.com/video/123" },
+        querySelectorAll: (sel) => {
+          if (sel.includes("og:video")) {
+            return [{ getAttribute: (k) => (k === "content" ? "https://cdn.example.com/stream.m3u8" : "og:video") }];
+          }
+          if (sel.includes("ld+json")) {
+            return [{ textContent: JSON.stringify({ "@type": "VideoObject", contentUrl: "https://cdn.example.com/full.mp4" }) }];
+          }
+          if (sel.includes("script:not")) {
+            return [{ textContent: "var flashvars = { video_url: 'https://cdn.example.com/player_720p.mp4' };" }];
+          }
+          return [];
+        }
+      };
+      const hints = csModule.extractPageMediaHints(mockHintDoc);
+      assert.ok(hints.some(h => h.url === "https://cdn.example.com/stream.m3u8"), "Must extract og:video hint");
+      assert.ok(hints.some(h => h.url === "https://cdn.example.com/full.mp4"), "Must extract JSON-LD VideoObject contentUrl");
+      assert.ok(hints.some(h => h.url === "https://cdn.example.com/player_720p.mp4"), "Must extract player config script URL");
+
+      // 5. Cross-origin iframe detection (pornkai.com)
+      const adIframe = {
+        src: "https://googleads.g.doubleclick.net/pagead/ads",
+        hasAttribute: () => false,
+        getAttribute: () => "",
+        getBoundingClientRect: () => ({ width: 728, height: 90, top: 0, left: 0, right: 728, bottom: 90 }),
+        closest: () => null
+      };
+      const videoIframe = {
+        src: "https://external-player.example/embed/abc123",
+        hasAttribute: (k) => k === "allowfullscreen",
+        getAttribute: () => "",
+        getBoundingClientRect: () => ({ width: 854, height: 480, top: 120, left: 100, right: 954, bottom: 600 }),
+        closest: () => null
+      };
+      const mockIframeDoc = {
+        querySelectorAll: (sel) => (sel === "iframe" ? [adIframe, videoIframe] : [])
+      };
+      const foundFrame = csModule.findEmbeddedVideoIframe(mockIframeDoc);
+      assert.ok(foundFrame && foundFrame.src === videoIframe.src, "Must select cross-origin video iframe and ignore ad iframe");
+
+      // 6. External thumbnail resolution (milfporn.tv)
+      const posterImg = {
+        getBoundingClientRect: () => ({ width: 640, height: 360, top: 100, left: 100, right: 740, bottom: 460 }),
+        closest: (sel) => sel === "a[href]" ? { href: "https://otherhost.example/watch/999", getAttribute: () => "https://otherhost.example/watch/999", closest: () => null } : null
+      };
+      const mockExtDoc = {
+        location: { href: "https://milfporn.tv/videos/34943813-test.html" },
+        querySelectorAll: (sel) => (sel === "a[href] img" ? [posterImg] : []),
+        querySelector: () => null,
+        body: {}
+      };
+      const extRes = csModule.detectExternalVideoTarget(mockExtDoc);
+      assert.ok(extRes && extRes.actionMode === "open_source", "Must expose open_source for external poster link without playable media");
+      assert.strictEqual(extRes.sourceUrl, "https://otherhost.example/watch/999", "Must target external source URL, never thumbnail image");
+
+      // 7. Disguised HLS URL routing + Origin forwarding + stale [HD] stripping + fragment filename cleanup
+      let capturedRpc = null;
+      await bgModule.submitMediaCandidateToRadium(
+        {
+          url: "https://vcdn02.bustybus.com/key%3Dabc%2Fmedia%3Dhls2%2Fvideo34%2Fe%2Fbd05__TPL_.mp4",
+          fileName: "26).mp4",
+          pageTitle: "Sample Video [HD]",
+          tabUrl: "https://bustybus.com/video?play=19575595",
+          qualities: [
+            { id: "720p", resolution: "720p", label: "720p (1.9 Mbps)" },
+            { id: "2160p", resolution: "2160p", label: "2160p (9.1 Mbps)" }
+          ]
+        },
+        { qualityId: "2160p", resolution: "2160p" },
+        async (rpc) => {
+          capturedRpc = rpc;
+          return { accepted: true, taskId: "task-disguised-hls" };
+        }
+      );
+      assert.ok(capturedRpc && capturedRpc.method === "stream.add", "Must submit via stream.add");
+      assert.strictEqual(capturedRpc.params.streamType, "HLS", "Disguised media%3Dhls2 .mp4 URL must be classified as HLS");
+      assert.strictEqual(capturedRpc.params.headers.Origin, "https://bustybus.com", "Origin header must be derived and forwarded");
+      assert.strictEqual(capturedRpc.params.headers.Referer, "https://bustybus.com/video?play=19575595", "Referer header must be forwarded");
+      assert.ok(capturedRpc.params.fileName.includes("[2160p]"), "Filename must reflect selected [2160p] quality");
+      assert.ok(!capturedRpc.params.fileName.includes("[HD]"), "Stale [HD] tag must be stripped");
+      assert.ok(!capturedRpc.params.fileName.startsWith("26)."), "Broken fragment filename '26).mp4' must be replaced with pageTitle");
+
+      console.log("  -> PASS: All 22 Dec 2026 live test regression assertions passed");
+    }
   })().catch((err) => {
     console.error(err);
     process.exit(1);

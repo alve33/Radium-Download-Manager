@@ -187,7 +187,24 @@ Result<void> IpcServer::Start() {
         if (m_socket_path == DefaultSocketPath()) {
             m_token_file_path = DefaultTokenFilePath();
             std::error_code ec_tok;
-            std::filesystem::create_directories(m_token_file_path.parent_path(), ec_tok);
+            const auto tok_parent = m_token_file_path.parent_path();
+            if (!tok_parent.empty()) {
+                if (std::filesystem::exists(tok_parent, ec_tok) &&
+                    !std::filesystem::is_directory(tok_parent, ec_tok)) {
+                    RADIUM_LOG_ERROR("IpcServer", "IPC token parent path exists but is not a directory: " + tok_parent.string());
+                    m_require_session_token.store(true);
+                    if (pSD) LocalFree(pSD);
+                    return Result<void>::Err("ERR_IPC_TOKEN_PARENT_INVALID", "IPC token parent path is not a directory: " + tok_parent.string());
+                }
+                ec_tok.clear();
+                std::filesystem::create_directories(tok_parent, ec_tok);
+                if (ec_tok) {
+                    RADIUM_LOG_ERROR("IpcServer", "Failed to create IPC token directory (" + ec_tok.message() + "): " + tok_parent.string());
+                    m_require_session_token.store(true);
+                    if (pSD) LocalFree(pSD);
+                    return Result<void>::Err("ERR_IPC_TOKEN_DIR", "Failed to create IPC token directory: " + tok_parent.string());
+                }
+            }
             HANDLE hTok = CreateFileW(
                 m_token_file_path.wstring().c_str(),
                 GENERIC_WRITE,
@@ -673,7 +690,24 @@ struct IpcRpcDispatch {
         bool is_youtube_watch = (url.find("youtube.com/watch") != std::string::npos ||
                                  url.find("youtu.be/") != std::string::npos ||
                                  url.find("youtube.com/shorts/") != std::string::npos);
-        if (url.find(".mpd") != std::string::npos) {
+        std::string url_lower = url;
+        std::transform(url_lower.begin(), url_lower.end(), url_lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::string url_path_lower = url_lower;
+        if (auto qpos = url_path_lower.find_first_of("?#"); qpos != std::string::npos) {
+            url_path_lower.resize(qpos);
+        }
+        std::string mime_lower = params["mime"].as_string();
+        std::transform(mime_lower.begin(), mime_lower.end(), mime_lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        bool is_magnet = (url_lower.rfind("magnet:?", 0) == 0);
+        bool is_torrent_url = (url_path_lower.size() >= 8 &&
+                               url_path_lower.compare(url_path_lower.size() - 8, 8, ".torrent") == 0) ||
+                              (mime_lower == "application/x-bittorrent");
+        if (is_magnet || is_torrent_url) {
+            t.task_type = TaskType::kTorrent;
+            t.category = "Torrents";
+        } else if (url.find(".mpd") != std::string::npos) {
             t.task_type = TaskType::kStreamDash;
             t.category = "Video";
             t.stream_options.video_filter = "best";
@@ -1451,12 +1485,17 @@ struct IpcRpcDispatch {
                                 low_url.find(".aac") != std::string::npos || low_url.find(".flac") != std::string::npos) &&
                                (low_url.find(".m3u8") == std::string::npos && low_url.find(".mpd") == std::string::npos);
 
+        bool has_disguised_hls = (low_url.find("media=hls") != std::string::npos ||
+                                  low_url.find("media%3dhls") != std::string::npos ||
+                                  (low_url.find("key=") != std::string::npos && low_url.find("/hls2/") != std::string::npos) ||
+                                  (low_url.find("key%3d") != std::string::npos && low_url.find("%2fhls2%2f") != std::string::npos));
+
         bool is_dash = !is_youtube_watch &&
                        (stream_type == "DASH" || low_url.find(".mpd") != std::string::npos ||
                         (!cached_body.empty() && (cached_body.find("<MPD") != std::string::npos || cached_body.find("<mpd") != std::string::npos)));
 
         bool is_hls = !is_youtube_watch &&
-                      (stream_type == "HLS" || low_url.find(".m3u8") != std::string::npos ||
+                      (stream_type == "HLS" || low_url.find(".m3u8") != std::string::npos || has_disguised_hls ||
                        (!cached_body.empty() && cached_body.find("#EXTM3U") != std::string::npos));
 
         if (is_youtube_watch) {

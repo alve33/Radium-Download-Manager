@@ -1,3 +1,14 @@
+function isHlsLikeUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  let decoded = rawUrl;
+  try { decoded = decodeURIComponent(rawUrl); } catch (_) {}
+  const low = decoded.toLowerCase();
+  return low.includes(".m3u8") ||
+         /\.m3u(\?|#|$)/i.test(low) ||
+         /(?:^|[\/?&;,])media=hls\d*(?:$|[\/?&;,])/i.test(low) ||
+         /\/hls2?\//i.test(low) && low.includes("key=");
+}
+
 async function submitMediaCandidateToRadium(candidate, options = {}, customTransport = null, browserDownloadFn = null) {
   if (!candidate || typeof candidate !== "object") {
     throw new Error("Invalid media candidate");
@@ -5,6 +16,9 @@ async function submitMediaCandidateToRadium(candidate, options = {}, customTrans
 
   const correlationId = options.correlationId || candidate.correlationId || generateCorrelationId("stream");
   let sourceType = candidate.sourceType || classifyMediaSourceType(candidate, candidate.mime, candidate.cachedManifestBody);
+  if (sourceType === SourceType.DIRECT_PROGRESSIVE && isHlsLikeUrl(candidate.url || "")) {
+    sourceType = SourceType.HLS_MANIFEST;
+  }
 
   // 5. Unsupported or unresolved media source must fail fast with a clear error
   if (sourceType === SourceType.UNSUPPORTED || candidate.isDrm || candidate.drmProtected) {
@@ -30,6 +44,8 @@ async function submitMediaCandidateToRadium(candidate, options = {}, customTrans
         String(q.resolution || "").toLowerCase() === reqQ ||
         String(q.videoFilter || "").toLowerCase() === reqQ
       ) || qualitiesList.find(q =>
+        ((reqQ.includes("2160") || reqQ.includes("4k")) && String(q.resolution || "").toLowerCase().includes("2160")) ||
+        ((reqQ.includes("1440") || reqQ.includes("2k")) && String(q.resolution || "").toLowerCase().includes("1440")) ||
         (reqQ.includes("1080") && String(q.resolution || "").toLowerCase().includes("1080")) ||
         (reqQ.includes("720") && String(q.resolution || "").toLowerCase().includes("720")) ||
         (reqQ.includes("480") && String(q.resolution || "").toLowerCase().includes("480")) ||
@@ -133,18 +149,25 @@ async function submitMediaCandidateToRadium(candidate, options = {}, customTrans
   }
 
   let baseTitle = options.pageTitle || candidate.pageTitle || candidate.fileName || "";
-  // Strip any old bracketed resolution tag (e.g. [360p], [480p], [720p]) so quality upgrades are clean
-  baseTitle = baseTitle.replace(/\s*\[\s*\d{3,4}p[_\w]*\s*\]/gi, "").trim();
+  // Strip any old bracketed resolution/quality tag (e.g. [360p], [480p], [HD], [4K]) so quality upgrades are clean
+  baseTitle = baseTitle.replace(/\s*\[\s*(?:\d{3,4}p[_\w]*|hd|fhd|uhd|sd|4k|2k)\s*\]/gi, "").trim();
   if (effectiveResolution && effectiveResolution !== "Auto" && qualitiesList.length > 1) {
     baseTitle = `${baseTitle} [${effectiveResolution}]`.trim();
   }
 
   let effectiveFileName = candidate.fileName || "";
+  // Reject broken/fragment filenames like "26).mp4" derived from URL path suffixes
+  if (effectiveFileName) {
+    const stemOnly = effectiveFileName.replace(/\.[a-zA-Z0-9]+$/, "").trim();
+    if (stemOnly.length < 4 && !/^[a-zA-Z0-9]+$/.test(stemOnly)) {
+      effectiveFileName = "";
+    }
+  }
   if (!effectiveFileName || effectiveFileName === "video.mp4" || effectiveFileName === "video") {
     effectiveFileName = baseTitle ? `${baseTitle}.${defaultExt}` : "";
   }
   if (effectiveFileName) {
-    effectiveFileName = effectiveFileName.replace(/\s*\[\s*\d{3,4}p[_\w]*\s*\]/gi, "").trim();
+    effectiveFileName = effectiveFileName.replace(/\s*\[\s*(?:\d{3,4}p[_\w]*|hd|fhd|uhd|sd|4k|2k)\s*\]/gi, "").trim();
     const suffix = effectiveFileName.match(/\.([a-zA-Z0-9]+)$/);
     if (!suffix || /^\d+$/.test(suffix[1])) {
       const stem = suffix ? effectiveFileName.slice(0, -suffix[0].length) : effectiveFileName;
@@ -163,11 +186,23 @@ async function submitMediaCandidateToRadium(candidate, options = {}, customTrans
     if (candidate.referer) headers.Referer = candidate.referer;
     else if (candidate.tabUrl) headers.Referer = candidate.tabUrl;
   }
+  // Forward Origin header derived from Referer/tabUrl so CDNs that 403 without Origin succeed
+  if (!headers.Origin && !headers.origin) {
+    const refForOrigin = headers.Referer || headers.referer || candidate.tabUrl || "";
+    if (refForOrigin) {
+      try {
+        const originVal = new URL(refForOrigin).origin;
+        if (originVal && originVal !== "null") headers.Origin = originVal;
+      } catch (_) {}
+    }
+  }
   if (!headers["User-Agent"] && !headers["user-agent"] && typeof navigator !== "undefined" && navigator.userAgent) {
     headers["User-Agent"] = navigator.userAgent;
   }
   const isYtTarget = (sourceType === SourceType.YOUTUBE_EXTRACTION || sourceType === "YOUTUBE" || effectiveStreamType === "YOUTUBE" || isYouTubeWatchOrShortsUrl(targetManifestUrl));
-  if (!headers.Cookie && !headers.cookie && isYtTarget) {
+  const isActualYouTubeHost = (isYouTubeWatchOrShortsUrl(targetManifestUrl) || isYouTubeWatchOrShortsUrl(candidate.tabUrl || "") ||
+    (candidate.url && (candidate.url.includes("googlevideo.com") || candidate.url.includes("videoplayback"))));
+  if (!headers.Cookie && !headers.cookie && isActualYouTubeHost) {
     const videoId = candidate.videoId || extractYouTubeVideoId(targetManifestUrl);
     const cachedCookies = youtubeCookieCache.get(videoId);
     if (cachedCookies && cachedCookies.expiresAt > Date.now()) {
@@ -176,9 +211,9 @@ async function submitMediaCandidateToRadium(candidate, options = {}, customTrans
       youtubeCookieCache.delete(videoId);
     }
   }
-  // Keep the click-to-task handoff immediate. YouTube cookies are collected by
-  // the navigation prewarm; other media retains the existing per-submit lookup.
-  if (!headers.Cookie && !headers.cookie && !isYtTarget && typeof collectCookiesForDownload === "function") {
+  // Keep YouTube click-to-task handoff immediate (cookies warmed by navigation prewarm).
+  // Non-YouTube SITE_EXTRACTION sites (e.g. adult/streaming sites) MUST still collect cookies here.
+  if (!headers.Cookie && !headers.cookie && !isActualYouTubeHost && typeof collectCookiesForDownload === "function") {
     try {
       const cookieHeader = await collectCookiesForDownload(targetManifestUrl, candidate.referer || candidate.tabUrl || "");
       if (cookieHeader) headers.Cookie = cookieHeader;
@@ -388,7 +423,7 @@ function resolveCandidateForDownloadRequest(tabId, msg, sender) {
       }
       return { candidate: existing };
     }
-    const isHls = normUrl.toLowerCase().includes(".m3u8") || normUrl.toLowerCase().includes(".m3u");
+    const isHls = isHlsLikeUrl(normUrl);
     const isDash = normUrl.toLowerCase().includes(".mpd");
     return {
       candidate: {

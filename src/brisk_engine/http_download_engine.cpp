@@ -2248,6 +2248,98 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
         }
     }
 
+    // Media payload sanity gate: never commit an HTML error page, JSON error,
+    // HLS/DASH manifest, invalid container, or tiny (<100KB) decoy clip as a completed video.
+    {
+        std::string lower_name = task.file_name;
+        for (char& c : lower_name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        auto ends_with = [&](std::string_view suffix) {
+            return lower_name.size() >= suffix.size() &&
+                   lower_name.compare(lower_name.size() - suffix.size(), suffix.size(), suffix) == 0;
+        };
+        const bool is_mp4_ext = ends_with(".mp4") || ends_with(".m4v") || ends_with(".mov");
+        const bool is_ebml_ext = ends_with(".mkv") || ends_with(".webm");
+        const bool is_flv_ext = ends_with(".flv");
+        const bool is_avi_ext = ends_with(".avi");
+        const bool is_video_ext = is_mp4_ext || is_ebml_ext || is_flv_ext || is_avi_ext;
+
+        if (is_video_ext && task.category == "Video") {
+            std::error_code sz_ec;
+            uint64_t part_sz = std::filesystem::file_size(part_path, sz_ec);
+            if (!sz_ec) {
+                std::ifstream ifs(part_path, std::ios::binary);
+                uint8_t hdr[128]{};
+                size_t got = 0;
+                if (ifs) {
+                    ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+                    got = static_cast<size_t>(ifs.gcount());
+                }
+                std::string head(reinterpret_cast<const char*>(hdr), got);
+                size_t first_non_ws = head.find_first_not_of(" \t\r\n");
+                std::string trimmed_low = (first_non_ws == std::string::npos) ? "" : head.substr(first_non_ws);
+                for (char& c : trimmed_low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+                auto fail_media = [&](const char* code, const std::string& msg) {
+                    task.state = TaskState::kFailed;
+                    task.error_code = code;
+                    task.error_message = msg;
+                    task.status_detail = msg;
+                    task.downloaded_bytes = part_sz;
+                    return Result<std::filesystem::path>::Err(code, msg, false, true);
+                };
+
+                if (trimmed_low.rfind("#extm3u", 0) == 0) {
+                    return fail_media("ERR_STREAM_MANIFEST_NOT_VIDEO",
+                        "Server returned an HLS playlist (#EXTM3U, " + std::to_string(part_sz) +
+                        " bytes) instead of a video file. Retry as HLS stream.");
+                }
+                if (trimmed_low.rfind("<mpd", 0) == 0 ||
+                    (trimmed_low.rfind("<?xml", 0) == 0 && trimmed_low.find("<mpd") != std::string::npos)) {
+                    return fail_media("ERR_STREAM_MANIFEST_NOT_VIDEO",
+                        "Server returned a DASH manifest (<MPD>, " + std::to_string(part_sz) +
+                        " bytes) instead of a video file. Retry as DASH stream.");
+                }
+                if (trimmed_low.rfind("<!doctype html", 0) == 0 || trimmed_low.rfind("<html", 0) == 0 ||
+                    trimmed_low.rfind("<head", 0) == 0 || trimmed_low.rfind("<body", 0) == 0) {
+                    return fail_media("ERR_HTTP_HTML_NOT_MEDIA",
+                        "Server returned an HTML page (" + std::to_string(part_sz) +
+                        " bytes) instead of video data (possible block/login/expired link).");
+                }
+                if (!trimmed_low.empty() && (trimmed_low[0] == '{' || trimmed_low[0] == '[')) {
+                    return fail_media("ERR_HTTP_JSON_NOT_MEDIA",
+                        "Server returned a JSON payload (" + std::to_string(part_sz) +
+                        " bytes) instead of video data.");
+                }
+
+                bool valid_magic = true;
+                if (is_mp4_ext) {
+                    valid_magic = (got >= 8 &&
+                        (std::memcmp(hdr + 4, "ftyp", 4) == 0 ||
+                         std::memcmp(hdr + 4, "moov", 4) == 0 ||
+                         std::memcmp(hdr + 4, "free", 4) == 0 ||
+                         std::memcmp(hdr + 4, "mdat", 4) == 0 ||
+                         std::memcmp(hdr + 4, "styp", 4) == 0));
+                } else if (is_ebml_ext) {
+                    valid_magic = (got >= 4 && hdr[0] == 0x1A && hdr[1] == 0x45 && hdr[2] == 0xDF && hdr[3] == 0xA3);
+                } else if (is_flv_ext) {
+                    valid_magic = (got >= 3 && hdr[0] == 'F' && hdr[1] == 'L' && hdr[2] == 'V');
+                } else if (is_avi_ext) {
+                    valid_magic = (got >= 12 && std::memcmp(hdr, "RIFF", 4) == 0 && std::memcmp(hdr + 8, "AVI ", 4) == 0);
+                }
+                if (!valid_magic) {
+                    return fail_media("ERR_STREAM_CONTAINER_INVALID",
+                        "Output container validation failed for " + task.file_name +
+                        ": invalid magic bytes (" + std::to_string(part_sz) + " bytes received).");
+                }
+                if (part_sz < 102400ULL) {
+                    return fail_media("ERR_STREAM_TOO_SMALL",
+                        "Downloaded video file is suspiciously small (" + std::to_string(part_sz) +
+                        " bytes < 100 KB; likely an ad clip, preview, or error response).");
+                }
+            }
+        }
+    }
+
     auto commit_res = PathSanitizer::CommitPartFile(part_path, task.save_dir, task.file_name, task.conflict_policy, task.total_bytes);
     if (!commit_res.ok()) {
         task.state = TaskState::kFailed;
