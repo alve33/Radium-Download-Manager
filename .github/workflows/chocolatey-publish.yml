@@ -35,7 +35,7 @@ jobs:
           choco pack installer/chocolatey/radium.nuspec --version "${{ steps.ver.outputs.version }}" --outputdirectory dist/choco
 
       - name: Upload .nupkg Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: chocolatey-package
           path: dist/choco/*.nupkg
