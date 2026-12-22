@@ -287,6 +287,44 @@ public:
         if (IsLuluStreamHost(host_a) && IsLuluStreamHost(host_b)) {
             return true;
         }
+        // Preserve cookies across same-site subdomains (e.g. www.fpo.xxx -> videos15.fpo.xxx)
+        // while refusing shared hosting / multi-label public suffixes and raw IP addresses.
+        auto registrable_domain = [](const std::string& host) -> std::string {
+            if (host.empty() || host.find(':') != std::string::npos) return {};
+            bool all_ip_chars = true;
+            for (unsigned char c : host) {
+                if (!std::isdigit(c) && c != '.') { all_ip_chars = false; break; }
+            }
+            if (all_ip_chars) return {};
+            auto last_dot = host.rfind('.');
+            if (last_dot == std::string::npos || last_dot == 0) return {};
+            auto prev_dot = host.rfind('.', last_dot - 1);
+            if (prev_dot == std::string::npos) return host;
+            const std::string last_two = host.substr(prev_dot + 1);
+            static constexpr const char* kMultiLabelSuffixes[] = {
+                "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
+                "com.au", "net.au", "org.au", "co.jp", "ne.jp", "or.jp", "co.kr",
+                "com.br", "com.cn", "com.tw", "com.hk", "com.sg", "co.in", "co.nz", "co.za",
+                "com.mx", "com.tr", "com.ua", "com.pl", "com.ar",
+                "cloudfront.net", "amazonaws.com", "azurewebsites.net", "googleusercontent.com",
+                "github.io", "githubusercontent.com", "gitlab.io", "pages.dev", "workers.dev",
+                "r2.dev", "vercel.app", "netlify.app", "herokuapp.com", "firebaseapp.com",
+                "web.app", "fly.dev", "onrender.com", "b-cdn.net", "fastly.net", "akamaized.net",
+                "backblazeb2.com", "digitaloceanspaces.com"
+            };
+            for (const char* s : kMultiLabelSuffixes) {
+                if (last_two == s) {
+                    auto third_dot = host.rfind('.', prev_dot - 1);
+                    return (third_dot == std::string::npos) ? host : host.substr(third_dot + 1);
+                }
+            }
+            return last_two;
+        };
+        const std::string reg_a = registrable_domain(host_a);
+        const std::string reg_b = registrable_domain(host_b);
+        if (!reg_a.empty() && reg_a == reg_b) {
+            return true;
+        }
         return false;
     }
 
