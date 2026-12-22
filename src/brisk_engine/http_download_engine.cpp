@@ -1127,7 +1127,12 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                                                  (response_status == 503 && res.error->code == "ERR_HTTP_5XX_TRANSIENT"));
 
                     if (is_server_overloaded) {
-                        scheduler->ReduceConnectionsStepped();
+                        if (response_status == 428) {
+                            scheduler->SetMaxConnections(1);
+                            disable_splitting.store(true);
+                        } else {
+                            scheduler->ReduceConnectionsStepped();
+                        }
                         uint32_t reduced_max = scheduler->GetMaxConnections();
                         if (reduced_max <= 1) {
                             disable_splitting.store(true);

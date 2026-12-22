@@ -1340,6 +1340,8 @@ struct IpcRpcDispatch {
         const std::string& url,
         const std::string& out_fmt) {
         std::string title = params["pageTitle"].as_string();
+        std::replace(title.begin(), title.end(), '/', '-');
+        std::replace(title.begin(), title.end(), '\\', '-');
         auto yt_suffix = title.rfind(" - YouTube");
         if (yt_suffix != std::string::npos && yt_suffix + 10 == title.size()) {
             title = title.substr(0, yt_suffix);
@@ -1360,7 +1362,10 @@ struct IpcRpcDispatch {
         if (params.contains("fileName") && !params["fileName"].as_string().empty() &&
             params["fileName"].as_string() != "video.mp4" && params["fileName"].as_string() != "youtube_video.mp4" &&
             !is_fragment_name(params["fileName"].as_string())) {
-            file_name = PathSanitizer::SanitizeFileName(params["fileName"].as_string());
+            std::string raw_fn = params["fileName"].as_string();
+            std::replace(raw_fn.begin(), raw_fn.end(), '/', '-');
+            std::replace(raw_fn.begin(), raw_fn.end(), '\\', '-');
+            file_name = PathSanitizer::SanitizeFileName(raw_fn);
         } else if (!title.empty()) {
             std::string sanitized_title = PathSanitizer::SanitizeFileName(title);
             std::string dot_ext = "." + out_fmt;

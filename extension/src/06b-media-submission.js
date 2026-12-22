@@ -153,6 +153,8 @@ async function submitMediaCandidateToRadium(candidate, options = {}, customTrans
   }
 
   let baseTitle = options.pageTitle || candidate.pageTitle || candidate.fileName || "";
+  // Replace path separators inside titles (e.g. dates like "13/12/26") so SanitizeFileName doesn't truncate to "26).mp4"
+  baseTitle = baseTitle.replace(/[\/\\]+/g, "-");
   // Strip any old bracketed resolution/quality tag (e.g. [360p], [480p], [HD], [4K]) so quality upgrades are clean
   baseTitle = baseTitle.replace(/\s*\[\s*(?:\d{3,4}p[_\w]*|hd|fhd|uhd|sd|4k|2k)\s*\]/gi, "").trim();
   if (effectiveResolution && effectiveResolution !== "Auto" && qualitiesList.length > 1) {
