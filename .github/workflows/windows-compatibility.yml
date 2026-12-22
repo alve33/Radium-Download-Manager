@@ -71,7 +71,11 @@ jobs:
 
       - name: Build Windows Targets
         run: |
-          cmake --build build --config Release --target radium radium-nmh N_m3u8DL-RE radium_unit_tests radium_core_tests radium_fault_injection_tests radium_mega_tests radium_architecture_tests
+          cmake --build build --config Release --target radium radium-cli radium-nmh N_m3u8DL-RE radium_unit_tests radium_core_tests radium_fault_injection_tests radium_mega_tests radium_architecture_tests radium_remote_security_tests radium_brisk_repair_route_tests radium_stream_prefetch_proxy_tests radium_zip_selective_extract_tests radium_mdm_parity_tests radium_fuzz_smoke_tests
+
+      - name: Run Full CTest Suite (Build Runner)
+        run: |
+          ctest --test-dir build -C Release --output-on-failure
 
       - name: Provision Upstream Stream Workers
         shell: powershell
@@ -101,9 +105,19 @@ jobs:
           name: radium-build-binaries-x64
           path: |
             build/Release/radium.exe
+            build/Release/radium-cli.exe
             build/Release/radium-nmh.exe
             build/Release/radium_unit_tests.exe
             build/Release/radium_core_tests.exe
+            build/Release/radium_fault_injection_tests.exe
+            build/Release/radium_mega_tests.exe
+            build/Release/radium_architecture_tests.exe
+            build/Release/radium_remote_security_tests.exe
+            build/Release/radium_brisk_repair_route_tests.exe
+            build/Release/radium_stream_prefetch_proxy_tests.exe
+            build/Release/radium_zip_selective_extract_tests.exe
+            build/Release/radium_mdm_parity_tests.exe
+            build/Release/radium_fuzz_smoke_tests.exe
             build/Release/N_m3u8DL-RE.exe
             build/Release/translations/**
             tools/win-x64/**
@@ -177,21 +191,42 @@ jobs:
           Write-Host "Build Number : $($osInfo.BuildNumber)"
           Write-Host "Architecture : $($osInfo.OSArchitecture)"
 
-      - name: Run Dedicated C++ Core Unit Tests (CTest)
+      - name: Run Dedicated C++ Unit, Security, Fault-Injection & Fuzz Suites
         id: ctest_core
         shell: powershell
         run: |
-          $exitCode = 0
-          try {
-            .\build\Release\radium_core_tests.exe
-            $exitCode = $LASTEXITCODE
-          } catch {
-            $exitCode = 1
-            Write-Host "Exception running radium_core_tests.exe: $_"
-          }
-          if ($exitCode -ne 0) {
-            "test_failed=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            Write-Host "::error::Dedicated C++ core unit tests failed with exit code $exitCode"
+          $suites = @(
+            "radium_core_tests.exe",
+            "radium_mega_tests.exe",
+            "radium_remote_security_tests.exe",
+            "radium_brisk_repair_route_tests.exe",
+            "radium_stream_prefetch_proxy_tests.exe",
+            "radium_zip_selective_extract_tests.exe",
+            "radium_mdm_parity_tests.exe",
+            "radium_fuzz_smoke_tests.exe",
+            "radium_architecture_tests.exe",
+            "radium_fault_injection_tests.exe"
+          )
+          foreach ($s in $suites) {
+            $exe = ".\build\Release\$s"
+            Write-Host "=== Running $s ==="
+            $exitCode = 0
+            try {
+              if ($s -eq "radium_fault_injection_tests.exe") {
+                Push-Location "build/Release"
+                try { & ".\$s"; $exitCode = $LASTEXITCODE } finally { Pop-Location }
+              } else {
+                & $exe
+                $exitCode = $LASTEXITCODE
+              }
+            } catch {
+              $exitCode = 1
+              Write-Host "Exception running ${s}: $_"
+            }
+            if ($exitCode -ne 0) {
+              "test_failed=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              Write-Host "::error::$s failed with exit code $exitCode"
+            }
           }
 
       - name: Run C++20 Regression Tests (72 Suites)

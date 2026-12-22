@@ -591,7 +591,7 @@ void ParseHlsMediaPlaylist(const std::string& text, const std::string& playlist_
         if (ln.rfind("#EXT-X-MEDIA-SEQUENCE:", 0) == 0) {
             try {
                 media_sequence = std::stoull(ln.substr(22));
-            } catch (...) {
+            } catch (const std::exception&) {
                 media_sequence = 0;
             }
         } else if (ln.rfind("#EXT-X-DISCONTINUITY", 0) == 0 && ln.rfind("#EXT-X-DISCONTINUITY-SEQUENCE", 0) != 0) {
@@ -608,7 +608,7 @@ void ParseHlsMediaPlaylist(const std::string& text, const std::string& playlist_
                 }
                 running_byterange_offset = byterange_offset + byterange_len;
                 has_byterange = (byterange_len > 0);
-            } catch (...) {
+            } catch (const std::exception&) {
                 has_byterange = false;
             }
         } else if (ln.rfind("#EXT-X-MAP:", 0) == 0) {
@@ -634,7 +634,7 @@ void ParseHlsMediaPlaylist(const std::string& text, const std::string& playlist_
             std::string val = ln.substr(8);
             auto comma = val.find(',');
             if (comma != std::string::npos) val = val.substr(0, comma);
-            try { cur_dur = std::stod(val); } catch (...) { cur_dur = 2.0; }
+            try { cur_dur = std::stod(val); } catch (const std::exception&) { cur_dur = 2.0; }
         } else if (ln.front() != '#') {
             SegmentItem seg;
             uint32_t seg_idx = static_cast<uint32_t>(track.segments.size());
@@ -691,7 +691,7 @@ double ParseIso8601DurationSec(const std::string& str) {
             }
             try {
                 cur_val = std::stod(str.substr(i, end_idx - i));
-            } catch (...) {
+            } catch (const std::exception&) {
                 cur_val = 0.0;
             }
             i = end_idx - 1;
@@ -1382,8 +1382,8 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
                         tr.group_id = attrs.count("AUDIO") ? attrs["AUDIO"] : "main";
                         tr.language = "und";
                         tr.resolution = attrs.count("RESOLUTION") ? attrs["RESOLUTION"] : "1280x720";
-                        try { tr.bandwidth = std::stoull(attrs.count("BANDWIDTH") ? attrs["BANDWIDTH"] : "1500000"); } catch (...) { tr.bandwidth = 1500000; }
-                        try { tr.frame_rate = std::stod(attrs.count("FRAME-RATE") ? attrs["FRAME-RATE"] : "30.0"); } catch (...) { tr.frame_rate = 30.0; }
+                        try { tr.bandwidth = std::stoull(attrs.count("BANDWIDTH") ? attrs["BANDWIDTH"] : "1500000"); } catch (const std::exception&) { tr.bandwidth = 1500000; }
+                        try { tr.frame_rate = std::stod(attrs.count("FRAME-RATE") ? attrs["FRAME-RATE"] : "30.0"); } catch (const std::exception&) { tr.frame_rate = 30.0; }
                         tr.codecs = attrs.count("CODECS") ? attrs["CODECS"] : "avc1.64001f";
                         tr.name = tr.resolution + "_" + std::to_string(tr.bandwidth);
                         tr.playlist_url = var_url;
@@ -1898,7 +1898,7 @@ std::vector<TrackItem> SelectTracks(const std::vector<TrackItem>& tracks, const 
                 try {
                     int h_val = std::stoi(v);
                     if (ch != h_val) pass = false;
-                } catch (...) {
+                } catch (const std::exception&) {
                     pass = false;
                 }
             } else if (k == "codecs") {

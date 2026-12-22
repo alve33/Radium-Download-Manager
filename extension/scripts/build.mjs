@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Deterministic MV3 background service-worker bundler for Radium Browser Extension.
 // Concatenates modular source files under extension/src/ into extension/js/background.js
 // so Chromium MV3 Service Worker, Firefox background scripts, and Node tests work seamlessly.

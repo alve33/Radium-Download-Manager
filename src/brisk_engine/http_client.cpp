@@ -7,6 +7,7 @@
 #include "brisk_engine/site_handlers.hpp"
 #include "common/crypto_utils.hpp"
 #include "common/json_mini.hpp"
+#include "common/logger.hpp"
 #include "common/version.hpp"
 
 #include <algorithm>
@@ -360,7 +361,7 @@ void PopulateHeaderField(HttpResponseMeta& meta, const std::string& k, const std
     } else if (kl == "retry-after") {
         try {
             meta.retry_after_sec = std::stoi(v);
-        } catch (...) {
+        } catch (const std::exception&) {
             // Check if Retry-After is an HTTP-date (e.g. "Wed, 21 Oct 2026 07:28:00 GMT")
             std::tm tm_buf{};
             std::istringstream ss_date(v);
@@ -503,9 +504,9 @@ bool ChunkedDecoder::Feed(const char* data, size_t len, const std::function<bool
                     error_message = "Malformed hex chunk size: " + hex_str;
                     return false;
                 }
-            } catch (...) {
+            } catch (const std::exception& ex) {
                 state = State::kError;
-                error_message = "Failed to parse chunk size: " + hex_str;
+                error_message = "Failed to parse chunk size: " + hex_str + " (" + ex.what() + ")";
                 return false;
             }
 
@@ -676,7 +677,7 @@ Result<ParsedUrl> HttpClient::ParseUrl(std::string_view url) {
                     return Result<ParsedUrl>::Err("ERR_INVALID_URL", "Port out of range");
                 }
                 out.port = static_cast<uint16_t>(p);
-            } catch (...) {
+            } catch (const std::exception&) {
                 return Result<ParsedUrl>::Err("ERR_INVALID_URL", "Invalid port number");
             }
         }
@@ -692,7 +693,7 @@ Result<ParsedUrl> HttpClient::ParseUrl(std::string_view url) {
                     return Result<ParsedUrl>::Err("ERR_INVALID_URL", "Port out of range");
                 }
                 out.port = static_cast<uint16_t>(p);
-            } catch (...) {
+            } catch (const std::exception&) {
                 return Result<ParsedUrl>::Err("ERR_INVALID_URL", "Invalid port number");
             }
         } else {
@@ -2482,7 +2483,8 @@ std::vector<std::string> HttpClient::ParseDohJsonAnswerIps(std::string_view json
                 }
             }
         }
-    } catch (...) {
+    } catch (const std::exception& ex) {
+        RADIUM_LOG_WARN("HttpClient", std::string("DoH JSON parse failed: ") + ex.what());
         return {};
     }
     // Happy Eyeballs (RFC 8305) interleaving: IPv6 first, alternating with IPv4

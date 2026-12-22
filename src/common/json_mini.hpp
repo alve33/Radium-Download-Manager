@@ -3,12 +3,16 @@
 #pragma once
 
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <locale>
 #include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -19,7 +23,7 @@ using Object = std::map<std::string, Value>;
 using Array = std::vector<Value>;
 
 struct Value {
-    using Variant = std::variant<std::nullptr_t, bool, double, int64_t, std::string, Array, Object>;
+    using Variant = std::variant<std::nullptr_t, bool, double, int64_t, uint64_t, std::string, Array, Object>;
     Variant data{nullptr};
 
     Value() : data(nullptr) {}
@@ -27,7 +31,7 @@ struct Value {
     Value(bool b) : data(b) {}
     Value(int i) : data(static_cast<int64_t>(i)) {}
     Value(int64_t i) : data(i) {}
-    Value(uint64_t i) : data(static_cast<int64_t>(i)) {}
+    Value(uint64_t i) : data(i) {}
     Value(uint32_t i) : data(static_cast<int64_t>(i)) {}
     Value(double d) : data(d) {}
     Value(const char* s) : data(std::string(s ? s : "")) {}
@@ -37,7 +41,12 @@ struct Value {
 
     bool is_null() const { return std::holds_alternative<std::nullptr_t>(data); }
     bool is_bool() const { return std::holds_alternative<bool>(data); }
-    bool is_number() const { return std::holds_alternative<int64_t>(data) || std::holds_alternative<double>(data); }
+    bool is_number() const {
+        return std::holds_alternative<int64_t>(data) ||
+               std::holds_alternative<uint64_t>(data) ||
+               std::holds_alternative<double>(data);
+    }
+    bool is_uint64() const { return std::holds_alternative<uint64_t>(data); }
     bool is_string() const { return std::holds_alternative<std::string>(data); }
     bool is_array() const { return std::holds_alternative<Array>(data); }
     bool is_object() const { return std::holds_alternative<Object>(data); }
@@ -48,12 +57,29 @@ struct Value {
     }
     int64_t as_int64(int64_t def = 0) const {
         if (auto* p = std::get_if<int64_t>(&data)) return *p;
+        if (auto* p = std::get_if<uint64_t>(&data)) {
+            if (*p <= static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())) {
+                return static_cast<int64_t>(*p);
+            }
+            return def;
+        }
         if (auto* p = std::get_if<double>(&data)) return static_cast<int64_t>(*p);
+        return def;
+    }
+    uint64_t as_uint64(uint64_t def = 0) const {
+        if (auto* p = std::get_if<uint64_t>(&data)) return *p;
+        if (auto* p = std::get_if<int64_t>(&data)) {
+            return *p >= 0 ? static_cast<uint64_t>(*p) : def;
+        }
+        if (auto* p = std::get_if<double>(&data)) {
+            return (*p >= 0.0 && std::isfinite(*p)) ? static_cast<uint64_t>(*p) : def;
+        }
         return def;
     }
     double as_double(double def = 0.0) const {
         if (auto* p = std::get_if<double>(&data)) return *p;
         if (auto* p = std::get_if<int64_t>(&data)) return static_cast<double>(*p);
+        if (auto* p = std::get_if<uint64_t>(&data)) return static_cast<double>(*p);
         return def;
     }
     std::string as_string(const std::string& def = "") const {
@@ -127,9 +153,11 @@ struct Value {
         if (is_null()) return "null";
         if (auto* b = std::get_if<bool>(&data)) return *b ? "true" : "false";
         if (auto* i = std::get_if<int64_t>(&data)) return std::to_string(*i);
+        if (auto* u = std::get_if<uint64_t>(&data)) return std::to_string(*u);
         if (auto* d = std::get_if<double>(&data)) {
             if (std::isnan(*d) || std::isinf(*d)) return "0";
             std::ostringstream oss;
+            oss.imbue(std::locale::classic());
             oss << *d;
             return oss.str();
         }
@@ -183,8 +211,13 @@ private:
     size_t m_value_count{0};
 
     void SkipWs() {
-        while (m_pos < m_src.size() && std::isspace(static_cast<unsigned char>(m_src[m_pos]))) {
-            ++m_pos;
+        while (m_pos < m_src.size()) {
+            char c = m_src[m_pos];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                ++m_pos;
+            } else {
+                break;
+            }
         }
     }
 
@@ -259,12 +292,52 @@ private:
         return Value(std::move(arr));
     }
 
+    static uint32_t HexDigitValue(char c) {
+        if (c >= '0' && c <= '9') return static_cast<uint32_t>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<uint32_t>(10 + (c - 'a'));
+        if (c >= 'A' && c <= 'F') return static_cast<uint32_t>(10 + (c - 'A'));
+        throw std::runtime_error("Invalid hex digit in \\u escape");
+    }
+
+    uint32_t ParseHex4() {
+        if (m_pos + 4 > m_src.size()) throw std::runtime_error("Truncated \\u escape");
+        uint32_t val = 0;
+        for (int i = 0; i < 4; ++i) {
+            val = (val << 4) | HexDigitValue(m_src[m_pos + i]);
+        }
+        m_pos += 4;
+        return val;
+    }
+
+    static void AppendUtf8(std::string& out, uint32_t cp) {
+        if (cp <= 0x7F) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FF) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0xFFFF) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0x10FFFF) {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            throw std::runtime_error("Unicode code point out of range");
+        }
+    }
+
     std::string ParseString() {
         if (Get() != '"') throw std::runtime_error("Expected '\"'");
         std::string out;
         while (true) {
             char c = Get();
             if (c == '"') break;
+            if (static_cast<unsigned char>(c) < 0x20) {
+                throw std::runtime_error("Unescaped control character in JSON string");
+            }
             if (c == '\\') {
                 char esc = Get();
                 switch (esc) {
@@ -277,23 +350,25 @@ private:
                     case 'r': out.push_back('\r'); break;
                     case 't': out.push_back('\t'); break;
                     case 'u': {
-                        if (m_pos + 4 > m_src.size()) throw std::runtime_error("Invalid \\u escape");
-                        std::string hex(m_src.substr(m_pos, 4));
-                        m_pos += 4;
-                        uint32_t cp = static_cast<uint32_t>(std::stoul(hex, nullptr, 16));
-                        if (cp <= 0x7F) {
-                            out.push_back(static_cast<char>(cp));
-                        } else if (cp <= 0x7FF) {
-                            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                        } else {
-                            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                        uint32_t cp = ParseHex4();
+                        if (cp >= 0xD800 && cp <= 0xDBFF) {
+                            if (m_pos + 2 > m_src.size() || m_src[m_pos] != '\\' || m_src[m_pos + 1] != 'u') {
+                                throw std::runtime_error("Unpaired high surrogate in JSON string");
+                            }
+                            m_pos += 2;
+                            uint32_t low = ParseHex4();
+                            if (low < 0xDC00 || low > 0xDFFF) {
+                                throw std::runtime_error("Invalid low surrogate in JSON string");
+                            }
+                            cp = 0x10000u + ((cp - 0xD800u) << 10) + (low - 0xDC00u);
+                        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            throw std::runtime_error("Unpaired low surrogate in JSON string");
                         }
+                        AppendUtf8(out, cp);
                         break;
                     }
-                    default: out.push_back(esc); break;
+                    default:
+                        throw std::runtime_error("Invalid escape sequence in JSON string");
                 }
             } else {
                 out.push_back(c);
@@ -322,26 +397,88 @@ private:
         throw std::runtime_error("Invalid null literal");
     }
 
+    static bool IsAsciiDigit(char c) {
+        return c >= '0' && c <= '9';
+    }
+
+    static double ParseDoubleClassic(std::string_view token) {
+        const char* begin = token.data();
+        const char* end = begin + token.size();
+#if defined(_MSC_VER) || (defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L)
+        double d = 0.0;
+        auto [ptr, ec] = std::from_chars(begin, end, d);
+        if (ec != std::errc{} || ptr != end || !std::isfinite(d)) {
+            throw std::runtime_error("Invalid or out-of-range JSON number");
+        }
+        return d;
+#else
+        std::string s(token);
+        std::istringstream iss(s);
+        iss.imbue(std::locale::classic());
+        double d = 0.0;
+        if (!(iss >> d) || iss.peek() != std::char_traits<char>::eof() || !std::isfinite(d)) {
+            throw std::runtime_error("Invalid or out-of-range JSON number");
+        }
+        return d;
+#endif
+    }
+
     Value ParseNumber() {
         size_t start = m_pos;
-        if (m_src[m_pos] == '-') ++m_pos;
+        bool is_negative = false;
+        if (m_src[m_pos] == '-') {
+            is_negative = true;
+            ++m_pos;
+        }
+        if (m_pos >= m_src.size()) throw std::runtime_error("Invalid JSON number");
+        if (m_src[m_pos] == '0') {
+            ++m_pos;
+        } else if (m_src[m_pos] >= '1' && m_src[m_pos] <= '9') {
+            while (m_pos < m_src.size() && IsAsciiDigit(m_src[m_pos])) ++m_pos;
+        } else {
+            throw std::runtime_error("Invalid JSON number");
+        }
+
         bool is_float = false;
-        while (m_pos < m_src.size()) {
-            char c = m_src[m_pos];
-            if (std::isdigit(static_cast<unsigned char>(c))) {
+        if (m_pos < m_src.size() && m_src[m_pos] == '.') {
+            is_float = true;
+            ++m_pos;
+            if (m_pos >= m_src.size() || !IsAsciiDigit(m_src[m_pos])) {
+                throw std::runtime_error("Expected digit after decimal point in JSON number");
+            }
+            while (m_pos < m_src.size() && IsAsciiDigit(m_src[m_pos])) ++m_pos;
+        }
+        if (m_pos < m_src.size() && (m_src[m_pos] == 'e' || m_src[m_pos] == 'E')) {
+            is_float = true;
+            ++m_pos;
+            if (m_pos < m_src.size() && (m_src[m_pos] == '+' || m_src[m_pos] == '-')) {
                 ++m_pos;
-            } else if (c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') {
-                is_float = true;
-                ++m_pos;
-            } else {
-                break;
+            }
+            if (m_pos >= m_src.size() || !IsAsciiDigit(m_src[m_pos])) {
+                throw std::runtime_error("Expected digit in JSON number exponent");
+            }
+            while (m_pos < m_src.size() && IsAsciiDigit(m_src[m_pos])) ++m_pos;
+        }
+
+        std::string_view token = m_src.substr(start, m_pos - start);
+        if (is_float) {
+            return Value(ParseDoubleClassic(token));
+        }
+        const char* begin = token.data();
+        const char* end = begin + token.size();
+        int64_t s_val = 0;
+        auto [sp, sec] = std::from_chars(begin, end, s_val);
+        if (sec == std::errc{} && sp == end) {
+            return Value(s_val);
+        }
+        if (!is_negative) {
+            uint64_t u_val = 0;
+            auto [up, uec] = std::from_chars(begin, end, u_val);
+            if (uec == std::errc{} && up == end) {
+                return Value(u_val);
             }
         }
-        std::string token(m_src.substr(start, m_pos - start));
-        if (is_float) {
-            return Value(std::stod(token));
-        }
-        return Value(static_cast<int64_t>(std::stoll(token)));
+        return Value(ParseDoubleClassic(token));
     }
 };
 

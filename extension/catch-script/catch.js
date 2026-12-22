@@ -173,12 +173,17 @@
       return `${prefix || "catch"}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
     }
 
+    function getPostMessageTargetOrigin(w) {
+      const origin = w && w.location && w.location.origin;
+      return (typeof origin === "string" && origin && origin !== "null") ? origin : "*";
+    }
+
     function postToExtension(payload) {
       if (typeof emitEvent === "function") {
         emitEvent(Object.assign({ nonce: sessionNonce }, payload));
       } else if (typeof win.postMessage === "function") {
         try {
-          win.postMessage(Object.assign({ nonce: sessionNonce }, payload), "*");
+          win.postMessage(Object.assign({ nonce: sessionNonce }, payload), getPostMessageTargetOrigin(win));
         } catch (_) {}
       }
     }
@@ -1811,8 +1816,9 @@
     // 5. Listen for active blob/MSE & page media discovery requests from content-script.js
     if (typeof win.addEventListener === "function") {
       win.addEventListener("message", (ev) => {
-        if (!ev || !ev.data) return;
+        if (!ev || !ev.data || ev.source !== win) return;
         if (ev.data.action === "radiumBlobFallback") {
+          if (ev.data.nonce !== sessionNonce) return;
           try {
             const fallbackUrl = ev.data.url;
             const fallbackName = ev.data.filename || "download";
@@ -1832,12 +1838,14 @@
           return;
         }
         if (ev.data.action === "radiumScanPageMedia") {
+          if (ev.data.nonce !== sessionNonce) return;
           scanPerformanceResources();
           scanPageForYouTubeData();
           scanDomMediaElements();
           return;
         }
         if (ev.data.action === "radiumGetBlobData") {
+          if (typeof ev.data.nonce !== "string" || ev.data.nonce !== sessionNonce) return;
           const blobUrl = ev.data.blobUrl || "";
           const requestId = ev.data.requestId || "";
           const blobEntry = blobRegistry.get(blobUrl);
@@ -1986,9 +1994,27 @@
     scanDomMediaElements();
   }
 
+  function generateSessionNonce(win) {
+    try {
+      const c = (win && win.crypto) || (typeof crypto !== "undefined" ? crypto : null);
+      if (c && typeof c.getRandomValues === "function") {
+        const bytes = new Uint8Array(16);
+        c.getRandomValues(bytes);
+        return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+      }
+    } catch (_) {}
+    return "rdm-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
+  }
+
   // Execute in browser window
   if (typeof window !== "undefined") {
-    installDeepSearchHooks(window, "radium-deepsearch", null);
+    const sessionNonce = generateSessionNonce(window);
+    try {
+      const origin = window.location && window.location.origin;
+      const targetOrigin = (typeof origin === "string" && origin && origin !== "null") ? origin : "*";
+      window.postMessage({ action: "radiumSessionInit", nonce: sessionNonce }, targetOrigin);
+    } catch (_) {}
+    installDeepSearchHooks(window, sessionNonce, null);
   }
 
   if (typeof module !== "undefined" && module.exports) {

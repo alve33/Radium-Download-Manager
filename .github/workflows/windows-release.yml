@@ -134,7 +134,7 @@ jobs:
 
       - name: Build Windows Targets
         run: |
-          cmake --build build --config Release --target radium radium-nmh radium_unit_tests radium_core_tests N_m3u8DL-RE
+          cmake --build build --config Release --target radium radium-cli radium-nmh radium_unit_tests radium_core_tests radium_fault_injection_tests radium_mega_tests radium_architecture_tests radium_remote_security_tests radium_brisk_repair_route_tests radium_stream_prefetch_proxy_tests radium_zip_selective_extract_tests radium_mdm_parity_tests radium_fuzz_smoke_tests N_m3u8DL-RE
 
       - name: Provision Upstream Stream Workers (N_m3u8DL-RE & FFmpeg)
         shell: powershell
@@ -195,10 +195,10 @@ jobs:
             Write-Host "Verified $($b.Path): AMD64 PE32+ Subsystem=$subsystem"
           }
 
-      - name: Run C++ Unit & Regression Tests
+      - name: Run Full CTest Suite (x64)
         shell: powershell
         run: |
-          .\build\Release\radium_unit_tests.exe
+          ctest --test-dir build -C Release --output-on-failure
 
       - name: Run Browser Extension Detection Tests
         shell: powershell
@@ -499,7 +499,7 @@ jobs:
 
       - name: Build Native ARM64 Targets
         run: |
-          cmake --build build --config Release --target radium radium-nmh radium_unit_tests radium_core_tests N_m3u8DL-RE
+          cmake --build build --config Release --target radium radium-cli radium-nmh radium_unit_tests radium_core_tests radium_fault_injection_tests radium_mega_tests radium_architecture_tests radium_remote_security_tests radium_brisk_repair_route_tests radium_stream_prefetch_proxy_tests radium_zip_selective_extract_tests radium_mdm_parity_tests radium_fuzz_smoke_tests N_m3u8DL-RE
 
       - name: Provision Upstream Stream Workers
         shell: powershell
@@ -530,10 +530,10 @@ jobs:
             Write-Host "Verified Genuine Native ARM64 PE32+ Binary: $($b.Path) [Subsystem=$subsystem]" -ForegroundColor Green
           }
 
-      - name: Run C++ Unit & Regression Tests (Native ARM64 Execution)
+      - name: Run Full CTest Suite (Native ARM64 Execution)
         shell: powershell
         run: |
-          .\build\Release\radium_unit_tests.exe
+          ctest --test-dir build -C Release --output-on-failure
 
       - name: Compile Inno Setup Installers (ARM64 Full & Core)
         shell: powershell

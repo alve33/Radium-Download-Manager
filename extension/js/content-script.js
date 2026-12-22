@@ -1363,6 +1363,12 @@ function initContentScript() {
   window.__radiumAttributionLedger = attributionLedger;
 
   // 3. Relay page MAIN world messages from catch-script/catch.js to background
+  let g_sessionNonce = "";
+  const getPostMessageTargetOrigin = () => {
+    const origin = typeof location !== "undefined" && location ? location.origin : "";
+    return (typeof origin === "string" && origin && origin !== "null") ? origin : "*";
+  };
+
   g_messageListener = (ev) => {
     try {
       if (!isExtensionContextValid() || g_contentScriptCleanedUp) {
@@ -1370,7 +1376,14 @@ function initContentScript() {
         return;
       }
       if (!ev || !ev.data) return;
-      if (ev.source !== window && ev.origin !== window.location.origin) return;
+      if (ev.source !== window) return;
+
+      if (ev.data.action === "radiumSessionInit") {
+        if (!g_sessionNonce && typeof ev.data.nonce === "string" && ev.data.nonce.length >= 8) {
+          g_sessionNonce = ev.data.nonce;
+        }
+        return;
+      }
 
       if (ev.data.action === "catCatchMseBufferMatched" && ev.data.mediaSourceId && Array.isArray(ev.data.urls)) {
         for (const u of ev.data.urls) {
@@ -1595,9 +1608,10 @@ function initContentScript() {
               safeSendRuntimeMessage({ action: "bypassNextDownload", url: ev.data.url, correlationId: ev.data.correlationId });
               window.postMessage({
                 action: "radiumBlobFallback",
+                nonce: g_sessionNonce,
                 url: ev.data.url,
                 filename: ev.data.filename
-              }, "*");
+              }, getPostMessageTargetOrigin());
             }
           });
         };
@@ -1711,7 +1725,9 @@ function initContentScript() {
             sendResponse(resp);
           };
           const handler = (ev) => {
-            if (!ev || !ev.data || ev.data.action !== "radiumBlobDataResponse" || ev.data.requestId !== requestId) return;
+            if (!ev || !ev.data || ev.source !== window) return;
+            if (ev.data.action !== "radiumBlobDataResponse" || ev.data.requestId !== requestId) return;
+            if (!g_sessionNonce || ev.data.nonce !== g_sessionNonce) return;
             if (resolved) return;
             if (ev.data.success) {
               finish(ev.data);
@@ -1728,7 +1744,7 @@ function initContentScript() {
             }
           };
           window.addEventListener("message", handler, true);
-          window.postMessage({ action: "radiumGetBlobData", blobUrl, requestId }, "*");
+          window.postMessage({ action: "radiumGetBlobData", nonce: g_sessionNonce, blobUrl, requestId }, getPostMessageTargetOrigin());
           timerId = setTimeout(() => {
             if (!resolved) {
               resolved = true;
@@ -1765,8 +1781,8 @@ function initContentScript() {
 
       if (request && (request.action === "probePageMedia" || request.action === "radiumProbePageMedia")) {
         try {
-          window.postMessage({ action: "radiumScanPageMedia" }, "*");
-          window.postMessage({ action: "radiumScanPageMedia" }, "*");
+          window.postMessage({ action: "radiumScanPageMedia", nonce: g_sessionNonce }, getPostMessageTargetOrigin());
+          window.postMessage({ action: "radiumScanPageMedia", nonce: g_sessionNonce }, getPostMessageTargetOrigin());
           sendResponse({ success: true });
         } catch (e) {
           sendResponse({ success: false, error: e.message });

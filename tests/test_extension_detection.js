@@ -1619,11 +1619,15 @@ runTests().catch((err) => {
     await fsaWritable.close();
     assert.strictEqual(nativePickerCalled, false, 'Native showSaveFilePicker must not be invoked');
     assert.strictEqual(fsaWin.Window.prototype.showSaveFilePicker !== nativePicker, true, 'Window.prototype.showSaveFilePicker must also be wrapped');
-    assert.strictEqual(fsaPosted.length, 1, 'Exactly 1 radiumDirectBlobDownload message must be posted');
-    assert.strictEqual(fsaPosted[0].action, 'radiumDirectBlobDownload');
-    assert.strictEqual(fsaPosted[0].filename, 'radium_design.md');
-    assert.strictEqual(fsaPosted[0].mimeType, 'text/markdown');
-    assert.strictEqual(Buffer.from(fsaPosted[0].dataBase64, 'base64').toString('utf8'), '# Radium\n');
+    const fsaInitMsgs = fsaPosted.filter((m) => m && m.action === 'radiumSessionInit');
+    assert.strictEqual(fsaInitMsgs.length, 1, 'Session init handshake must be emitted once');
+    assert.ok(typeof fsaInitMsgs[0].nonce === 'string' && fsaInitMsgs[0].nonce.length >= 8, 'Session nonce must be non-empty');
+    const fsaDownloads = fsaPosted.filter((m) => m && m.action !== 'radiumSessionInit');
+    assert.strictEqual(fsaDownloads.length, 1, 'Exactly 1 radiumDirectBlobDownload message must be posted');
+    assert.strictEqual(fsaDownloads[0].action, 'radiumDirectBlobDownload');
+    assert.strictEqual(fsaDownloads[0].filename, 'radium_design.md');
+    assert.strictEqual(fsaDownloads[0].mimeType, 'text/markdown');
+    assert.strictEqual(Buffer.from(fsaDownloads[0].dataBase64, 'base64').toString('utf8'), '# Radium\n');
     console.log('  -> PASS: File System Access API (showSaveFilePicker) interception regression assertion passed');
 
     // Verify catch.js synchronous XHR blob lock + data-radium-bypass attribute + content-script ISOLATED fetch fallback
