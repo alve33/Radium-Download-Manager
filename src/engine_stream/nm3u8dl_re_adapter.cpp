@@ -2196,6 +2196,12 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
             watch_url = "https://www.youtube.com/watch?v=" + vid_m[1].str();
         }
     }
+    // Canonicalize localized Bilibili URLs (e.g. /en/video/BV...) so yt-dlp invokes [BiliBili] instead of [generic]
+    {
+        static const std::regex kBiliLocRe(R"((https?://(?:www\.|m\.)?bilibili\.com)/[a-z]{2}(?:-[a-z]{2})?(/video/(?:BV[0-9A-Za-z]+|av\d+)/?))", std::regex::icase);
+        watch_url = std::regex_replace(watch_url, kBiliLocRe, "$1$2");
+        task.url = std::regex_replace(task.url, kBiliLocRe, "$1$2");
+    }
 
     for (const auto& [k, v] : task.auth_headers) {
         combined_headers[k] = v;
@@ -3787,6 +3793,31 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
         int yt_exit = run_ytdlp_proc(yt_args);
         std::filesystem::path actual_output = find_output_file();
         bool has_output = !actual_output.empty();
+        auto check_manifest_in_output = [&](std::filesystem::path& out_path, bool& has_out) -> bool {
+            if (!has_out) return false;
+            std::error_code f_ec;
+            uint64_t fsz = std::filesystem::file_size(out_path, f_ec);
+            if (f_ec || fsz == 0 || fsz > 512ULL * 1024ULL) return false;
+            std::ifstream ifs(out_path, std::ios::binary);
+            char head[32]{};
+            ifs.read(head, sizeof(head));
+            std::streamsize n = ifs.gcount();
+            std::string hs(head, static_cast<size_t>(std::max<std::streamsize>(0, n)));
+            size_t ws = hs.find_first_not_of(" \t\r\n");
+            if (ws != std::string::npos && hs.compare(ws, 7, "#EXTM3U") == 0) {
+                RADIUM_LOG_WARN("Nm3u8dlAdapter", "yt-dlp downloaded an #EXTM3U HLS playlist (" + std::to_string(fsz) +
+                                 " bytes) as " + PathSanitizer::PathToUtf8(out_path.filename()) + "; removing invalid output.");
+                std::filesystem::remove(out_path, f_ec);
+                out_path.clear();
+                has_out = false;
+                return true;
+            }
+            return false;
+        };
+        const bool initial_was_hls_playlist = check_manifest_in_output(actual_output, has_output);
+        if (initial_was_hls_playlist && last_yt_err.empty()) {
+            last_yt_err = "yt-dlp downloaded an #EXTM3U HLS playlist instead of a video container";
+        }
 
         // Fallback retry 1: If extraction failed and cookies were used, retry without cookies
         if ((yt_exit != 0 || !has_output) && !cancel_requested.load() && !pause_requested.load() && has_cookies) {

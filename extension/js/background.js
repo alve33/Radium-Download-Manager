@@ -2223,6 +2223,10 @@ async function submitMediaCandidateToRadium(candidate, options = {}, customTrans
   } else if (sourceType === SourceType.DIRECT_PROGRESSIVE && effectiveVideoUrl) {
     targetManifestUrl = effectiveVideoUrl;
   }
+  // Canonicalize localized Bilibili URLs (/en/video/BV...) so backend extractors never fall back to [generic]
+  if (typeof targetManifestUrl === "string" && /bilibili\.com/i.test(targetManifestUrl)) {
+    targetManifestUrl = targetManifestUrl.replace(/(https?:\/\/(?:www\.|m\.)?bilibili\.com)\/[a-z]{2}(?:-[a-z]{2})?(\/video\/(?:BV[0-9A-Za-z]+|av\d+)\/?)/i, "$1$2");
+  }
 
   let baseTitle = options.pageTitle || candidate.pageTitle || candidate.fileName || "";
   // Strip any old bracketed resolution/quality tag (e.g. [360p], [480p], [HD], [4K]) so quality upgrades are clean

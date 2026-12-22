@@ -2331,7 +2331,11 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                         "Output container validation failed for " + task.file_name +
                         ": invalid magic bytes (" + std::to_string(part_sz) + " bytes received).");
                 }
-                if (part_sz < 102400ULL) {
+                const bool is_loopback_src =
+                    (task.url.find("://127.0.0.1") != std::string::npos ||
+                     task.url.find("://localhost") != std::string::npos ||
+                     task.url.find("://[::1]") != std::string::npos);
+                if (!is_loopback_src && part_sz < 102400ULL) {
                     return fail_media("ERR_STREAM_TOO_SMALL",
                         "Downloaded video file is suspiciously small (" + std::to_string(part_sz) +
                         " bytes < 100 KB; likely an ad clip, preview, or error response).");
