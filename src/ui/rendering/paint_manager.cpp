@@ -617,7 +617,7 @@ struct PaintFrameContext {
 void PaintSidebarRegion(const PaintFrameContext& pf) {
     HDC hdc = pf.hdc; DesktopView& view = pf.view; const auto& pal = pf.pal;
     const auto& geom = pf.geom; const auto& m = pf.m; int h = pf.h;
-    HFONT hFontBody = pf.hFontBody; HFONT hFontBold = pf.hFontBold; HFONT hFontSmall = pf.hFontSmall; HFONT hFontSmallBold = pf.hFontSmallBold;
+    HFONT hFontBody = pf.hFontBody; HFONT hFontBold = pf.hFontBold; HFONT hFontSmallBold = pf.hFontSmallBold;
     (void)hFontBold;
     // Fixed left navigation rail with a flexible bottom anchored Settings item.
     RECT sidebar_rc = ToWinRect(geom.sidebar_rect);
@@ -754,7 +754,7 @@ void PaintSidebarRegion(const PaintFrameContext& pf) {
         int label_gap = DesignSystem::ScaleForDpi(compact_sidebar_paint ? 7 : 10, m.dpi);
         RECT label_rc{item_rc.left + pad_x + icon_s + label_gap, item_rc.top,
                       badge_rc.left - DesignSystem::ScaleForDpi(4, m.dpi), item_rc.bottom};
-        SelectObject(hdc, compact_sidebar_paint ? (selected ? hFontSmallBold : hFontSmall) : (selected ? hFontBold : hFontBody));
+        SelectObject(hdc, selected ? hFontBold : hFontBody);
         ColorRgba nav_label_color = selected ? pal.text_primary : (is_light ? ColorRgba{0x47, 0x55, 0x69, 255} : ColorRgba{0xA1, 0xA1, 0xAA, 255});
         SetTextColor(hdc, nav_label_color.ToWin32ColorRef());
         std::wstring label = Utf8ToW(item.label);
@@ -803,7 +803,7 @@ void PaintSidebarRegion(const PaintFrameContext& pf) {
 
     RECT language_label_rc{language_icon_rc.right + f_gap_x, sidebar_language_rc.top,
                            lang_badge_rc.left - DesignSystem::ScaleForDpi(6, m.dpi), sidebar_language_rc.bottom};
-    SelectObject(hdc, compact_sidebar_paint ? hFontSmall : hFontBody);
+    SelectObject(hdc, hFontBody);
     SetTextColor(hdc, language_hovered ? pal.text_primary.ToWin32ColorRef() : (is_light_footer ? ColorRgba{0x47, 0x55, 0x69, 255}.ToWin32ColorRef() : ColorRgba{0xA1, 0xA1, 0xAA, 255}.ToWin32ColorRef()));
     const std::wstring language_text = Utf8ToW(GetLocalizationManager().Translate("Language"));
     DrawTextW(hdc, language_text.c_str(), -1, &language_label_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -820,7 +820,7 @@ void PaintSidebarRegion(const PaintFrameContext& pf) {
     DrawGearGlyphGdi(hdc, sidebar_gear_rc, settings_hovered ? pal.accent_primary : (is_light_footer ? ColorRgba{0x64, 0x74, 0x8B, 255} : ColorRgba{0x74, 0x74, 0x7E, 255}));
     RECT settings_label_rc{sidebar_gear_rc.right + f_gap_x, sidebar_settings_rc.top,
                            sidebar_settings_rc.right - DesignSystem::ScaleForDpi(8, m.dpi), sidebar_settings_rc.bottom};
-    SelectObject(hdc, compact_sidebar_paint ? hFontSmall : hFontBody);
+    SelectObject(hdc, hFontBody);
     SetTextColor(hdc, settings_hovered ? pal.text_primary.ToWin32ColorRef() : (is_light_footer ? ColorRgba{0x47, 0x55, 0x69, 255}.ToWin32ColorRef() : ColorRgba{0xA1, 0xA1, 0xAA, 255}.ToWin32ColorRef()));
     const std::wstring settings_text = Utf8ToW(GetLocalizationManager().Translate("Settings"));
     DrawTextW(hdc, settings_text.c_str(), -1, &settings_label_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
