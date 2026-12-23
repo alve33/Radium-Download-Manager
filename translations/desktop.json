@@ -55,7 +55,10 @@
       "+ Add Download": "+ Add download",
       "Start All": "Start all",
       "Pause All": "Pause all",
-      "All Files": "All files"
+      "All Files": "All files",
+      "Radium Settings & Configuration Center": "Radium Settings & Configuration Center",
+      "All configuration changes saved to SQLite state store.": "All configuration changes saved to SQLite state store.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert."
     },
     "ja": {
       "All Downloads": "すべてのダウンロード",
@@ -111,7 +114,10 @@
       "+ Add Download": "+ ダウンロードを追加",
       "Start All": "すべて開始",
       "Pause All": "すべて一時停止",
-      "All Files": "すべてのファイル"
+      "All Files": "すべてのファイル",
+      "Radium Settings & Configuration Center": "Radium 設定と構成センター",
+      "All configuration changes saved to SQLite state store.": "すべての構成変更は SQLite 状態ストアに保存されます。",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "未保存の変更があります —「適用して保存」で保存、「キャンセル」で元に戻します。"
     },
     "zh-CN": {
       "All Downloads": "全部下载",
@@ -167,7 +173,10 @@
       "+ Add Download": "+ 添加下载",
       "Start All": "全部开始",
       "Pause All": "全部暂停",
-      "All Files": "所有文件"
+      "All Files": "所有文件",
+      "Radium Settings & Configuration Center": "Radium 设置与配置中心",
+      "All configuration changes saved to SQLite state store.": "所有配置更改已保存到 SQLite 状态存储。",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "有未保存的更改 — 点击“应用并保存”以保存，或“取消”以还原。"
     },
     "zh-TW": {
       "All Downloads": "所有下載",
@@ -223,7 +232,10 @@
       "+ Add Download": "+ 新增下載",
       "Start All": "全部開始",
       "Pause All": "全部暫停",
-      "All Files": "所有檔案"
+      "All Files": "所有檔案",
+      "Radium Settings & Configuration Center": "Radium 設定與組態中心",
+      "All configuration changes saved to SQLite state store.": "所有設定變更已儲存至 SQLite 狀態存放區。",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "有未儲存的變更 — 按一下「套用並儲存」以儲存，或「取消」以還原。"
     },
     "ko": {
       "All Downloads": "모든 다운로드",
@@ -279,7 +291,10 @@
       "+ Add Download": "+ 다운로드 추가",
       "Start All": "모두 시작",
       "Pause All": "모두 일시 중지",
-      "All Files": "모든 파일"
+      "All Files": "모든 파일",
+      "Radium Settings & Configuration Center": "Radium 설정 및 구성 센터",
+      "All configuration changes saved to SQLite state store.": "모든 구성 변경 사항이 SQLite 상태 저장소에 저장되었습니다.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "저장되지 않은 변경 사항이 있습니다 — 적용 및 저장으로 저장하거나 취소로 되돌리세요."
     },
     "es": {
       "All Downloads": "Todas las descargas",
@@ -335,7 +350,10 @@
       "+ Add Download": "+ Añadir descarga",
       "Start All": "Iniciar todo",
       "Pause All": "Pausar todo",
-      "All Files": "Todos los archivos"
+      "All Files": "Todos los archivos",
+      "Radium Settings & Configuration Center": "Centro de configuración de Radium",
+      "All configuration changes saved to SQLite state store.": "Todos los cambios se guardaron en el almacén SQLite.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "Cambios sin guardar: haz clic en Aplicar y guardar o Cancelar."
     },
     "fr": {
       "All Downloads": "Tous les téléchargements",
@@ -391,7 +409,10 @@
       "+ Add Download": "+ Ajouter un téléchargement",
       "Start All": "Tout démarrer",
       "Pause All": "Tout mettre en pause",
-      "All Files": "Tous les fichiers"
+      "All Files": "Tous les fichiers",
+      "Radium Settings & Configuration Center": "Centre de configuration Radium",
+      "All configuration changes saved to SQLite state store.": "Toutes les modifications sont enregistrées dans SQLite.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "Modifications non enregistrées — cliquez sur Appliquer ou Annuler."
     },
     "vi": {
       "All Downloads": "Tất cả tải xuống",
@@ -447,7 +468,10 @@
       "+ Add Download": "+ Thêm lượt tải",
       "Start All": "Bắt đầu tất cả",
       "Pause All": "Tạm dừng tất cả",
-      "All Files": "Tất cả tệp"
+      "All Files": "Tất cả tệp",
+      "Radium Settings & Configuration Center": "Trung tâm cài đặt & cấu hình Radium",
+      "All configuration changes saved to SQLite state store.": "Mọi thay đổi cấu hình đã được lưu vào SQLite.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "Có thay đổi chưa lưu — nhấn Áp dụng để lưu hoặc Hủy để hoàn tác."
     },
     "pt-BR": {
       "All Downloads": "Todos os downloads",
@@ -503,7 +527,10 @@
       "+ Add Download": "+ Adicionar download",
       "Start All": "Iniciar todos",
       "Pause All": "Pausar todos",
-      "All Files": "Todos os arquivos"
+      "All Files": "Todos os arquivos",
+      "Radium Settings & Configuration Center": "Central de configurações do Radium",
+      "All configuration changes saved to SQLite state store.": "Todas as alterações foram salvas no SQLite.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "Alterações não salvas — clique em Aplicar e salvar ou Cancelar."
     },
     "de-DE": {
       "All Downloads": "Alle Downloads",
@@ -559,7 +586,10 @@
       "+ Add Download": "+ Download hinzufügen",
       "Start All": "Alle starten",
       "Pause All": "Alle pausieren",
-      "All Files": "Alle Dateien"
+      "All Files": "Alle Dateien",
+      "Radium Settings & Configuration Center": "Radium Einstellungs- & Konfigurationszentrum",
+      "All configuration changes saved to SQLite state store.": "Alle Änderungen wurden im SQLite-Speicher gesichert.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "Ungespeicherte Änderungen — Übernehmen zum Speichern oder Abbrechen."
     },
     "ru-RU": {
       "All Downloads": "Все загрузки",
@@ -615,7 +645,10 @@
       "+ Add Download": "+ Добавить загрузку",
       "Start All": "Запустить все",
       "Pause All": "Приостановить все",
-      "All Files": "Все файлы"
+      "All Files": "Все файлы",
+      "Radium Settings & Configuration Center": "Центр настроек и конфигурации Radium",
+      "All configuration changes saved to SQLite state store.": "Все изменения сохранены в хранилище SQLite.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "Есть несохранённые изменения — нажмите Применить или Отмена."
     },
     "it-IT": {
       "All Downloads": "Tutti i download",
@@ -671,7 +704,10 @@
       "+ Add Download": "+ Aggiungi download",
       "Start All": "Avvia tutto",
       "Pause All": "Metti tutto in pausa",
-      "All Files": "Tutti i file"
+      "All Files": "Tutti i file",
+      "Radium Settings & Configuration Center": "Centro impostazioni e configurazione Radium",
+      "All configuration changes saved to SQLite state store.": "Tutte le modifiche sono salvate nell’archivio SQLite.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "Modifiche non salvate — fai clic su Applica o Annulla."
     },
     "nl-NL": {
       "All Downloads": "Alle downloads",
@@ -727,7 +763,10 @@
       "+ Add Download": "+ Download toevoegen",
       "Start All": "Alles starten",
       "Pause All": "Alles pauzeren",
-      "All Files": "Alle bestanden"
+      "All Files": "Alle bestanden",
+      "Radium Settings & Configuration Center": "Radium Instellingen & Configuratiecentrum",
+      "All configuration changes saved to SQLite state store.": "Alle wijzigingen zijn opgeslagen in SQLite.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "Niet-opgeslagen wijzigingen — klik op Toepassen of Annuleren."
     },
     "pl-PL": {
       "All Downloads": "Wszystkie pobrania",
@@ -783,7 +822,10 @@
       "+ Add Download": "+ Dodaj pobieranie",
       "Start All": "Uruchom wszystkie",
       "Pause All": "Wstrzymaj wszystkie",
-      "All Files": "Wszystkie pliki"
+      "All Files": "Wszystkie pliki",
+      "Radium Settings & Configuration Center": "Centrum ustawień i konfiguracji Radium",
+      "All configuration changes saved to SQLite state store.": "Wszystkie zmiany zapisano w magazynie SQLite.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "Niezapisane zmiany — kliknij Zastosuj lub Anuluj."
     },
     "tr-TR": {
       "All Downloads": "Tüm İndirmeler",
@@ -839,7 +881,10 @@
       "+ Add Download": "+ İndirme ekle",
       "Start All": "Tümünü başlat",
       "Pause All": "Tümünü duraklat",
-      "All Files": "Tüm dosyalar"
+      "All Files": "Tüm dosyalar",
+      "Radium Settings & Configuration Center": "Radium Ayarlar ve Yapılandırma Merkezi",
+      "All configuration changes saved to SQLite state store.": "Tüm yapılandırma değişiklikleri SQLite deposuna kaydedildi.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "Kaydedilmemiş değişiklikler — Uygula veya İptal tıklayın."
     },
     "id-ID": {
       "All Downloads": "Semua Unduhan",
@@ -895,7 +940,10 @@
       "+ Add Download": "+ Tambah unduhan",
       "Start All": "Mulai semua",
       "Pause All": "Jeda semua",
-      "All Files": "Semua file"
+      "All Files": "Semua file",
+      "Radium Settings & Configuration Center": "Pusat Pengaturan & Konfigurasi Radium",
+      "All configuration changes saved to SQLite state store.": "Semua perubahan konfigurasi disimpan ke SQLite.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "Perubahan belum disimpan — klik Terapkan atau Batal."
     },
     "ar-SA": {
       "All Downloads": "كل التنزيلات",
@@ -951,7 +999,10 @@
       "+ Add Download": "+ إضافة تنزيل",
       "Start All": "بدء الكل",
       "Pause All": "إيقاف الكل مؤقتًا",
-      "All Files": "كل الملفات"
+      "All Files": "كل الملفات",
+      "Radium Settings & Configuration Center": "مركز إعدادات وتكوين Radium",
+      "All configuration changes saved to SQLite state store.": "تم حفظ جميع تغييرات التكوين في مخزن SQLite.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "تغييرات غير محفوظة — انقر على تطبيق وحفظ أو إلغاء."
     },
     "fa-IR": {
       "All Downloads": "همهٔ بارگیری‌ها",
@@ -1007,7 +1058,10 @@
       "+ Add Download": "+ افزودن بارگیری",
       "Start All": "شروع همه",
       "Pause All": "توقف موقت همه",
-      "All Files": "همهٔ فایل‌ها"
+      "All Files": "همهٔ فایل‌ها",
+      "Radium Settings & Configuration Center": "مرکز تنظیمات و پیکربندی Radium",
+      "All configuration changes saved to SQLite state store.": "همه تغییرات پیکربندی در SQLite ذخیره شدند.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "تغییرات ذخیره‌نشده — برای ذخیره اعمال یا برای لغو انصراف را بزنید."
     },
     "uk-UA": {
       "All Downloads": "Усі завантаження",
@@ -1063,7 +1117,10 @@
       "+ Add Download": "+ Додати завантаження",
       "Start All": "Запустити всі",
       "Pause All": "Призупинити всі",
-      "All Files": "Усі файли"
+      "All Files": "Усі файли",
+      "Radium Settings & Configuration Center": "Центр налаштувань і конфігурації Radium",
+      "All configuration changes saved to SQLite state store.": "Усі зміни конфігурації збережено в SQLite.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "Незбережені зміни — натисніть Застосувати або Скасувати."
     },
     "cs-CZ": {
       "All Downloads": "Všechna stahování",
@@ -1119,7 +1176,10 @@
       "+ Add Download": "+ Přidat stahování",
       "Start All": "Spustit vše",
       "Pause All": "Pozastavit vše",
-      "All Files": "Všechny soubory"
+      "All Files": "Všechny soubory",
+      "Radium Settings & Configuration Center": "Centrum nastavení a konfigurace Radium",
+      "All configuration changes saved to SQLite state store.": "Všechny změny uloženy do úložiště SQLite.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "Neuložené změny — klikněte na Použít nebo Zrušit."
     },
     "ro-RO": {
       "All Downloads": "Toate descărcările",
@@ -1175,7 +1235,10 @@
       "+ Add Download": "+ Adaugă descărcare",
       "Start All": "Pornește tot",
       "Pause All": "Pune tot în pauză",
-      "All Files": "Toate fișierele"
+      "All Files": "Toate fișierele",
+      "Radium Settings & Configuration Center": "Centrul de setări și configurare Radium",
+      "All configuration changes saved to SQLite state store.": "Toate modificările au fost salvate în SQLite.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "Modificări nesalvate — faceți clic pe Aplică sau Anulează."
     },
     "th-TH": {
       "All Downloads": "การดาวน์โหลดทั้งหมด",
@@ -1231,7 +1294,10 @@
       "+ Add Download": "+ เพิ่มการดาวน์โหลด",
       "Start All": "เริ่มทั้งหมด",
       "Pause All": "หยุดทั้งหมดชั่วคราว",
-      "All Files": "ไฟล์ทั้งหมด"
+      "All Files": "ไฟล์ทั้งหมด",
+      "Radium Settings & Configuration Center": "ศูนย์การตั้งค่าและการกำหนดค่า Radium",
+      "All configuration changes saved to SQLite state store.": "การเปลี่ยนแปลงทั้งหมดถูกบันทึกลง SQLite แล้ว",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "มีการเปลี่ยนแปลงที่ยังไม่บันทึก — กดนำไปใช้หรือยกเลิก"
     },
     "sv-SE": {
       "All Downloads": "Alla hämtningar",
@@ -1287,7 +1353,10 @@
       "+ Add Download": "+ Lägg till hämtning",
       "Start All": "Starta alla",
       "Pause All": "Pausa alla",
-      "All Files": "Alla filer"
+      "All Files": "Alla filer",
+      "Radium Settings & Configuration Center": "Radium Inställnings- & konfigurationscenter",
+      "All configuration changes saved to SQLite state store.": "Alla ändringar sparades i SQLite-lagringen.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "Osparade ändringar — klicka på Verkställ eller Avbryt."
     },
     "el-GR": {
       "All Downloads": "Όλες οι λήψεις",
@@ -1343,7 +1412,10 @@
       "+ Add Download": "+ Προσθήκη λήψης",
       "Start All": "Έναρξη όλων",
       "Pause All": "Παύση όλων",
-      "All Files": "Όλα τα αρχεία"
+      "All Files": "Όλα τα αρχεία",
+      "Radium Settings & Configuration Center": "Κέντρο ρυθμίσεων & διαμόρφωσης Radium",
+      "All configuration changes saved to SQLite state store.": "Όλες οι αλλαγές αποθηκεύτηκαν στο SQLite.",
+      "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.": "Μη αποθηκευμένες αλλαγές — πατήστε Εφαρμογή ή Ακύρωση."
     }
   }
 }
