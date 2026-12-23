@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Small-size variant (16-24 px): larger mark, thicker strokes. -->
+  <rect x="24" y="24" width="976" height="976" rx="220" fill="#101216"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="116">
+    <path d="M268 292l244 218 244-218" stroke="#FF4757"/>
+    <path d="M268 514l244 218 244-218" stroke="#F2F6FA"/>
+  </g>
+</svg>
