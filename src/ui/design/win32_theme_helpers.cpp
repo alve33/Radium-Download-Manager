@@ -213,19 +213,12 @@ void ApplyNativeWindowTheme(HWND hwnd, const ThemePalette& palette) {
     EnumChildWindows(hwnd, ApplyChildDarkModePreference, static_cast<LPARAM>(use_dark ? TRUE : FALSE));
     ApplyDwmDarkModeAttribute(hwnd, use_dark);
     if (IsWindows11OrGreater()) {
-        DWORD corner_pref = 2; // DWMWCP_ROUND
-        DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corner_pref, sizeof(corner_pref));
-        DWORD backdrop = 2; // DWMSBT_MAINWINDOW (Mica)
-        if (FAILED(DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &backdrop, sizeof(backdrop)))) {
-            BOOL mica_legacy = TRUE;
-            DwmSetWindowAttribute(hwnd, 1029 /* DWMWA_MICA_EFFECT */, &mica_legacy, sizeof(mica_legacy));
-        }
         COLORREF caption = palette.app_background.ToWin32ColorRef();
         DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
         COLORREF text = palette.text_primary.ToWin32ColorRef();
         DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &text, sizeof(text));
     }
-    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME | RDW_UPDATENOW);
     if (!IsWindows11OrGreater()) {
         ForceWin10TitleBarRedraw(hwnd);
     }

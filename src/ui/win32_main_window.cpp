@@ -1236,8 +1236,9 @@ LRESULT HandleLeftButtonDownMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 auto changed = ctx->view->ToggleTheme();
                 if (changed.ok()) {
                     ApplyNativeWindowTheme(hwnd, ctx->view->GetPalette());
+                } else {
+                    InvalidateRect(hwnd, nullptr, TRUE);
                 }
-                InvalidateRect(hwnd, nullptr, TRUE);
                 return 0;
             }
             if (hit.type == HitTargetType::kToolsMenuButton && msg == WM_LBUTTONDOWN) {

@@ -794,12 +794,10 @@ Result<void> DesktopView::ToggleTheme() {
     AppSettings settings = m_controller.GetSettings();
     settings.theme = (m_palette.mode == ThemeMode::kLight) ? "dark" : "light";
     settings.theme_preset = settings.theme;
-    auto saved = m_controller.UpdateSettings(settings);
-    if (!saved.ok()) return saved;
-    m_draft_settings = m_controller.GetSettings();
     SetTheme(settings.theme, IsWindowsAppThemeLight());
+    m_draft_settings = settings;
     m_last_feedback_message = settings.theme == "light" ? "Light theme enabled" : "Dark theme enabled";
-    return Result<void>::Ok();
+    return m_controller.UpdateSettings(settings);
 }
 
 Result<void> DesktopView::ActionSetTaskSpeedLimit(const std::string& task_id, uint64_t bps) {
