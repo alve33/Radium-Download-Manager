@@ -305,7 +305,7 @@ WindowLayoutGeometry DesktopView::ComputeLayoutGeometry(size_t scroll_offset) co
     const int panel_inset = DesignSystem::ScaleForDpi(16, m.dpi);
     const int table_top = bar_h;
     const int table_bottom = h - det_h;
-    const int table_left = content_x + panel_inset;
+    const int table_left = content_x;
     const int table_right = w - panel_inset;
     g.table_header_rect = {content_x, bar_h, w, bar_h + hdr_h};
     g.table_body_rect = {content_x, bar_h + hdr_h, w, table_bottom};
@@ -418,12 +418,12 @@ WindowLayoutGeometry DesktopView::ComputeLayoutGeometry(size_t scroll_offset) co
     int row_h = m.table_row_height;
     const int base_row_count = body_h / row_h;
     const int next_row_height = body_h / (base_row_count + 1);
-    // Keep rows spacious while using a comfortable 48px minimum to reveal one more item.
-    if (base_row_count > 0 && next_row_height >= DesignSystem::ScaleForDpi(48, m.dpi)) {
+    // Keep rows compact and balanced while using a comfortable 42px minimum to reveal more items.
+    if (base_row_count > 0 && next_row_height >= DesignSystem::ScaleForDpi(42, m.dpi)) {
         row_h = next_row_height;
     }
     g.task_row_height = row_h;
-    size_t max_rows = static_cast<size_t>(std::max(1, body_h / row_h));
+    size_t max_rows = static_cast<size_t>(std::max(1, (body_h + row_h - 1) / row_h));
     const auto& visible_rows = GetFilteredAndSortedSummariesCached();
     size_t start_idx = std::min(scroll_offset, visible_rows.size());
     size_t end_idx = std::min(visible_rows.size(), start_idx + max_rows);
@@ -432,7 +432,7 @@ WindowLayoutGeometry DesktopView::ComputeLayoutGeometry(size_t scroll_offset) co
 
     for (size_t i = start_idx; i < end_idx; ++i) {
         const auto& r = visible_rows[i];
-        if (ry + row_h > g.table_body_rect.bottom) break;
+        if (ry >= g.table_body_rect.bottom) break;
         RectI row_rc{table_left, ry, table_right, ry + row_h};
         RectI fn_rc{table_left + col_chk_w, ry, table_left + 12 + col_name_total_w, ry + row_h};
         RectI prog_rc{table_left + col_chk_w + 4, ry + row_h - 14, table_left + col_chk_w + std::min(160, std::max(50, col_name_total_w - col_chk_w - 70)), ry + row_h - 11};

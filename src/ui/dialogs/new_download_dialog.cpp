@@ -1275,8 +1275,8 @@ LRESULT CALLBACK NewDownloadDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
                         // If task was already completed (e.g. chunked transfer ingestion), ensure file on disk matches any rename
                         if (t.state == TaskState::kCompleted) {
-                            std::filesystem::path old_p = std::filesystem::path(old_sd) / old_fn;
-                            std::filesystem::path new_p = std::filesystem::path(t.save_dir) / t.file_name;
+                            std::filesystem::path old_p = PathSanitizer::Utf8ToPath(old_sd) / PathSanitizer::Utf8ToPath(old_fn);
+                            std::filesystem::path new_p = PathSanitizer::Utf8ToPath(t.save_dir) / PathSanitizer::Utf8ToPath(t.file_name);
                             if (old_p != new_p) {
                                 std::error_code ren_ec;
                                 if (std::filesystem::exists(old_p, ren_ec)) {

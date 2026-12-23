@@ -662,8 +662,11 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
     const correlationId = msg.correlationId || (rec && rec.correlationId) || generateCorrelationId("dl");
 
     const targetUrl = msg.url || "";
+    const isMagnet = /^magnet:\?/i.test(targetUrl);
     const isBlobOrData = isBlobOrDataUrl(targetUrl);
-    const mechanism = isBlobOrData ? "BROWSER_BLOB_OR_DATA" : (msg.mechanism || (msg.isFrame ? "FRAME_ORIGINATED" : "ORDINARY_LINK"));
+    const mechanism = isMagnet
+      ? "MAGNET_LINK"
+      : (isBlobOrData ? "BROWSER_BLOB_OR_DATA" : (msg.mechanism || (msg.isFrame ? "FRAME_ORIGINATED" : "ORDINARY_LINK")));
 
     logPipelineStage(correlationId, "BACKGROUND_MESSAGE_RECEIVED", {
       action: msg.action,
@@ -686,14 +689,16 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
       return true;
     }
 
-    if (!G.enableCapture || isSiteDisabled(msg.referrer || targetUrl)) {
+    const sitePaused = typeof RadiumSitePause !== "undefined" &&
+      (RadiumSitePause.isSitePaused(msg.referrer) || RadiumSitePause.isSitePaused(targetUrl));
+    if (!G.enableCapture || isSiteDisabled(msg.referrer || targetUrl) || sitePaused) {
       logPipelineStage(correlationId, "DOWNLOAD_OFFER_REJECTED", {
         url: targetUrl,
-        reason: "CAPTURE_DISABLED",
+        reason: sitePaused ? "SITE_PAUSED" : "CAPTURE_DISABLED",
         mechanism,
         stage: "STAGE_ELIGIBILITY"
       });
-      sendResponse({ accepted: false, reason: "CAPTURE_DISABLED", mechanism, correlationId });
+      sendResponse({ accepted: false, reason: sitePaused ? "SITE_PAUSED" : "CAPTURE_DISABLED", mechanism, correlationId });
       return true;
     }
 
@@ -702,15 +707,18 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
         const rawFilename = msg.filename || "";
         const cleanFilename = rawFilename ? rawFilename.split(/[/\\]/).pop() : "";
 
-        // Collect request headers (Referer, Cookie, Authorization)
-        const recentHeaders = findRecentRequestHeadersForUrl(targetUrl);
-        const headers = Object.assign({}, recentHeaders);
-        if (msg.referrer && !headers.Referer && !headers.referer) {
-          headers.Referer = msg.referrer;
-        }
-        const cookieHeader = await collectCookiesForDownload(targetUrl, msg.referrer);
-        if (cookieHeader && !headers.Cookie && !headers.cookie) {
-          headers.Cookie = cookieHeader;
+        // Collect request headers (Referer, Cookie, Authorization) for HTTP/HTTPS only
+        const headers = {};
+        if (!isMagnet) {
+          const recentHeaders = findRecentRequestHeadersForUrl(targetUrl);
+          Object.assign(headers, recentHeaders);
+          if (msg.referrer && !headers.Referer && !headers.referer) {
+            headers.Referer = msg.referrer;
+          }
+          const cookieHeader = await collectCookiesForDownload(targetUrl, msg.referrer);
+          if (cookieHeader && !headers.Cookie && !headers.cookie) {
+            headers.Cookie = cookieHeader;
+          }
         }
 
         // Deduplication & in-flight tracking: prevent duplicate offers on rapid double-clicks

@@ -74,6 +74,8 @@ namespace radium::ui {
 
 namespace {
 
+void ShowTorrentLoadingSkeleton(HWND owner, Win32WindowContext* ctx);
+
 LRESULT HandleLifecycleMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
     (void)hwnd; (void)wParam; (void)lParam; (void)ctx;
     switch (msg) {
@@ -164,6 +166,46 @@ LRESULT HandleLifecycleMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 ctx->orig_search_proc = reinterpret_cast<WNDPROC>(
                     SetWindowLongPtrW(ctx->hSearchEdit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(SearchEditSubclassProc)));
                 SyncSearchEditLayout(ctx);
+            }
+            if (ctx && ctx->view && !ctx->view->GetPendingLaunchTargets().empty()) {
+                PostMessageW(hwnd, WM_RADIUM_PROCESS_LAUNCH_TARGETS, 0, 0);
+            }
+            return 0;
+        }
+        case WM_CAPTURECHANGED: {
+            if (ctx && (ctx->marquee_active || ctx->marquee_pending)) {
+                ctx->marquee_active = false;
+                ctx->marquee_pending = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_COPYDATA: {
+            const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lParam);
+            if (cds && cds->dwData == kCopyDataLaunchTarget && cds->lpData && cds->cbData > 0) {
+                std::string target(static_cast<const char*>(cds->lpData), cds->cbData);
+                if (!target.empty() && ctx && ctx->view) {
+                    ShowWindow(hwnd, SW_SHOW);
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                    ctx->view->AddPendingLaunchTarget(std::move(target));
+                    PostMessageW(hwnd, WM_RADIUM_PROCESS_LAUNCH_TARGETS, 0, 0);
+                }
+                return TRUE;
+            }
+            handled = false;
+            return 0;
+        }
+        case WM_RADIUM_PROCESS_LAUNCH_TARGETS: {
+            if (!ctx || !ctx->view || !ctx->controller) return 0;
+            auto targets = ctx->view->TakePendingLaunchTargets();
+            for (const auto& target : targets) {
+                if (target.empty()) continue;
+                AddDownloadDialogInput in;
+                in.url = target;
+                in.start_immediately = true;
+                ctx->view->SubmitAddDownloadDialog(in);
+                InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         }
@@ -489,6 +531,53 @@ LRESULT HandleHoverDragWheelMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             }
 
             auto geom = ctx->view->ComputeLayoutGeometry(ctx->view->GetScrollOffset());
+            if (ctx->marquee_pending || ctx->marquee_active) {
+                ctx->marquee_current = {x, y};
+                if (!ctx->marquee_active) {
+                    const int dx = std::abs(x - ctx->marquee_start.x);
+                    const int dy = std::abs(y - ctx->marquee_start.y);
+                    const int thresh_x = std::max(3, GetSystemMetrics(SM_CXDRAG));
+                    const int thresh_y = std::max(3, GetSystemMetrics(SM_CYDRAG));
+                    if (dx >= thresh_x || dy >= thresh_y) {
+                        ctx->marquee_active = true;
+                        SetCapture(hwnd);
+                    }
+                }
+                if (ctx->marquee_active) {
+                    // Auto-scroll when dragging near top/bottom edge of list body
+                    if (y < geom.table_body_rect.top + 18) {
+                        ctx->view->ScrollBy(-1);
+                        geom = ctx->view->ComputeLayoutGeometry(ctx->view->GetScrollOffset());
+                    } else if (y > geom.table_body_rect.bottom - 18) {
+                        ctx->view->ScrollBy(1);
+                        geom = ctx->view->ComputeLayoutGeometry(ctx->view->GetScrollOffset());
+                    }
+                    const int left = std::min<int>(ctx->marquee_start.x, ctx->marquee_current.x);
+                    const int right = std::max<int>(ctx->marquee_start.x, ctx->marquee_current.x);
+                    const int top = std::min<int>(ctx->marquee_start.y, ctx->marquee_current.y);
+                    const int bottom = std::max<int>(ctx->marquee_start.y, ctx->marquee_current.y);
+                    ctx->view->ClearCheckedTasks();
+                    if (ctx->marquee_ctrl) {
+                        for (const auto& id : ctx->marquee_base_selection) {
+                            ctx->view->SetTaskChecked(id, true);
+                        }
+                    }
+                    for (const auto& row : geom.task_rows) {
+                        const bool intersects =
+                            (right >= row.row_rect.left && left <= row.row_rect.right &&
+                             bottom >= row.row_rect.top && top <= row.row_rect.bottom);
+                        if (intersects) {
+                            if (ctx->marquee_ctrl && ctx->marquee_base_selection.count(row.task_id) > 0) {
+                                ctx->view->SetTaskChecked(row.task_id, false);
+                            } else {
+                                ctx->view->SetTaskChecked(row.task_id, true);
+                            }
+                        }
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
             bool on_scroll = (x >= geom.table_body_rect.right - 16 && x <= geom.table_body_rect.right && y >= geom.table_body_rect.top && y <= geom.table_body_rect.bottom);
             if (on_scroll != ctx->is_vscroll_hovered) {
                 ctx->is_vscroll_hovered = on_scroll;
@@ -554,6 +643,16 @@ LRESULT HandleHoverDragWheelMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             return 0;
         }
         case WM_LBUTTONUP: {
+            if (ctx->marquee_active || ctx->marquee_pending) {
+                const bool was_marquee = ctx->marquee_active;
+                ctx->marquee_active = false;
+                ctx->marquee_pending = false;
+                if (was_marquee) {
+                    ReleaseCapture();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
             if (ctx->view->IsResizingColumn()) {
                 ReleaseCapture();
                 ctx->view->EndColumnResize();
@@ -627,9 +726,23 @@ LRESULT HandleHoverDragWheelMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
-            int rows_to_scroll = (zDelta > 0) ? -3 : 3;
-            ctx->view->ScrollBy(rows_to_scroll);
-            InvalidateRect(hwnd, nullptr, FALSE);
+            const auto& all_tasks = ctx->view->GetFilteredAndSortedSummaries();
+            auto geom = ctx->view->ComputeLayoutGeometry(ctx->view->GetScrollOffset());
+            const int row_h = std::max(1, geom.task_row_height);
+            const size_t visible_count = static_cast<size_t>(std::max(1, geom.table_body_rect.height() / row_h));
+            const double max_offset = (all_tasks.size() > visible_count)
+                ? static_cast<double>(all_tasks.size() - visible_count) : 0.0;
+            if (!ctx->smooth_scroll_timer_active) {
+                ctx->smooth_scroll_pos = static_cast<double>(ctx->view->GetScrollOffset());
+                ctx->smooth_scroll_target = ctx->smooth_scroll_pos;
+            }
+            // Fractional wheel delta support (120 units per standard notch -> 3 rows)
+            const double delta_rows = (-static_cast<double>(zDelta) / static_cast<double>(WHEEL_DELTA)) * 3.0;
+            ctx->smooth_scroll_target = std::clamp(ctx->smooth_scroll_target + delta_rows, 0.0, max_offset);
+            if (!ctx->smooth_scroll_timer_active) {
+                SetTimer(hwnd, 2002, 16, nullptr);
+                ctx->smooth_scroll_timer_active = true;
+            }
             return 0;
         }
         case WM_VSCROLL: {
@@ -1212,6 +1325,35 @@ LRESULT HandleLeftButtonDownMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 return 0;
             }
 
+            if (msg == WM_LBUTTONDOWN && !ctx->view->IsSettingsCenterOpen() &&
+                geom.table_body_rect.Contains(x, y) && !on_scrollbar && div_idx < 0 &&
+                hit.type != HitTargetType::kRowCheckbox) {
+                ctx->marquee_pending = true;
+                ctx->marquee_active = false;
+                ctx->marquee_ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                ctx->marquee_start = {x, y};
+                ctx->marquee_current = {x, y};
+                ctx->marquee_base_selection = ctx->view->GetCheckedTaskIds();
+                if ((GetKeyState(VK_SHIFT) & 0x8000) != 0 && hit.type == HitTargetType::kTaskRow &&
+                    !hit.task_id.empty() && !ctx->last_click_anchor_id.empty()) {
+                    const auto& all_tasks = ctx->view->GetFilteredAndSortedSummaries();
+                    size_t a_idx = all_tasks.size(), b_idx = all_tasks.size();
+                    for (size_t i = 0; i < all_tasks.size(); ++i) {
+                        if (all_tasks[i].task_id == ctx->last_click_anchor_id) a_idx = i;
+                        if (all_tasks[i].task_id == hit.task_id) b_idx = i;
+                    }
+                    if (a_idx < all_tasks.size() && b_idx < all_tasks.size()) {
+                        const size_t lo = std::min(a_idx, b_idx);
+                        const size_t hi = std::max(a_idx, b_idx);
+                        if (!ctx->marquee_ctrl) ctx->view->ClearCheckedTasks();
+                        for (size_t i = lo; i <= hi; ++i) {
+                            ctx->view->SetTaskChecked(all_tasks[i].task_id, true);
+                        }
+                    }
+                } else if (hit.type == HitTargetType::kTaskRow && !hit.task_id.empty()) {
+                    ctx->last_click_anchor_id = hit.task_id;
+                }
+            }
             ctx->view->HandleMouseClick(x, y, msg == WM_LBUTTONDBLCLK, scroll_offset);
 
             if (msg == WM_LBUTTONDBLCLK && hit.type == HitTargetType::kTaskRow) {
@@ -1590,6 +1732,58 @@ LRESULT HandleNewDownloadAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 BringWindowToTop(hwnd);
                 PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
 
+                if (offer->url.rfind("magnet:?", 0) == 0) {
+                    auto mag_res = torrent::TorrentParser::ParseMagnetUri(offer->url);
+                    if (ctx->ipc_server && !offer->task_id.empty()) {
+                        ctx->ipc_server->ResolvePendingOffer(offer->task_id);
+                    }
+                    if (!mag_res.ok()) {
+                        MessageBoxW(hwnd, Utf8ToW("Invalid magnet link:\n" + mag_res.error->message).c_str(),
+                                    L"Invalid Magnet", MB_OK | MB_ICONERROR);
+                        return 0;
+                    }
+                    auto tinfo = std::move(*mag_res.value);
+                    std::string target_dir = offer->save_dir.empty()
+                        ? (ctx->controller->GetSettings().last_download_dir.empty()
+                            ? ctx->controller->GetSettings().default_download_dir
+                            : ctx->controller->GetSettings().last_download_dir)
+                        : offer->save_dir;
+                    auto tor_report = ctx->controller->InspectIncomingTorrent(tinfo, target_dir);
+                    if (tor_report.kind == DownloadController::IncomingConflictKind::kActiveOrQueuedSameDownload &&
+                        tor_report.matched_task.has_value()) {
+                        ctx->view->SelectTask(tor_report.matched_task->task_id);
+                        ctx->view->ScrollTaskIntoView(tor_report.matched_task->task_id, true);
+                        return 0;
+                    }
+                    if (tor_report.has_conflict() &&
+                        ctx->controller->GetSettings().conflict_policy == ConflictPolicy::kPrompt) {
+                        Win32WindowContext::PendingConflictItem item;
+                        item.draft_task = offer->draft_task;
+                        item.draft_task.task_type = TaskType::kTorrent;
+                        item.draft_task.url = offer->url;
+                        item.draft_task.file_name = tinfo.name.empty() ? offer->file_name : tinfo.name;
+                        item.draft_task.save_dir = target_dir;
+                        item.torrent_info = std::move(tinfo);
+                        item.report = std::move(tor_report);
+                        item.start_immediately = true;
+                        EnqueueConflictPrompt(*ctx, std::move(item));
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                    TaskModel t = offer->draft_task;
+                    t.task_type = TaskType::kTorrent;
+                    t.category = "Torrents";
+                    t.url = offer->url;
+                    t.save_dir = target_dir;
+                    t.file_name = tinfo.name.empty() ? offer->file_name : tinfo.name;
+                    auto added = ctx->controller->AddTask(std::move(t), true, false);
+                    if (added.ok()) {
+                        ctx->view->SelectTask(added.value->task_id);
+                        ctx->view->ScrollTaskIntoView(added.value->task_id, true);
+                    }
+                    return 0;
+                }
+
                 if (IsRemoteTorrentOffer(*offer)) {
                     OfferNotificationData torrent_offer = *offer;
                     if (ctx->ipc_server && !offer->task_id.empty()) {
@@ -1597,17 +1791,37 @@ LRESULT HandleNewDownloadAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                     }
                     offer.reset();
                     const std::string torrent_task_id = torrent_offer.task_id;
+                    std::string target_dir = torrent_offer.save_dir.empty()
+                        ? (ctx->controller->GetSettings().last_download_dir.empty()
+                            ? ctx->controller->GetSettings().default_download_dir
+                            : ctx->controller->GetSettings().last_download_dir)
+                        : torrent_offer.save_dir;
                     try {
                         auto alive = ctx->alive_flag;
+                        DownloadController* controller_ptr = ctx->controller;
                         auto shared_offer = std::make_shared<OfferNotificationData>(std::move(torrent_offer));
-                        bool posted = ctx->task_runner.Post([hwnd, alive, shared_offer]() {
+                        // Show immediate skeleton of the Add Torrent dialog while metadata fetches in background.
+                        ShowTorrentLoadingSkeleton(hwnd, ctx);
+                        // Dedicated thread so torrent metadata retrieval is never queued behind slow background jobs.
+                        std::thread([hwnd, alive, controller_ptr, shared_offer, target_dir]() {
                             if (!alive || !alive->load(std::memory_order_acquire)) return;
                             auto payload = std::make_unique<TorrentFetchPayload>();
                             payload->offer = std::move(*shared_offer);
+                            payload->target_save_dir = target_dir;
                             try {
                                 auto fetched = FetchTorrentMetainfo(payload->offer);
                                 if (fetched.ok()) {
                                     payload->metainfo_path = std::move(*fetched.value);
+                                    auto parsed = torrent::TorrentParser::ParseTorrentFile(payload->metainfo_path);
+                                    if (parsed.ok()) {
+                                        payload->parsed_info = std::move(*parsed.value);
+                                        payload->has_parsed_info = true;
+                                        if (controller_ptr) {
+                                            payload->precomputed_conflict =
+                                                controller_ptr->InspectIncomingTorrent(payload->parsed_info, payload->target_save_dir);
+                                            payload->has_precomputed_conflict = true;
+                                        }
+                                    }
                                 } else {
                                     payload->error_message = fetched.error->message;
                                 }
@@ -1625,11 +1839,7 @@ LRESULT HandleNewDownloadAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                                     std::filesystem::remove_all(std::filesystem::path(fetched_dir_to_clean).parent_path(), ignored);
                                 }
                             }
-                        });
-                        if (!posted) {
-                            ctx->controller->CancelTask(torrent_task_id);
-                            ctx->controller->RemoveTask(torrent_task_id, false);
-                        }
+                        }).detach();
                     } catch (...) {
                         RADIUM_LOG_ERROR("UI", "Unknown exception starting torrent metadata retrieval for task_id=" + torrent_task_id);
                         ctx->controller->CancelTask(torrent_task_id);
@@ -1742,10 +1952,152 @@ LRESULT HandleNewDownloadAppMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     return 0;
 }
 
+LRESULT CALLBACK TorrentLoadingSkeletonProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE:
+            SetTimer(hwnd, 3001, 45, nullptr);
+            return 0;
+        case WM_TIMER:
+            if (wParam == 3001) {
+                int phase = static_cast<int>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, static_cast<LONG_PTR>((phase + 1) % 24));
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT cr{};
+            GetClientRect(hwnd, &cr);
+            int w = cr.right - cr.left;
+            int h = cr.bottom - cr.top;
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP bm = CreateCompatibleBitmap(hdc, std::max(1, w), std::max(1, h));
+            HGDIOBJ old_bm = SelectObject(mem, bm);
+
+            const COLORREF bg = RGB(24, 24, 27);
+            const int phase = static_cast<int>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            const int pulse = static_cast<int>(std::abs(12 - phase)); // 0..12
+            const COLORREF skel = RGB(38 + pulse, 38 + pulse, 44 + pulse);
+            const COLORREF skel_dim = RGB(32, 32, 36);
+            const COLORREF border = RGB(52, 52, 58);
+
+            HBRUSH hBg = CreateSolidBrush(bg);
+            FillRect(mem, &cr, hBg);
+            DeleteObject(hBg);
+
+            auto fill_round = [&](int x, int y, int rw, int rh, COLORREF c) {
+                HBRUSH b = CreateSolidBrush(c);
+                HPEN p = CreatePen(PS_SOLID, 1, c);
+                HGDIOBJ ob = SelectObject(mem, b);
+                HGDIOBJ op = SelectObject(mem, p);
+                RoundRect(mem, x, y, x + rw, y + rh, 6, 6);
+                SelectObject(mem, ob);
+                SelectObject(mem, op);
+                DeleteObject(b);
+                DeleteObject(p);
+            };
+
+            // Header bar / save-path skeleton
+            SetBkMode(mem, TRANSPARENT);
+            SetTextColor(mem, RGB(212, 212, 216));
+            HFONT hFont = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                      CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            HGDIOBJ old_f = SelectObject(mem, hFont);
+            RECT title_rc{20, 16, w - 20, 38};
+            DrawTextW(mem, L"Loading torrent metadata...", -1, &title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(mem, old_f);
+            DeleteObject(hFont);
+
+            fill_round(20, 48, w - 130, 32, skel_dim);
+            fill_round(w - 100, 48, 80, 32, skel);
+
+            // File list skeleton panel
+            HPEN bp = CreatePen(PS_SOLID, 1, border);
+            HGDIOBJ obp = SelectObject(mem, bp);
+            HGDIOBJ obn = SelectObject(mem, GetStockObject(NULL_BRUSH));
+            RoundRect(mem, 20, 96, w - 20, h - 68, 8, 8);
+            SelectObject(mem, obp);
+            SelectObject(mem, obn);
+            DeleteObject(bp);
+
+            const int widths[] = {58, 72, 46, 65, 52, 78, 41, 60};
+            for (int i = 0; i < 8; ++i) {
+                int ry = 114 + i * 38;
+                if (ry + 24 > h - 76) break;
+                fill_round(36, ry + 3, 16, 16, skel_dim);
+                int bar_w = std::max(80, ((w - 190) * widths[i % 8]) / 100);
+                fill_round(64, ry + 4, bar_w, 14, skel);
+                fill_round(w - 110, ry + 4, 68, 14, skel_dim);
+            }
+
+            // Bottom buttons skeleton
+            fill_round(w - 204, h - 50, 86, 32, skel_dim);
+            fill_round(w - 106, h - 50, 86, 32, skel);
+
+            BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old_bm);
+            DeleteObject(bm);
+            DeleteDC(mem);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_DESTROY:
+            KillTimer(hwnd, 3001);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void CloseTorrentLoadingSkeleton(Win32WindowContext* ctx) {
+    if (ctx && ctx->hTorrentLoadingDlg && IsWindow(ctx->hTorrentLoadingDlg)) {
+        DestroyWindow(ctx->hTorrentLoadingDlg);
+        ctx->hTorrentLoadingDlg = nullptr;
+    }
+}
+
+void ShowTorrentLoadingSkeleton(HWND owner, Win32WindowContext* ctx) {
+    if (!ctx) return;
+    CloseTorrentLoadingSkeleton(ctx);
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(WNDCLASSEXW);
+        wc.lpfnWndProc = TorrentLoadingSkeletonProc;
+        wc.hInstance = hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_WAIT);
+        wc.lpszClassName = L"Radium_TorrentLoadingSkeletonClass";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    const int dlg_w = 640;
+    const int dlg_h = 490;
+    RECT wr{};
+    if (owner && IsWindow(owner)) GetWindowRect(owner, &wr);
+    else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wr, 0);
+    int x = wr.left + ((wr.right - wr.left) - dlg_w) / 2;
+    int y = wr.top + ((wr.bottom - wr.top) - dlg_h) / 2;
+    ctx->hTorrentLoadingDlg = CreateWindowExW(
+        WS_EX_TOOLWINDOW,
+        L"Radium_TorrentLoadingSkeletonClass",
+        L"Add Torrent — Loading...",
+        WS_POPUP | WS_CAPTION | WS_VISIBLE,
+        x, y, dlg_w, dlg_h,
+        owner, nullptr, hInst, nullptr);
+    if (ctx->hTorrentLoadingDlg) {
+        ShowWindow(ctx->hTorrentLoadingDlg, SW_SHOWNORMAL);
+        UpdateWindow(ctx->hTorrentLoadingDlg);
+    }
+}
+
 LRESULT HandleTorrentFetchCompleteMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
     (void)hwnd; (void)wParam; (void)lParam; (void)ctx;
     switch (msg) {
         case WM_RADIUM_TORRENT_FETCH_COMPLETE: {
+            CloseTorrentLoadingSkeleton(ctx);
             auto payload = TakeOwnedPayload<TorrentFetchPayload>(lParam);
             if (!payload) return 0;
 
@@ -1765,21 +2117,38 @@ LRESULT HandleTorrentFetchCompleteMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 return 0;
             }
 
-            auto parsed = torrent::TorrentParser::ParseTorrentFile(payload->metainfo_path);
-            if (!parsed.ok()) {
+            torrent::TorrentInfo tinfo;
+            if (payload->has_parsed_info) {
+                tinfo = std::move(payload->parsed_info);
+            } else {
+                auto parsed = torrent::TorrentParser::ParseTorrentFile(payload->metainfo_path);
+                if (!parsed.ok()) {
+                    remove_offer_task();
+                    remove_metainfo();
+                    std::wstring error = L"The downloaded file is not valid torrent metadata:\n" + Utf8ToW(parsed.error->message);
+                    MessageBoxW(hwnd, error.c_str(), L"Invalid Torrent", MB_OK | MB_ICONERROR);
+                    return 0;
+                }
+                tinfo = std::move(*parsed.value);
+            }
+            std::string target_dir = !payload->target_save_dir.empty()
+                ? payload->target_save_dir
+                : (payload->offer.save_dir.empty()
+                    ? (ctx->controller->GetSettings().last_download_dir.empty()
+                        ? ctx->controller->GetSettings().default_download_dir
+                        : ctx->controller->GetSettings().last_download_dir)
+                    : payload->offer.save_dir);
+            auto tor_report = payload->has_precomputed_conflict
+                ? std::move(payload->precomputed_conflict)
+                : ctx->controller->InspectIncomingTorrent(tinfo, target_dir);
+            if (tor_report.kind == DownloadController::IncomingConflictKind::kActiveOrQueuedSameDownload &&
+                tor_report.matched_task.has_value()) {
                 remove_offer_task();
                 remove_metainfo();
-                std::wstring error = L"The downloaded file is not valid torrent metadata:\n" + Utf8ToW(parsed.error->message);
-                MessageBoxW(hwnd, error.c_str(), L"Invalid Torrent", MB_OK | MB_ICONERROR);
+                ctx->view->SelectTask(tor_report.matched_task->task_id);
+                ctx->view->ScrollTaskIntoView(tor_report.matched_task->task_id, true);
                 return 0;
             }
-            auto tinfo = std::move(*parsed.value);
-            std::string target_dir = payload->offer.save_dir.empty()
-                ? (ctx->controller->GetSettings().last_download_dir.empty()
-                    ? ctx->controller->GetSettings().default_download_dir
-                    : ctx->controller->GetSettings().last_download_dir)
-                : payload->offer.save_dir;
-            auto tor_report = ctx->controller->InspectIncomingTorrent(tinfo, target_dir);
             if (tor_report.has_conflict() &&
                 ctx->controller->GetSettings().conflict_policy == ConflictPolicy::kPrompt) {
                 Win32WindowContext::PendingConflictItem item;
@@ -1869,6 +2238,22 @@ LRESULT HandleTimerTrayPaintClipboardMsg(HWND hwnd, UINT msg, WPARAM wParam, LPA
             return 0;
         }
         case WM_TIMER: {
+            if (wParam == 2002) {
+                const double diff = ctx->smooth_scroll_target - ctx->smooth_scroll_pos;
+                if (std::abs(diff) < 0.05) {
+                    ctx->smooth_scroll_pos = ctx->smooth_scroll_target;
+                    KillTimer(hwnd, 2002);
+                    ctx->smooth_scroll_timer_active = false;
+                } else {
+                    ctx->smooth_scroll_pos += diff * 0.28;
+                }
+                const size_t next_off = static_cast<size_t>(std::max<long long>(0LL, std::llround(ctx->smooth_scroll_pos)));
+                if (next_off != ctx->view->GetScrollOffset()) {
+                    ctx->view->SetScrollOffset(next_off);
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (wParam == IDT_UI_REFRESH) {
                 const uint64_t meta_gen = ctx->controller ? ctx->controller->MetadataGeneration() : 0;
                 const uint64_t prog_gen = ctx->controller ? ctx->controller->ProgressGeneration() : 0;

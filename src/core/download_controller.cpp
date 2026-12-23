@@ -483,7 +483,7 @@ Result<TaskModel> DownloadController::AddTask(TaskModel task, bool start_immedia
                 return Result<TaskModel>::Err(
                     "ERR_FILE_EXISTS",
                     "Destination file already exists: " +
-                        PathSanitizer::PathToUtf8(std::filesystem::path(task.save_dir) / task.file_name));
+                        PathSanitizer::PathToUtf8(PathSanitizer::Utf8ToPath(task.save_dir) / PathSanitizer::Utf8ToPath(task.file_name)));
             }
         }
     }
@@ -1951,6 +1951,26 @@ std::vector<TaskModel> DownloadController::ListTasks() const {
     std::sort(out.begin(), out.end(), [](const TaskModel& a, const TaskModel& b) {
         return a.created_at_ms > b.created_at_ms;
     });
+    return out;
+}
+
+std::vector<TaskModel> DownloadController::ListActiveTasks() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::vector<TaskModel> out;
+    for (const auto& [id, t] : m_tasks) {
+        if (t.state == TaskState::kProbing ||
+            t.state == TaskState::kDownloading ||
+            t.state == TaskState::kMuxing ||
+            t.state == TaskState::kVerifying ||
+            t.state == TaskState::kFinalizing) {
+            out.push_back(t);
+        }
+    }
+    if (out.size() > 1) {
+        std::sort(out.begin(), out.end(), [](const TaskModel& a, const TaskModel& b) {
+            return a.created_at_ms > b.created_at_ms;
+        });
+    }
     return out;
 }
 

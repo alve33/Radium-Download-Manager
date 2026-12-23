@@ -76,27 +76,41 @@ void DownloadController::RunTaskWorker(std::string task_id, std::shared_ptr<Acti
     diagnostics::StartupDiagnosticRecorder::Instance().RecordEvent(
         task_id, "Scheduler dispatches task", "Worker thread executing for " + task_type_str);
 
-    if (!PreflightConflictCheck(local_task, is_youtube_task)) {
-        switch (local_task.task_type) {
-            case TaskType::kMega:
-                ExecuteMegaTask(task_id, local_task, ctrl);
-                break;
-            case TaskType::kFtp:
-                ExecuteFtpTask(task_id, local_task, ctrl);
-                break;
-            case TaskType::kTorrent:
-                ExecuteTorrentTask(task_id, local_task, ctrl);
-                break;
-            case TaskType::kRtsp:
-                ExecuteRtspTask(task_id, local_task, ctrl);
-                break;
-            case TaskType::kHttpFile:
-                ExecuteHttpTask(task_id, local_task, ctrl, stall_timeout_ms, min_split_bytes);
-                break;
-            default:
-                ExecuteStreamOrYouTubeTask(task_id, local_task, task_type_str, ctrl);
-                break;
+    try {
+        if (!PreflightConflictCheck(local_task, is_youtube_task)) {
+            switch (local_task.task_type) {
+                case TaskType::kMega:
+                    ExecuteMegaTask(task_id, local_task, ctrl);
+                    break;
+                case TaskType::kFtp:
+                    ExecuteFtpTask(task_id, local_task, ctrl);
+                    break;
+                case TaskType::kTorrent:
+                    ExecuteTorrentTask(task_id, local_task, ctrl);
+                    break;
+                case TaskType::kRtsp:
+                    ExecuteRtspTask(task_id, local_task, ctrl);
+                    break;
+                case TaskType::kHttpFile:
+                    ExecuteHttpTask(task_id, local_task, ctrl, stall_timeout_ms, min_split_bytes);
+                    break;
+                default:
+                    ExecuteStreamOrYouTubeTask(task_id, local_task, task_type_str, ctrl);
+                    break;
+            }
         }
+    } catch (const std::exception& ex) {
+        RADIUM_LOG_ERROR("Controller", "Unhandled exception in worker for task=" + task_id + ": " + ex.what());
+        local_task.state = TaskState::kFailed;
+        local_task.error_code = "ERR_WORKER_EXCEPTION";
+        local_task.error_message = ex.what();
+        local_task.status_detail = std::string("Failed: ") + ex.what();
+    } catch (...) {
+        RADIUM_LOG_ERROR("Controller", "Unknown unhandled exception in worker for task=" + task_id);
+        local_task.state = TaskState::kFailed;
+        local_task.error_code = "ERR_WORKER_EXCEPTION";
+        local_task.error_message = "Unexpected worker error";
+        local_task.status_detail = "Failed: Unexpected worker error";
     }
 
     FinalizeTaskOutcome(task_id, local_task, ctrl);
@@ -117,7 +131,7 @@ bool DownloadController::PreflightConflictCheck(TaskModel& local_task, bool is_y
             local_task.file_name = cand_name;
             local_task.error_code = local_task.conflict_policy == ConflictPolicy::kPrompt ? "ERR_FILE_EXISTS" : std::string{};
             local_task.error_message = local_task.conflict_policy == ConflictPolicy::kPrompt
-                ? "Destination file already exists: " + PathSanitizer::PathToUtf8(std::filesystem::path(local_task.save_dir) / cand_name)
+                ? "Destination file already exists: " + PathSanitizer::PathToUtf8(PathSanitizer::Utf8ToPath(local_task.save_dir) / PathSanitizer::Utf8ToPath(cand_name))
                 : std::string{};
             local_task.state = local_task.conflict_policy == ConflictPolicy::kPrompt ? TaskState::kFailed : TaskState::kCanceled;
             local_task.status_detail = local_task.conflict_policy == ConflictPolicy::kPrompt

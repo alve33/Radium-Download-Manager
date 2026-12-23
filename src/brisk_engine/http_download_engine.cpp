@@ -1969,6 +1969,13 @@ Result<std::filesystem::path> HttpDownloadEngine::ExecuteDownload(
                 single_stream_written = 0;
                 single_stream_resuming = false;
                 speed_meter.Reset(0);
+                // Some CDNs (e.g. Cloudflare-fronted video hosts like pornenix.com) stall plain GETs
+                // with 0 bytes while serving Range: bytes=0- immediately.
+                if (retryable_net_err && !req_start.has_value() && !force_range_zero_on_403) {
+                    force_range_zero_on_403 = true;
+                    RADIUM_LOG_WARN("HttpEngine", "Task " + task.task_id +
+                        ": Initial plain GET failed at 0 bytes; retrying with Range: bytes=0-");
+                }
             }
             int backoff_ms = std::min(8000, 500 * (1 << (initial_attempt - 1)));
             RADIUM_LOG_WARN("HttpEngine", "Task " + task.task_id + ": Single-stream interrupted at " +

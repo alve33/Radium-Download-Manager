@@ -300,6 +300,88 @@ void PaintSettingsCenterOverlayWin32(HDC hdc, DesktopView& view, const RECT& cli
     DrawTextW(hdc, wbanner.c_str(), -1, &banner_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 }
 
+void PaintGlobalBottomProgressBar(HDC hdc, Win32WindowContext* ctx, const RECT& client_rc, const ThemePalette& pal, const LayoutMetrics& m) {
+    if (!ctx || !ctx->controller) return;
+
+    auto active_list = ctx->controller->ListActiveTasks();
+    // Automatically hide when no downloads are active or when all finish.
+    if (active_list.empty()) return;
+
+    std::vector<const TaskModel*> active_tasks;
+    active_tasks.reserve(active_list.size());
+    for (const auto& t : active_list) {
+        active_tasks.push_back(&t);
+    }
+
+    const int bar_h = DesignSystem::ScaleForDpi(4, m.dpi);
+    const int bar_y = client_rc.bottom - bar_h - DesignSystem::ScaleForDpi(2, m.dpi);
+    const int bar_left = client_rc.left + DesignSystem::ScaleForDpi(14, m.dpi);
+    const int bar_right = client_rc.right - DesignSystem::ScaleForDpi(14, m.dpi);
+    const int bar_w = bar_right - bar_left;
+    if (bar_w <= 0 || bar_y < client_rc.top) return;
+
+    RECT track_rc{bar_left, bar_y, bar_left + bar_w, bar_y + bar_h};
+    FillRectSolid(hdc, track_rc, pal.surface_elevated);
+
+    auto draw_task_in_slot = [&](const TaskModel& t, int slot_left, int slot_w) {
+        if (slot_w <= 0) return;
+        // Multi-segment HTTP/HTTPS byte-range visualization
+        if (t.total_bytes > 0 && t.segments.size() > 1) {
+            for (const auto& seg : t.segments) {
+                if (seg.end_offset < seg.start_offset) continue;
+                const uint64_t seg_done = seg.completed
+                    ? (seg.end_offset - seg.start_offset + 1)
+                    : ((seg.current_offset > seg.start_offset) ? (seg.current_offset - seg.start_offset) : 0);
+                const int x0 = slot_left + static_cast<int>((seg.start_offset * static_cast<uint64_t>(slot_w)) / t.total_bytes);
+                const int x1 = slot_left + static_cast<int>(((seg.start_offset + seg_done) * static_cast<uint64_t>(slot_w)) / t.total_bytes);
+                if (x1 > x0) {
+                    RECT seg_rc{x0, bar_y, std::min<int>(slot_left + slot_w, x1), bar_y + bar_h};
+                    FillRectSolid(hdc, seg_rc, pal.accent_primary);
+                }
+            }
+            return;
+        }
+        // Single-segment HTTP/HTTPS, YouTube/video, torrent, FTP, Mega, and all other engines
+        double frac = 0.0;
+        if (t.total_bytes > 0) {
+            frac = std::clamp(static_cast<double>(t.downloaded_bytes) / static_cast<double>(t.total_bytes), 0.0, 1.0);
+        } else if (t.total_segments > 0) {
+            frac = std::clamp(static_cast<double>(t.completed_segments) / static_cast<double>(t.total_segments), 0.0, 1.0);
+        } else if (t.stream_percent > 0.0) {
+            frac = std::clamp(t.stream_percent / 100.0, 0.0, 1.0);
+        }
+        if (frac > 0.0) {
+            const int fill_w = std::max(1, static_cast<int>(static_cast<double>(slot_w) * frac));
+            RECT fill_rc{slot_left, bar_y, std::min<int>(slot_left + slot_w, slot_left + fill_w), bar_y + bar_h};
+            FillRectSolid(hdc, fill_rc, pal.accent_primary);
+        }
+    };
+
+    // Show progress strictly for ONE download:
+    // 1. Selected download (if currently active/in-progress).
+    // 2. Otherwise, the most recent active/in-progress download.
+    const TaskModel* target_task = nullptr;
+    const std::string selected_id = ctx->view ? ctx->view->GetSelectedTaskId() : std::string();
+    if (!selected_id.empty()) {
+        for (const auto& t : active_list) {
+            if (t.task_id == selected_id) {
+                target_task = &t;
+                break;
+            }
+        }
+    }
+    if (!target_task) {
+        for (const auto& t : active_list) {
+            if (!target_task || t.created_at_ms > target_task->created_at_ms) {
+                target_task = &t;
+            }
+        }
+    }
+    if (target_task) {
+        draw_task_in_slot(*target_task, bar_left, bar_w);
+    }
+}
+
 void PaintDetailsPanelWin32(HDC hdc, DesktopView& view, const RectI& rect, HFONT hFontBody, HFONT hFontBold, HFONT hFontSmall) {
     (void)hFontBody;
     if (rect.height() <= 0) return;
@@ -314,27 +396,6 @@ void PaintDetailsPanelWin32(HDC hdc, DesktopView& view, const RectI& rect, HFONT
     FillRectSolid(hdc, det_rc, pal.surface_primary);
     RECT top_div{det_rc.left, det_rc.top, det_rc.right, det_rc.top + 1};
     FillRectSolid(hdc, top_div, pal.border_subtle);
-
-    if (details.total_bytes > 0 && details.segments.size() > 1) {
-        const int bar_h = DesignSystem::ScaleForDpi(4, m.dpi);
-        const int bar_y = det_rc.bottom - bar_h - DesignSystem::ScaleForDpi(2, m.dpi);
-        const int bar_left = det_rc.left + DesignSystem::ScaleForDpi(14, m.dpi);
-        const int bar_w = std::max<int>(1, (det_rc.right - DesignSystem::ScaleForDpi(14, m.dpi)) - bar_left);
-        RECT track_rc{bar_left, bar_y, bar_left + bar_w, bar_y + bar_h};
-        FillRectSolid(hdc, track_rc, pal.surface_elevated);
-        for (const auto& seg : details.segments) {
-            if (seg.end_offset < seg.start_offset) continue;
-            const uint64_t seg_done = seg.completed
-                ? (seg.end_offset - seg.start_offset + 1)
-                : ((seg.current_offset > seg.start_offset) ? (seg.current_offset - seg.start_offset) : 0);
-            const int x0 = bar_left + static_cast<int>((seg.start_offset * static_cast<uint64_t>(bar_w)) / details.total_bytes);
-            const int x1 = bar_left + static_cast<int>(((seg.start_offset + seg_done) * static_cast<uint64_t>(bar_w)) / details.total_bytes);
-            if (x1 > x0) {
-                RECT seg_rc{x0, bar_y, std::min<int>(bar_left + bar_w, x1), bar_y + bar_h};
-                FillRectSolid(hdc, seg_rc, pal.accent_primary);
-            }
-        }
-    }
 
     RECT card_rc = det_rc;
 
@@ -390,7 +451,7 @@ void PaintDetailsPanelWin32(HDC hdc, DesktopView& view, const RectI& rect, HFONT
         }
     }
 
-    int line_h = DesignSystem::ScaleForDpi(24, m.dpi);
+    int line_h = DesignSystem::ScaleForDpi(20, m.dpi);
     int top_y = card_rc.top + (card_rc.bottom - card_rc.top - line_h * 3) / 2;
     int text_stack_center_y = top_y + (line_h * 3) / 2;
 
@@ -1203,7 +1264,7 @@ std::vector<FormattedTaskRow> PaintTaskRowsRegion(const PaintFrameContext& pf) {
                 // In-Progress / Paused (>0%): Filename on top, sleek progress bar beneath with clean 6px+ gap
                 RECT fn_rc{icon_x + icon_w + DesignSystem::ScaleForDpi(12, m.dpi), rrc.top + DesignSystem::ScaleForDpi(3, m.dpi),
                            std::max(icon_x + icon_w + DesignSystem::ScaleForDpi(12, m.dpi), name_right - DesignSystem::ScaleForDpi(10, m.dpi)),
-                           rrc.top + DesignSystem::ScaleForDpi(25, m.dpi)};
+                           rrc.top + DesignSystem::ScaleForDpi(22, m.dpi)};
                 std::wstring wfn = Utf8ToW(r.display_filename);
                 if (fn_rc.right > fn_rc.left) {
                     std::wstring trunc_fn = MiddleTruncateFilename(hdc, wfn, fn_rc.right - fn_rc.left);
@@ -1211,7 +1272,7 @@ std::vector<FormattedTaskRow> PaintTaskRowsRegion(const PaintFrameContext& pf) {
                 }
 
                 int bar_x = fn_rc.left;
-                int bar_y = rrc.top + DesignSystem::ScaleForDpi(38, m.dpi);
+                int bar_y = rrc.top + DesignSystem::ScaleForDpi(33, m.dpi);
                 int bar_max_w = std::min(DesignSystem::ScaleForDpi(220, m.dpi), std::max(0, static_cast<int>(fn_rc.right - fn_rc.left)));
                 int bar_h = DesignSystem::ScaleForDpi(3, m.dpi);
                 if (bar_max_w > 0) {
@@ -1514,6 +1575,12 @@ void PaintScrollbarAndFooterRegion(const PaintFrameContext& pf, const std::vecto
     }
     }
 
+    // Global bottom segmented progress bar across all active downloads (all engines),
+    // restricted strictly to the right of the left sidebar.
+    RECT bottom_bar_bounds = pf.client_rc;
+    bottom_bar_bounds.left = std::max<int>(bottom_bar_bounds.left, pf.geom.sidebar_rect.right);
+    PaintGlobalBottomProgressBar(hdc, ctx, bottom_bar_bounds, pal, m);
+
 }
 
 void PaintModalOverlaysRegion(const PaintFrameContext& pf) {
@@ -1591,6 +1658,40 @@ void PaintModalOverlaysRegion(const PaintFrameContext& pf) {
             MoveWindow(ctx->hConflictRenameEdit, l.rename_edit.left, l.rename_edit.top,
                        l.rename_edit.right - l.rename_edit.left, l.rename_edit.bottom - l.rename_edit.top, FALSE);
             ShowWindow(ctx->hConflictRenameEdit, SW_SHOW);
+        }
+    }
+
+    if (ctx && ctx->marquee_active) {
+        RECT mr{
+            std::min(ctx->marquee_start.x, ctx->marquee_current.x),
+            std::min(ctx->marquee_start.y, ctx->marquee_current.y),
+            std::max(ctx->marquee_start.x, ctx->marquee_current.x),
+            std::max(ctx->marquee_start.y, ctx->marquee_current.y)
+        };
+        if (mr.right > mr.left && mr.bottom > mr.top) {
+            ColorRgba fill_col = pal.accent_primary;
+            ColorRgba border_col = pal.accent_primary;
+            // Real alpha-blended translucent fill using GDI AlphaBlend (FillRectSolid ignores alpha).
+            HDC mem_dc = CreateCompatibleDC(hdc);
+            if (mem_dc) {
+                HBITMAP bmp = CreateCompatibleBitmap(hdc, 1, 1);
+                if (bmp) {
+                    HGDIOBJ old_bmp = SelectObject(mem_dc, bmp);
+                    SetPixel(mem_dc, 0, 0, fill_col.ToWin32ColorRef());
+                    BLENDFUNCTION bf{};
+                    bf.BlendOp = AC_SRC_OVER;
+                    bf.SourceConstantAlpha = 42;
+                    AlphaBlend(hdc, mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top,
+                               mem_dc, 0, 0, 1, 1, bf);
+                    SelectObject(mem_dc, old_bmp);
+                    DeleteObject(bmp);
+                }
+                DeleteDC(mem_dc);
+            }
+            win32::UniqueHPen pen(CreatePen(PS_SOLID, 1, border_col.ToWin32ColorRef()));
+            win32::UniqueSelectObject op(hdc, pen.get());
+            win32::UniqueSelectObject ob(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, mr.left, mr.top, mr.right, mr.bottom);
         }
     }
 

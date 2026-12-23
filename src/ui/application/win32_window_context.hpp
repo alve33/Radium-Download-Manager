@@ -80,6 +80,11 @@ struct TorrentFetchPayload {
     OfferNotificationData offer;
     std::string metainfo_path;
     std::string error_message;
+    std::string target_save_dir;
+    bool has_parsed_info{false};
+    torrent::TorrentInfo parsed_info;
+    bool has_precomputed_conflict{false};
+    DownloadController::IncomingConflictReport precomputed_conflict;
 };
 
 
@@ -184,6 +189,18 @@ struct Win32WindowContext {
     int vscroll_drag_start_y{0};
     size_t vscroll_drag_start_offset{0};
     bool is_vscroll_hovered{false};
+    // Smooth scroll (pixel-interpolated wheel deceleration)
+    double smooth_scroll_pos{0.0};
+    double smooth_scroll_target{0.0};
+    bool smooth_scroll_timer_active{false};
+    // Marquee (rubber-band) selection state
+    bool marquee_pending{false};
+    bool marquee_active{false};
+    bool marquee_ctrl{false};
+    POINT marquee_start{0, 0};
+    POINT marquee_current{0, 0};
+    std::set<std::string> marquee_base_selection;
+    std::string last_click_anchor_id;
     ITaskbarList3* pTaskbarList{nullptr};
     bool com_initialized{false};
     TaskbarProgressInfo last_taskbar_info{};
@@ -205,6 +222,7 @@ struct Win32WindowContext {
     };
     std::deque<PendingConflictItem> pending_conflicts;
     HWND hConflictRenameEdit{nullptr};
+    HWND hTorrentLoadingDlg{nullptr};
     std::string conflict_validation_error;
     bool conflict_dialog_processing{false};
     ConflictPolicy conflict_dialog_processing_choice{ConflictPolicy::kPrompt};

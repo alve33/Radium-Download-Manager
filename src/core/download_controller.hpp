@@ -327,6 +327,7 @@ public:
         double end_sec);
 
     std::vector<TaskModel> ListTasks() const;
+    std::vector<TaskModel> ListActiveTasks() const;
     std::vector<TaskSummary> ListTaskSummaries() const;
     uint64_t MetadataGeneration() const noexcept { return m_metadata_gen.load(std::memory_order_acquire); }
     uint64_t ProgressGeneration() const noexcept { return m_progress_gen.load(std::memory_order_acquire); }

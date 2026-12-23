@@ -310,6 +310,7 @@ const prewarmAttemptTimes = new Map();
 const youtubeCookieCache = new Map();
 async function triggerYouTubePrewarm(url) {
   if (!url || typeof url !== "string") return;
+  if (!isYouTubeWatchOrShortsUrl(url)) return;
   const m = url.match(/(?:v=|\/shorts\/|\/embed\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
   if (!m || !m[1]) return;
   const vid = m[1];
@@ -482,7 +483,7 @@ async function sendNativeRpc(method, params = {}, customTransport = null) {
           }
           lastErrorMsg = err ? err.message : String(err);
           const errType = categorizeNativeError(lastErrorMsg);
-          if (errType === "HOST_NOT_FOUND" || errType === "ACCESS_FORBIDDEN") {
+          if (errType === "MISSING_HOST_REGISTRATION" || errType === "UNAUTHORIZED_EXTENSION_ORIGIN") {
             hostMissingUntilByName.set(hostName, Date.now() + HOST_MISSING_BACKOFF_MS);
           }
           const definitelyNotSent = Boolean(err && err.deliveryNotSent) || isDefiniteNotSentError(lastErrorMsg);

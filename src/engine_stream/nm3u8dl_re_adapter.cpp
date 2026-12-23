@@ -1084,7 +1084,7 @@ Result<std::filesystem::path> PrepareStreamTaskPreflight(Nm3u8dlReAdapter& adapt
         if (!pre_dest.ok() && pre_dest.error->code == "ERR_FILE_EXISTS") {
             task.state = TaskState::kFailed;
             task.error_code = "ERR_FILE_EXISTS";
-            task.error_message = "Destination file already exists: " + PathSanitizer::PathToUtf8(std::filesystem::path(task.save_dir) / desired_final_name);
+            task.error_message = "Destination file already exists: " + PathSanitizer::PathToUtf8(PathSanitizer::Utf8ToPath(task.save_dir) / PathSanitizer::Utf8ToPath(desired_final_name));
             task.status_detail = "Waiting for a file conflict choice";
             RADIUM_LOG_WARN("Nm3u8dlAdapter", "Preflight stream conflict: " + task.error_message);
             return Result<std::filesystem::path>::Err(task.error_code, task.error_message);
@@ -1105,7 +1105,7 @@ Result<std::filesystem::path> BuildStreamResponseFile(StreamExecContext& sc) {
     const auto& task_tmp_dir = sc.task_tmp_dir; const auto& input_target = sc.input_target;
     const auto& fmt = sc.fmt; const auto& base_stem = sc.base_stem;
     const uint64_t speed_limit_bps = sc.speed_limit_bps;
-    const std::filesystem::path worker_save_dir = is_speculative ? task_tmp_dir : std::filesystem::path(task.save_dir);
+    const std::filesystem::path worker_save_dir = is_speculative ? task_tmp_dir : PathSanitizer::Utf8ToPath(task.save_dir);
     std::string temp_save_name = base_stem + ".radium_mux";
 
     std::vector<std::string> rsp_lines;
@@ -1581,11 +1581,14 @@ Result<std::filesystem::path> VerifyAndFinalizeStreamOutput(Nm3u8dlReAdapter& ad
     // Fallback: If exact path doesn't exist, search worker_save_dir for matching *.radium_mux.* output produced by the worker
     if (!std::filesystem::exists(muxed_output, ec)) {
         for (const auto& entry : std::filesystem::directory_iterator(worker_save_dir, ec)) {
-            if (entry.is_regular_file()) {
-                std::string fname = entry.path().filename().string();
+            std::error_code entry_ec;
+            if (entry.is_regular_file(entry_ec) && !entry_ec) {
+                std::string fname = PathSanitizer::PathToUtf8(entry.path().filename());
+                std::string fext = PathSanitizer::PathToUtf8(entry.path().extension());
                 if (fname.find(".radium_mux.") != std::string::npos &&
-                    entry.path().extension().string() == ("." + fmt) &&
-                    std::filesystem::file_size(entry.path(), ec) > 0) {
+                    fext == ("." + fmt) &&
+                    std::filesystem::file_size(entry.path(), entry_ec) > 0 &&
+                    !entry_ec) {
                     muxed_output = entry.path();
                     break;
                 }
@@ -1634,7 +1637,7 @@ Result<std::filesystem::path> VerifyAndFinalizeStreamOutput(Nm3u8dlReAdapter& ad
     if (exit_code != 0) {
         RADIUM_LOG_INFO("Nm3u8dlAdapter", "Worker exited with code " + std::to_string(exit_code) +
                          " but output container was successfully produced and verified: " +
-                         muxed_output.string());
+                         PathSanitizer::PathToUtf8(muxed_output));
     }
 
     task.state = TaskState::kVerifying;
@@ -3347,14 +3350,28 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
             yt_args.push_back("--remote-components");
             yt_args.push_back("ejs:github");
         }
+        // Skip container post-processing flags for direct image URLs (prevents ffmpeg error on .jpg/.png/.webp).
+        const std::string target_url_for_ext = !watch_url.empty() ? watch_url : task.url;
+        const size_t qpos = target_url_for_ext.find('?');
+        const std::string url_path_low = ToLowerStr(qpos != std::string::npos ? target_url_for_ext.substr(0, qpos) : target_url_for_ext);
+        const bool is_direct_image_url =
+            url_path_low.size() >= 4 &&
+            (url_path_low.compare(url_path_low.size() - 4, 4, ".jpg") == 0 ||
+             url_path_low.compare(url_path_low.size() - 4, 4, ".png") == 0 ||
+             url_path_low.compare(url_path_low.size() - 4, 4, ".gif") == 0 ||
+             url_path_low.compare(url_path_low.size() - 4, 4, ".bmp") == 0 ||
+             (url_path_low.size() >= 5 &&
+              (url_path_low.compare(url_path_low.size() - 5, 5, ".jpeg") == 0 ||
+               url_path_low.compare(url_path_low.size() - 5, 5, ".webp") == 0 ||
+               url_path_low.compare(url_path_low.size() - 5, 5, ".avif") == 0)));
         // Embed chapters, container metadata & cover art (Mister video.rs + Prism post-processing parity)
-        if (!wants_audio_only) {
+        if (!is_direct_image_url && !wants_audio_only) {
             yt_args.push_back("--embed-chapters");
             yt_args.push_back("--embed-metadata");
             if (fmt == "mp4" || fmt == "mkv") {
                 yt_args.push_back("--embed-thumbnail");
             }
-        } else if (fmt == "mp3" || fmt == "m4a" || fmt == "opus" || fmt == "flac" || fmt == "wav") {
+        } else if (!is_direct_image_url && (fmt == "mp3" || fmt == "m4a" || fmt == "opus" || fmt == "flac" || fmt == "wav")) {
             yt_args.push_back("-x");
             yt_args.push_back("--audio-format");
             yt_args.push_back(fmt);

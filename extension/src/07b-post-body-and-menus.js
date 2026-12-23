@@ -206,18 +206,21 @@ if (typeof chrome !== "undefined") {
     chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       if (!info || info.menuItemId !== "radium-download-link") return;
       const targetUrl = info.linkUrl || info.srcUrl || info.pageUrl || "";
-      if (!targetUrl || !/^https?:/i.test(targetUrl)) return;
+      const isMagnet = /^magnet:\?/i.test(targetUrl);
+      if (!targetUrl || !/^(?:https?:|magnet:\?)/i.test(targetUrl)) return;
       const tabUrl = (tab && tab.url) || info.pageUrl || "";
       const headers = {};
-      if (tabUrl) headers.Referer = tabUrl;
-      try {
-        const cookieHeader = await collectCookiesForDownload(targetUrl, tabUrl);
-        if (cookieHeader) headers.Cookie = cookieHeader;
-      } catch (_) {}
-      if (typeof navigator !== "undefined" && navigator.userAgent) {
-        headers["User-Agent"] = navigator.userAgent;
+      if (!isMagnet) {
+        if (tabUrl) headers.Referer = tabUrl;
+        try {
+          const cookieHeader = await collectCookiesForDownload(targetUrl, tabUrl);
+          if (cookieHeader) headers.Cookie = cookieHeader;
+        } catch (_) {}
+        if (typeof navigator !== "undefined" && navigator.userAgent) {
+          headers["User-Agent"] = navigator.userAgent;
+        }
       }
-      const postInfo = consumeCapturedPostBody(targetUrl);
+      const postInfo = isMagnet ? null : consumeCapturedPostBody(targetUrl);
       const payload = {
         url: targetUrl,
         originalUrl: targetUrl,

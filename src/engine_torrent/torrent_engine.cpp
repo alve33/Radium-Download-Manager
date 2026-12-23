@@ -162,15 +162,20 @@ lt::ip_filter BuildIpFilter(bool allow_loopback) {
 std::atomic<int64_t> g_global_upload_limit_bps{0};
 
 std::shared_ptr<const lt::torrent_info> BuildLibtorrentInfo(const TaskModel& task, const TorrentInfo& info) {
-    // 1. If task.url points to an existing .torrent file on disk, parse it directly (preserves v2/hybrid & web seeds)
+    // 1. If task.url points to an existing .torrent file on disk, read bytes via std::filesystem::path
+    //    (handles Unicode paths on Windows) and load directly (preserves v2/hybrid & web seeds).
     if (!task.url.empty()) {
         std::error_code ec_fs;
         auto p = PathSanitizer::Utf8ToPath(task.url);
         if (std::filesystem::exists(p, ec_fs) && std::filesystem::is_regular_file(p, ec_fs)) {
-            lt::error_code ec;
-            auto loaded = lt::load_torrent_file(p.string(), ec, lt::load_torrent_limits{});
-            if (!ec && loaded.ti && loaded.ti->is_valid()) {
-                return loaded.ti;
+            auto bytes = ReadFileBytes(p);
+            if (!bytes.empty()) {
+                lt::error_code ec;
+                auto loaded = lt::load_torrent_buffer(bytes, ec, lt::load_torrent_limits{});
+                if (!ec && loaded.ti && loaded.ti->is_valid()) {
+                    return loaded.ti;
+                }
+                RADIUM_LOG_WARN("TorrentEngine", "lt::load_torrent_buffer failed for " + task.url + ": " + ec.message());
             }
         }
     }
@@ -374,9 +379,11 @@ public:
             m_session->pop_alerts(&alerts);
             for (lt::alert* a : alerts) {
                 if (auto* te = lt::alert_cast<lt::tracker_error_alert>(a)) {
+                    RADIUM_LOG_WARN("TorrentEngine", std::string("Tracker error [") + te->tracker_url() + "]: " + te->error.message());
                     push_bounded(te->handle.id(),
                         PendingTorrentAlert{PendingTorrentAlert::Kind::kTrackerError, te->error.message(), {}});
                 } else if (auto* se = lt::alert_cast<lt::torrent_error_alert>(a)) {
+                    RADIUM_LOG_ERROR("TorrentEngine", "Torrent error: " + se->error.message());
                     push_bounded(se->handle.id(),
                         PendingTorrentAlert{PendingTorrentAlert::Kind::kTorrentError, se->error.message(), {}});
                 } else if (auto* rd = lt::alert_cast<lt::save_resume_data_alert>(a)) {
@@ -682,7 +689,7 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
     std::filesystem::create_directories(save_dir, ec_dir);
 
     lt::add_torrent_params atp;
-    atp.save_path = save_dir.string();
+    atp.save_path = PathSanitizer::PathToUtf8(save_dir);
     if (sequential_download) {
         atp.flags |= lt::torrent_flags::sequential_download;
     }
@@ -702,7 +709,7 @@ Result<void> TorrentEngine::ExecuteTorrentDownload(
             lt::add_torrent_params loaded = lt::read_resume_data(resume_bytes, ec_res);
             if (!ec_res) {
                 atp = std::move(loaded);
-                atp.save_path = save_dir.string();
+                atp.save_path = PathSanitizer::PathToUtf8(save_dir);
             }
         }
     }

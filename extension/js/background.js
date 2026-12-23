@@ -827,6 +827,19 @@ async function autoProbeManifestQualities(tabId, candidate) {
     if (!resp || !resp.ok) return false;
     const bodyText = await resp.text();
     if (!bodyText) return false;
+    if (isHls && !isValidHlsManifestText(bodyText)) {
+      const list = G.cacheData.get(tabId);
+      if (Array.isArray(list)) {
+        const idx = list.indexOf(candidate);
+        if (idx >= 0) {
+          list.splice(idx, 1);
+          updateTabBadge(tabId);
+          persistSessionState().catch(() => {});
+          notifyPopupMediaUpdated(tabId);
+        }
+      }
+      return false;
+    }
     if (isHls && isValidHlsManifestText(bodyText)) {
       candidate.cachedManifestBody = bodyText;
       const parsed = parseHlsMasterQualities(bodyText, candidate.url);

@@ -18,7 +18,7 @@ struct PinnedToolEntry {
 };
 
 inline constexpr std::array<PinnedToolEntry, 3> kPinnedTools{{
-    {"yt-dlp",     "stable", "2025.11.12", "https://github.com/yt-dlp/yt-dlp/releases/tag/2025.11.12", "9f8b03a37125854895a7eebf50a605e34e7ec3bd2444931eff377f3ccec50e96"},
+    {"yt-dlp",     "stable", "2026.08.19", "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.08.19", "66674953fe251b89f4d08c5f0e35e0728679bd67ab3d7d05c0562af101dd3e7a"},
     {"ffmpeg",     "stable", "7.0",        "https://www.gyan.dev/ffmpeg/builds/",                        ""}, // verified via companion .sha256 sidecar
     {"gallery-dl", "stable", "1.28.0",     "https://github.com/mikf/gallery-dl/releases/latest",         ""}, // verified via companion .sha256 sidecar
 }};

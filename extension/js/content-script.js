@@ -369,9 +369,10 @@ function positionOverlayHost(video, hostEl, fallbackDoc = null) {
   const rectLeft = Number.isFinite(rect.left) ? rect.left : 20;
   const rectTop = Number.isFinite(rect.top) ? rect.top : 20;
   const rectRight = Number.isFinite(rect.right) ? rect.right : (rectLeft + (Number.isFinite(rect.width) ? rect.width : 640));
-  // Anchor INSIDE the player top-left with a 10px margin so it never lands over a sidebar ad or sticky header.
-  const defaultLeft = fbHomepage ? Math.round(rectRight + 8) : Math.round(rectLeft + 10);
-  const defaultTop = fbHomepage ? Math.round(rectTop) : Math.round(rectTop + 10);
+  // Anchor just ABOVE the player top-left corner (outside the video frame).
+  const overlayH = hostEl.offsetHeight || 30;
+  const defaultLeft = fbHomepage ? Math.round(rectRight + 8) : Math.round(rectLeft);
+  const defaultTop = fbHomepage ? Math.round(rectTop) : Math.round(rectTop - overlayH - 4);
   // Manual placement persists across player movement and fullscreen transitions.
   const desiredLeft = hostEl.__radiumManualPosition ? hostEl.__radiumManualPosition.left : defaultLeft;
   const desiredTop = hostEl.__radiumManualPosition ? hostEl.__radiumManualPosition.top : defaultTop;
@@ -1973,10 +1974,16 @@ function initContentScript() {
               const szStr = topQ.size > 0 ? ` (~${(topQ.size / 1048576).toFixed(0)} MB)` : "";
 
               hosts.forEach(h => {
-                if (!h.__radiumSelectedQuality) {
-                  h.__radiumSelectedQuality = topQ;
-                }
-                const chosen = h.__radiumSelectedQuality || topQ;
+                // Always resolve the selected quality against the CURRENT qualities list
+                // so the Download button never displays a stale size from a previous video/probe.
+                const prev = h.__radiumSelectedQuality;
+                const matchedCurrent = prev
+                  ? qualities.find(q =>
+                      (prev.id && q.id && String(q.id).toLowerCase() === String(prev.id).toLowerCase()) ||
+                      (prev.resolution && q.resolution && String(q.resolution).toLowerCase() === String(prev.resolution).toLowerCase()))
+                  : null;
+                const chosen = matchedCurrent || topQ;
+                h.__radiumSelectedQuality = chosen;
                 const chosenText = chosen.resolution || chosen.label || "";
                 const chosenSz = chosen.size > 0 ? ` (~${(chosen.size / 1048576).toFixed(0)} MB)` : "";
 

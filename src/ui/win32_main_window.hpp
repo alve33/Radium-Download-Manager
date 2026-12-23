@@ -506,6 +506,11 @@ public:
         if (!target.empty()) m_pending_launch_targets.push_back(std::move(target));
     }
     const std::vector<std::string>& GetPendingLaunchTargets() const { return m_pending_launch_targets; }
+    std::vector<std::string> TakePendingLaunchTargets() {
+        std::vector<std::string> out;
+        out.swap(m_pending_launch_targets);
+        return out;
+    }
 
 #ifdef _WIN32
     void SetWindowHwnd(HWND hwnd) { m_hwnd = hwnd; }

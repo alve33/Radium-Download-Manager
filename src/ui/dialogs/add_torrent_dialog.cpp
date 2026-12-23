@@ -568,20 +568,24 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             SendMessageW(ctx->hFilterEdit, 0x1501 /* EM_SETCUEBANNER */, TRUE, reinterpret_cast<LPARAM>(L"Filter files in torrent..."));
             InstallModernEditControl(ctx->hFilterEdit, ctx->dpi, ctx->view->GetPalette());
 
-            // File list
+            // File list (ends cleanly above the dedicated status strip)
             int list_top = r_top + DesignSystem::ScaleForDpi(62, ctx->dpi);
-            int list_h = h - list_top - DesignSystem::ScaleForDpi(80, ctx->dpi);
+            int footer_h = DesignSystem::ScaleForDpi(56, ctx->dpi);
+            int status_h = DesignSystem::ScaleForDpi(30, ctx->dpi);
+            int footer_top = h - footer_h;
+            int status_top = footer_top - status_h;
+            int pane_gap = DesignSystem::ScaleForDpi(10, ctx->dpi);
+            int list_h = std::max(DesignSystem::ScaleForDpi(100, ctx->dpi), status_top - pane_gap - list_top);
             ctx->hFileList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_OWNERDRAWFIXED | LBS_NODATA | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
                 right_x, list_top, right_w, list_h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAddTorFileList)), hInst, nullptr);
             SendMessageW(ctx->hFileList, LB_SETITEMHEIGHT, 0, DesignSystem::ScaleForDpi(28, ctx->dpi));
 
-            // Summary
-            int sum_y = list_top + list_h + DesignSystem::ScaleForDpi(8, ctx->dpi);
+            // Full-width centered summary inside dedicated status strip above footer
             ctx->hSummaryStatic = CreateWindowExW(0, L"STATIC", ctx->GetSummaryText().c_str(),
-                WS_CHILD | WS_VISIBLE | SS_LEFT,
-                right_x, sum_y, right_w, DesignSystem::ScaleForDpi(20, ctx->dpi),
+                WS_CHILD | WS_VISIBLE | SS_CENTER | SS_CENTERIMAGE,
+                margin, status_top + 1, std::max(1, w - margin * 2), std::max(1, status_h - 2),
                 hwnd, nullptr, hInst, nullptr);
             SendMessageW(ctx->hSummaryStatic, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->hFontBold.get()), TRUE);
 
@@ -618,6 +622,15 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 SetTextColor(hdc, palette.text_primary.ToWin32ColorRef());
                 return reinterpret_cast<INT_PTR>(ctx->hEditBrush.get());
             }
+            if (hCtl == ctx->hSummaryStatic) {
+                const auto& palette = ctx->view->GetPalette();
+                ColorRgba strip_bg = (palette.mode == ThemeMode::kLight)
+                    ? palette.surface_elevated : ColorRgba{0x1A, 0x1A, 0x1E, 255};
+                SetBkMode(hdc, OPAQUE);
+                SetBkColor(hdc, strip_bg.ToWin32ColorRef());
+                SetTextColor(hdc, palette.text_primary.ToWin32ColorRef());
+                return reinterpret_cast<INT_PTR>(ctx->hPanelBrush.get());
+            }
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, ctx->view->GetPalette().text_secondary.ToWin32ColorRef());
             return reinterpret_cast<INT_PTR>(ctx->hBgBrush.get());
@@ -641,6 +654,16 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return reinterpret_cast<INT_PTR>(ctx->hPanelBrush.get());
         }
 
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+            if (mmi) {
+                uint32_t dpi = (ctx && ctx->dpi) ? ctx->dpi : 96;
+                mmi->ptMinTrackSize.x = DesignSystem::ScaleForDpi(760, dpi);
+                mmi->ptMinTrackSize.y = DesignSystem::ScaleForDpi(520, dpi);
+            }
+            return 0;
+        }
+
         case WM_SIZE: {
             if (!ctx || !ctx->hFileList) break;
             RECT rc{};
@@ -651,11 +674,17 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
             int left_w = DesignSystem::ScaleForDpi(330, dpi);
             int margin = DesignSystem::ScaleForDpi(14, dpi);
-            int right_x = margin + left_w + margin;
+            int right_x = margin + left_w + DesignSystem::ScaleForDpi(12, dpi);
             int right_w = w - right_x - margin;
             if (right_w < DesignSystem::ScaleForDpi(200, dpi)) right_w = DesignSystem::ScaleForDpi(200, dpi);
 
-            int r_top = DesignSystem::ScaleForDpi(18, dpi);
+            int footer_h = DesignSystem::ScaleForDpi(56, dpi);
+            int status_h = DesignSystem::ScaleForDpi(30, dpi);
+            int footer_top = h - footer_h;
+            int status_top = footer_top - status_h;
+            int pane_gap = DesignSystem::ScaleForDpi(10, dpi);
+
+            int r_top = DesignSystem::ScaleForDpi(14, dpi);
             int filter_x = right_x + DesignSystem::ScaleForDpi(200, dpi);
             int filter_w = std::max(DesignSystem::ScaleForDpi(100, dpi), right_w - DesignSystem::ScaleForDpi(200, dpi));
             SetWindowPos(ctx->hSelectAllBtn, nullptr, right_x, r_top, DesignSystem::ScaleForDpi(90, dpi), DesignSystem::ScaleForDpi(28, dpi), SWP_NOZORDER | SWP_NOACTIVATE);
@@ -663,24 +692,24 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             SetWindowPos(ctx->hFilterEdit, nullptr, filter_x, r_top, filter_w, DesignSystem::ScaleForDpi(28, dpi), SWP_NOZORDER | SWP_NOACTIVATE);
 
             int list_top = r_top + DesignSystem::ScaleForDpi(62, dpi);
-            int list_h = std::max(DesignSystem::ScaleForDpi(100, dpi), h - list_top - DesignSystem::ScaleForDpi(80, dpi));
+            int list_h = std::max(DesignSystem::ScaleForDpi(100, dpi), status_top - pane_gap - list_top);
             SetWindowPos(ctx->hFileList, nullptr, right_x, list_top, right_w, list_h, SWP_NOZORDER | SWP_NOACTIVATE);
 
-            int sum_y = list_top + list_h + DesignSystem::ScaleForDpi(8, dpi);
-            SetWindowPos(ctx->hSummaryStatic, nullptr, right_x, sum_y, right_w, DesignSystem::ScaleForDpi(20, dpi), SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(ctx->hSummaryStatic, nullptr, margin, status_top + 1,
+                         std::max(1, w - margin * 2), std::max(1, status_h - 2),
+                         SWP_NOZORDER | SWP_NOACTIVATE);
 
-            int bot_y = h - DesignSystem::ScaleForDpi(45, dpi);
+            int bot_y = footer_top + (footer_h - DesignSystem::ScaleForDpi(34, dpi)) / 2;
             SetWindowPos(ctx->hNeverShowChk, nullptr, margin, bot_y + DesignSystem::ScaleForDpi(6, dpi), DesignSystem::ScaleForDpi(140, dpi), DesignSystem::ScaleForDpi(22, dpi), SWP_NOZORDER | SWP_NOACTIVATE);
             SetWindowPos(ctx->hSaveTorrentBtn, nullptr, margin + DesignSystem::ScaleForDpi(150, dpi), bot_y, DesignSystem::ScaleForDpi(130, dpi), DesignSystem::ScaleForDpi(34, dpi), SWP_NOZORDER | SWP_NOACTIVATE);
 
             int btn_h = DesignSystem::ScaleForDpi(34, dpi);
             int ok_w = DesignSystem::ScaleForDpi(130, dpi);
             int can_w = DesignSystem::ScaleForDpi(100, dpi);
-            int can_x = right_x + right_w - can_w;
+            int can_x = w - margin - can_w;
             int ok_x = can_x - ok_w - DesignSystem::ScaleForDpi(10, dpi);
-            int action_y = h - DesignSystem::ScaleForDpi(45, dpi);
-            SetWindowPos(ctx->hCancelBtn, nullptr, can_x, action_y, can_w, btn_h, SWP_NOZORDER | SWP_NOACTIVATE);
-            SetWindowPos(ctx->hOkBtn, nullptr, ok_x, action_y, ok_w, btn_h, SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(ctx->hCancelBtn, nullptr, can_x, bot_y, can_w, btn_h, SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(ctx->hOkBtn, nullptr, ok_x, bot_y, ok_w, btn_h, SWP_NOZORDER | SWP_NOACTIVATE);
 
             InvalidateRect(hwnd, nullptr, TRUE);
             return 0;
@@ -706,10 +735,13 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             int left_w = DesignSystem::ScaleForDpi(330, ctx->dpi);
             int margin = DesignSystem::ScaleForDpi(14, ctx->dpi);
             int footer_h = DesignSystem::ScaleForDpi(56, ctx->dpi);
+            int status_h = DesignSystem::ScaleForDpi(30, ctx->dpi);
             int footer_top = rcClient.bottom - footer_h;
+            int status_top = footer_top - status_h;
+            int pane_gap = DesignSystem::ScaleForDpi(10, ctx->dpi);
 
-            // Left pane card (clean rounded surface above the footer bar)
-            RECT left_card{margin, margin, margin + left_w, std::max(margin + 20, footer_top - margin)};
+            // Left pane card (clean rounded surface aligned flush above the status strip)
+            RECT left_card{margin, margin, margin + left_w, std::max(margin + 20, status_top - pane_gap)};
             DrawRoundedBoxGdi(hdc, left_card, DesignSystem::ScaleForDpi(10, ctx->dpi),
                               pal.surface_primary, pal.border_subtle, 1);
 
@@ -733,12 +765,22 @@ LRESULT CALLBACK AddTorrentDialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             DrawRoundedBoxGdi(hdc, hdr_rc, DesignSystem::ScaleForDpi(4, ctx->dpi),
                               pal.surface_elevated, pal.border_subtle, 1);
 
+            // Dedicated full-width status strip above footer bar (zero overlap with hairlines)
+            ColorRgba hairline = (pal.mode == ThemeMode::kLight)
+                ? pal.border_subtle : ColorRgba{0xFF, 0xFF, 0xFF, 18};
+            if (status_top < footer_top && status_top >= 0) {
+                ColorRgba strip_bg = (pal.mode == ThemeMode::kLight)
+                    ? pal.surface_elevated : ColorRgba{0x1A, 0x1A, 0x1E, 255};
+                RECT status_rc{0, status_top, rcClient.right, footer_top};
+                FillRectSolid(hdc, status_rc, strip_bg);
+                RECT status_line{0, status_top, rcClient.right, status_top + 1};
+                FillRectSolid(hdc, status_line, hairline);
+            }
+
             // Dedicated full-width bottom footer bar with 1px top hairline
             if (footer_top < rcClient.bottom) {
                 ColorRgba footer_bg = (pal.mode == ThemeMode::kLight)
                     ? pal.surface_primary : ColorRgba{0x14, 0x14, 0x17, 255};
-                ColorRgba hairline = (pal.mode == ThemeMode::kLight)
-                    ? pal.border_subtle : ColorRgba{0xFF, 0xFF, 0xFF, 18};
                 RECT footer_rc{0, footer_top, rcClient.right, rcClient.bottom};
                 FillRectSolid(hdc, footer_rc, footer_bg);
                 RECT footer_line{0, footer_top, rcClient.right, footer_top + 1};
@@ -1176,7 +1218,7 @@ bool ShowAddTorrentDialogWin32(
         (hwnd_parent ? 0 : WS_EX_APPWINDOW) | WS_EX_CONTROLPARENT,
         L"Radium_AddTorrentDlgClass",
         Utf8ToW("Add Torrent \u2014 " + (info.name.empty() ? "Radium" : info.name)).c_str(),
-        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_VISIBLE,
         dlg_x, dlg_y, dlg_w, dlg_h,
         hwnd_parent, nullptr, hInst, &ctx);
 

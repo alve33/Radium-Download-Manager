@@ -414,6 +414,8 @@ function isSupportedVideoSiteWatchUrl(url) {
         path.startsWith("/clip/") ||
         path.startsWith("/clips/") ||
         path.startsWith("/embed/") ||
+        path.startsWith("/embedframe/") ||
+        path.startsWith("/player/") ||
         /^\/video[0-9a-z._-]+/i.test(path)) {
       return true;
     }
@@ -602,6 +604,10 @@ function isMediaSegmentRequest(url, ext, responseHeaderMap, tabId) {
   try {
     const u = new URL(url);
     const host = u.hostname.toLowerCase();
+    // Ignore CDN health-check/ping playlists (e.g. edge-hls.doppiocdn.org/ping.m3u8)
+    if (/(?:^|\/)(?:ping|health|healthcheck|status|heartbeat)\.(?:m3u8|mpd)$/i.test(u.pathname)) {
+      return true;
+    }
     if (/\/(seg|segment|chunk|frag)[-_0-9]+/i.test(u.pathname) && ext !== "m3u8" && ext !== "mpd" && urlExt !== "m3u8" && urlExt !== "mpd") {
       return true;
     }

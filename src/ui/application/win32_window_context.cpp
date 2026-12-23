@@ -180,15 +180,26 @@ Result<std::string> FetchTorrentMetainfo(const OfferNotificationData& offer) {
     std::string body;
     constexpr size_t kMaxTorrentMetainfoBytes = 16 * 1024 * 1024;
     std::atomic<bool> cancel{false};
+    int http_status = 0;
     auto response = brisk::HttpClient::PerformGet(
-        offer.url, headers, std::nullopt, std::nullopt, 15000, false, cancel,
-        [](const brisk::HttpResponseMeta&) { return brisk::HeaderAction::kContinue; },
+        offer.url, headers, std::nullopt, std::nullopt, 10000, false, cancel,
+        [&http_status](const brisk::HttpResponseMeta& meta) {
+            http_status = meta.status_code;
+            if (meta.status_code < 200 || meta.status_code >= 300) {
+                return brisk::HeaderAction::kAbort;
+            }
+            return brisk::HeaderAction::kContinue;
+        },
         [&body, kMaxTorrentMetainfoBytes](const uint8_t* data, size_t len) {
             if (len > kMaxTorrentMetainfoBytes - std::min(body.size(), kMaxTorrentMetainfoBytes)) return false;
             body.append(reinterpret_cast<const char*>(data), len);
             return true;
         });
     if (!response.ok()) {
+        if (http_status >= 400) {
+            return Result<std::string>::Err("ERR_TORRENT_HTTP_" + std::to_string(http_status),
+                "Server returned HTTP " + std::to_string(http_status) + " while fetching torrent metadata");
+        }
         return Result<std::string>::Err(response.error->code, response.error->message);
     }
     if (body.empty()) {

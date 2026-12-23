@@ -153,8 +153,8 @@ struct LayoutMetrics {
     int toolbar_height{60};
     int sidebar_width{248};
     int table_header_height{42};
-    int table_row_height{50};
-    int details_panel_height{126};
+    int table_row_height{44};
+    int details_panel_height{108};
     int status_bar_height{28};
     int button_height{36};
     int progress_bar_height{6};
@@ -248,8 +248,8 @@ public:
         m.toolbar_height = ScaleForDpi(56, dpi);
         m.sidebar_width = ScaleForDpi(214, dpi);
         m.table_header_height = ScaleForDpi(38, dpi);
-        m.table_row_height = ScaleForDpi(52, dpi);
-        m.details_panel_height = ScaleForDpi(142, dpi);
+        m.table_row_height = ScaleForDpi(44, dpi);
+        m.details_panel_height = ScaleForDpi(108, dpi);
         m.status_bar_height = ScaleForDpi(0, dpi);
         m.button_height = ScaleForDpi(32, dpi);
         m.progress_bar_height = ScaleForDpi(4, dpi);
