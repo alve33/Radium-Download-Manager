@@ -1,8 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <!-- Small-size variant (16-24 px): larger mark, thicker strokes. -->
-  <rect x="24" y="24" width="976" height="976" rx="220" fill="#101216"/>
-  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="116">
-    <path d="M268 292l244 218 244-218" stroke="#FF4757"/>
-    <path d="M268 514l244 218 244-218" stroke="#F2F6FA"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <rect x="0" y="0" width="1024" height="1024" rx="200" fill="#101216"/>
+  <path d="M185 250l327 262 327-262" fill="none" stroke="#FF4757" stroke-width="152" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M185 515l327 262 327-262" fill="none" stroke="#F2F6FA" stroke-width="152" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
