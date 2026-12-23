@@ -519,19 +519,19 @@ void PaintDetailsPanelWin32(HDC hdc, DesktopView& view, const RectI& rect, HFONT
         // Col 1, Row 3: Destination Folder
         RECT dest_rc{text_left, top_y + line_h * 2, col1_text_right, top_y + line_h * 3};
         SetTextColor(hdc, pal.text_muted.ToWin32ColorRef());
-        std::wstring wdest = L"Location: " + Utf8ToW(DestinationFolderForDisplay(details.destination_path));
+        std::wstring wdest = Utf8ToW(GetLocalizationManager().Translate("Location:")) + L" " + Utf8ToW(DestinationFolderForDisplay(details.destination_path));
         DrawTextW(hdc, wdest.c_str(), -1, &dest_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         // Col 2, Row 1: Source URL (redacted)
         RECT url_rc{col2_x, top_y, col2_x + col2_w, top_y + line_h};
         SelectObject(hdc, hFontSmall);
         SetTextColor(hdc, pal.text_secondary.ToWin32ColorRef());
-        std::wstring wurl = L"Source: " + Utf8ToW(details.redacted_source_url.empty() ? details.redacted_page_url : details.redacted_source_url);
+        std::wstring wurl = Utf8ToW(GetLocalizationManager().Translate("Source:")) + L" " + Utf8ToW(details.redacted_source_url.empty() ? details.redacted_page_url : details.redacted_source_url);
         DrawTextW(hdc, wurl.c_str(), -1, &url_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         // Col 2, Row 2: Timestamps (collapse duplicate same-day date prefix)
         RECT time_rc{col2_x, top_y + line_h, col2_x + col2_w, top_y + line_h * 2};
-        std::wstring wtime = L"Added: " + Utf8ToW(details.created_time_str);
+        std::wstring wtime = Utf8ToW(GetLocalizationManager().Translate("Added:")) + L" " + Utf8ToW(details.created_time_str);
         if (!details.completed_time_str.empty() && details.completed_time_str != "\u2014") {
             std::string fin_disp = details.completed_time_str;
             auto c_comma = details.created_time_str.find(", ");
@@ -540,7 +540,7 @@ void PaintDetailsPanelWin32(HDC hdc, DesktopView& view, const RectI& rect, HFONT
                 details.created_time_str.substr(0, c_comma) == details.completed_time_str.substr(0, f_comma)) {
                 fin_disp = details.completed_time_str.substr(f_comma + 2);
             }
-            wtime += L" \u2022 Finished: " + Utf8ToW(fin_disp);
+            wtime += L" \u2022 " + Utf8ToW(GetLocalizationManager().Translate("Finished:")) + L" " + Utf8ToW(fin_disp);
         }
         SetTextColor(hdc, pal.text_secondary.ToWin32ColorRef());
         DrawTextW(hdc, wtime.c_str(), -1, &time_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -549,11 +549,11 @@ void PaintDetailsPanelWin32(HDC hdc, DesktopView& view, const RectI& rect, HFONT
         RECT err_rc{col2_x, top_y + line_h * 2, col2_x + col2_w, top_y + line_h * 3};
         if (!details.error_explanation.empty()) {
             SetTextColor(hdc, pal.text_secondary.ToWin32ColorRef());
-            std::wstring werr = L"Status: " + Utf8ToW(details.error_explanation);
+            std::wstring werr = Utf8ToW(GetLocalizationManager().Translate("Status:")) + L" " + Utf8ToW(details.error_explanation);
             DrawTextW(hdc, werr.c_str(), -1, &err_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         } else if (!details.stream_format.empty()) {
             SetTextColor(hdc, pal.text_secondary.ToWin32ColorRef());
-            std::wstring wstream = L"Stream: " + Utf8ToW(details.stream_format);
+            std::wstring wstream = Utf8ToW(GetLocalizationManager().Translate("Stream:")) + L" " + Utf8ToW(details.stream_format);
             if (!details.selected_tracks_summary.empty()) {
                 wstream += L" (" + Utf8ToW(details.selected_tracks_summary) + L")";
             }
@@ -586,7 +586,7 @@ void PaintDetailsPanelWin32(HDC hdc, DesktopView& view, const RectI& rect, HFONT
 
         RECT dest_rc{text_left, top_y + line_h * 2, text_right, top_y + line_h * 3};
         SetTextColor(hdc, pal.text_muted.ToWin32ColorRef());
-        std::wstring wdest = L"Location: " + Utf8ToW(DestinationFolderForDisplay(details.destination_path));
+        std::wstring wdest = Utf8ToW(GetLocalizationManager().Translate("Location:")) + L" " + Utf8ToW(DestinationFolderForDisplay(details.destination_path));
         DrawTextW(hdc, wdest.c_str(), -1, &dest_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS);
     }
 }
@@ -630,7 +630,7 @@ void PaintSidebarRegion(const PaintFrameContext& pf) {
                         sidebar_rc.right - DesignSystem::ScaleForDpi(16, m.dpi), DesignSystem::ScaleForDpi(36, m.dpi)};
     SelectObject(hdc, hFontSmallBold);
     SetTextColor(hdc, pal.text_muted.ToWin32ColorRef());
-    DrawTextW(hdc, L"LIBRARY", -1, &section_hdr_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(hdc, Utf8ToW(GetLocalizationManager().Translate("LIBRARY")).c_str(), -1, &section_hdr_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     const bool compact_sidebar_paint = geom.sidebar_rect.width() <= DesignSystem::ScaleForDpi(168, m.dpi);
 
