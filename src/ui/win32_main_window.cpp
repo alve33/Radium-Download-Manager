@@ -593,6 +593,7 @@ LRESULT HandleHoverDragWheelMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             int old_row = ctx->view->GetHoveredRowIndex();
             int old_tb = ctx->view->GetHoveredToolbarIndex();
             int old_sb = ctx->view->GetHoveredSidebarIndex();
+            int old_db = ctx->view->GetHoveredDetailsBtnIndex();
 
             size_t scroll_offset = ctx->view->GetScrollOffset();
             ctx->view->HandleMouseMove(x, y, scroll_offset);
@@ -600,6 +601,7 @@ LRESULT HandleHoverDragWheelMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             int new_row = ctx->view->GetHoveredRowIndex();
             int new_tb = ctx->view->GetHoveredToolbarIndex();
             int new_sb = ctx->view->GetHoveredSidebarIndex();
+            int new_db = ctx->view->GetHoveredDetailsBtnIndex();
 
             if (old_row != new_row) {
                 if (old_row >= 0) {
@@ -612,9 +614,12 @@ LRESULT HandleHoverDragWheelMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 }
             }
 
-            if (old_tb != new_tb || old_sb != new_sb || geom.theme_button_rect.Contains(x, y) || geom.tools_button_rect.Contains(x, y)) {
+            if (old_tb != new_tb || geom.theme_button_rect.Contains(x, y) || geom.tools_button_rect.Contains(x, y)) {
                 RECT tb_rc = ToWinRect(geom.toolbar_rect);
                 InvalidateRect(hwnd, &tb_rc, FALSE);
+            }
+            if (old_sb != new_sb || old_db != new_db) {
+                InvalidateRect(hwnd, nullptr, FALSE);
             }
 
             return 0;
@@ -699,6 +704,7 @@ LRESULT HandleHoverDragWheelMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                             language_menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
                             menu_anchor.x, menu_anchor.y, 0, hwnd, nullptr);
                         DestroyMenu(language_menu);
+                        ctx->last_language_menu_closed_ms = GetTickCount64();
 
                         if (choice >= 1 && static_cast<size_t>(choice - 1) < languages.size()) {
                             ctx->view->SetDraftSettingByKey("language", languages[static_cast<size_t>(choice - 1)].locale);
@@ -1221,7 +1227,7 @@ LRESULT HandleLeftButtonDownMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
             auto hit = ctx->view->HitTestPoint(x, y, scroll_offset);
             if (hit.type == HitTargetType::kSidebarLanguageButton) {
-                if (msg == WM_LBUTTONDOWN) {
+                if (msg == WM_LBUTTONDOWN && (GetTickCount64() - ctx->last_language_menu_closed_ms >= 250)) {
                     ctx->language_button_pressed = true;
                 }
                 return 0;
@@ -1229,11 +1235,7 @@ LRESULT HandleLeftButtonDownMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             if (hit.type == HitTargetType::kThemeToggleButton) {
                 auto changed = ctx->view->ToggleTheme();
                 if (changed.ok()) {
-                    const auto cur_s = ctx->controller->GetSettings();
-                    const std::string active_preset = cur_s.theme_preset.empty() ? cur_s.theme : cur_s.theme_preset;
-                    ctx->view->SetTheme(active_preset, IsWindowsAppThemeLight());
                     ApplyNativeWindowTheme(hwnd, ctx->view->GetPalette());
-                    ApplyThemePresetById(hwnd, active_preset);
                 }
                 InvalidateRect(hwnd, nullptr, TRUE);
                 return 0;

@@ -207,6 +207,7 @@ struct Win32WindowContext {
     bool taskbar_info_initialized{false};
     bool mouse_tracking_active{false};
     bool language_button_pressed{false};
+    ULONGLONG last_language_menu_closed_ms{0};
     std::string conflict_dialog_task_id;
     std::wstring conflict_dialog_path;
     int conflict_dialog_rename_number{1};

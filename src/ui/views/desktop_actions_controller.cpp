@@ -793,6 +793,7 @@ void DesktopView::RefreshSystemTheme(bool os_prefers_light) {
 Result<void> DesktopView::ToggleTheme() {
     AppSettings settings = m_controller.GetSettings();
     settings.theme = (m_palette.mode == ThemeMode::kLight) ? "dark" : "light";
+    settings.theme_preset = settings.theme;
     auto saved = m_controller.UpdateSettings(settings);
     if (!saved.ok()) return saved;
     m_draft_settings = m_controller.GetSettings();
