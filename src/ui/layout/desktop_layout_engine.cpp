@@ -570,7 +570,16 @@ HitTestResult DesktopView::HitTestPoint(int x, int y, size_t scroll_offset) cons
     }
     for (size_t i = 0; i < geom.toolbar_buttons.size(); ++i) {
         if (geom.toolbar_buttons[i].rect.Contains(x, y)) {
-            return {HitTargetType::kToolbarButton, static_cast<int>(i), "", geom.toolbar_buttons[i].label};
+            const auto& btn = geom.toolbar_buttons[i];
+            std::string tip = btn.label;
+            if (btn.action_id == ToolbarActionId::kStart) {
+                tip = GetLocalizationManager().Translate("Start selected");
+            } else if (btn.action_id == ToolbarActionId::kPause) {
+                tip = GetLocalizationManager().Translate("Pause selected");
+            } else if (btn.action_id == ToolbarActionId::kRemove) {
+                tip = GetLocalizationManager().Translate("Remove selected");
+            }
+            return {HitTargetType::kToolbarButton, static_cast<int>(i), "", tip};
         }
     }
     if (geom.toolbar_rect.Contains(x, y)) {
