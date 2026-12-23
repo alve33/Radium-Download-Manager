@@ -1222,9 +1222,9 @@ SettingsCenterViewModel DesktopView::BuildSettingsCenterView() const {
     if (!vm.is_valid) {
         vm.status_banner = "Validation Error: " + vm.validation_error;
     } else if (vm.has_unsaved_changes) {
-        vm.status_banner = "Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.";
+        vm.status_banner = GetLocalizationManager().Translate("Unsaved changes — Click 'Apply & Save' to persist or 'Cancel' to revert.");
     } else {
-        vm.status_banner = "All configuration changes saved to SQLite state store.";
+        vm.status_banner = GetLocalizationManager().Translate("All configuration changes saved to SQLite state store.");
     }
 
     const auto& m = m_metrics;

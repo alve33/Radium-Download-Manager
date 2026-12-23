@@ -91,7 +91,7 @@ void PaintSettingsCenterOverlayWin32(HDC hdc, DesktopView& view, const RECT& cli
     RECT title_rc{modal_rc.left + DesignSystem::ScaleForDpi(20, m.dpi), modal_rc.top, modal_rc.right - DesignSystem::ScaleForDpi(20, m.dpi), modal_rc.top + header_h};
     SelectObject(hdc, hFontBold);
     SetTextColor(hdc, pal.text_primary.ToWin32ColorRef());
-    DrawTextW(hdc, L"Radium Settings & Configuration Center", -1, &title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(hdc, Utf8ToW(GetLocalizationManager().Translate("Radium Settings & Configuration Center")).c_str(), -1, &title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Sidebar categories
     SelectObject(hdc, hFontBody);
