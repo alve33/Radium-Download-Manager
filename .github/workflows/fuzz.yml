@@ -37,7 +37,6 @@ jobs:
             -Isrc -Itests/fuzz \
             tests/fuzz/fuzz_json_mini.cpp \
             tests/fuzz/fuzz_ipc_framing.cpp \
-            src/common/json_mini.cpp \
             -DRADIUM_FUZZ_NO_MAIN -D_ALLOW_ITERATOR_DEBUG_LEVEL_MISMATCH \
             -x c++ - << 'EOF' -o fuzz_json_asan
           #include <cstddef>

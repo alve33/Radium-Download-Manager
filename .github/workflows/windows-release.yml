@@ -114,13 +114,17 @@ jobs:
           $candidates += @('Visual Studio 17 2022', '')
 
           $configured = $false
+          $vcpkgArgs = @()
+          if ($env:VCPKG_ROOT -and (Test-Path "$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake")) {
+              $vcpkgArgs = @("-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake")
+          }
           foreach ($gen in ($candidates | Select-Object -Unique)) {
               Write-Host "Attempting CMake configuration with generator: '$gen'..."
               Remove-Item -Recurse -Force build -ErrorAction SilentlyContinue
               if ($gen -eq '') {
-                  cmake -B build -A x64 -DCMAKE_BUILD_TYPE=Release
+                  cmake -B build -A x64 -DCMAKE_BUILD_TYPE=Release @vcpkgArgs
               } else {
-                  cmake -B build -G "$gen" -A x64 -DCMAKE_BUILD_TYPE=Release
+                  cmake -B build -G "$gen" -A x64 -DCMAKE_BUILD_TYPE=Release @vcpkgArgs
               }
               if ($LASTEXITCODE -eq 0) {
                   $configured = $true
