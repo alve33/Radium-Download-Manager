@@ -54,7 +54,7 @@ jobs:
     if: ${{ secrets.WINGET_TOKEN != '' }}
     steps:
       - name: Checkout alve33/scoop-bucket
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: alve33/scoop-bucket
           token: ${{ secrets.WINGET_TOKEN }}
