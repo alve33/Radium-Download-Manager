@@ -208,6 +208,11 @@ struct Win32WindowContext {
     bool mouse_tracking_active{false};
     bool language_button_pressed{false};
     ULONGLONG last_language_menu_closed_ms{0};
+    bool settings_dropdown_open{false};
+    std::string active_settings_dropdown_key;
+    std::string pending_settings_dropdown_key;
+    std::string last_settings_dropdown_key;
+    ULONGLONG last_settings_dropdown_closed_ms{0};
     std::string conflict_dialog_task_id;
     std::wstring conflict_dialog_path;
     int conflict_dialog_rename_number{1};

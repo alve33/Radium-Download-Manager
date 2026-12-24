@@ -75,6 +75,7 @@ namespace radium::ui {
 namespace {
 
 void ShowTorrentLoadingSkeleton(HWND owner, Win32WindowContext* ctx);
+void ShowSettingsDropdownMenu(HWND hwnd, Win32WindowContext* ctx, const std::string& key, const RectI& control_rect);
 
 LRESULT HandleLifecycleMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, Win32WindowContext* ctx, bool& handled) {
     (void)hwnd; (void)wParam; (void)lParam; (void)ctx;
@@ -173,6 +174,9 @@ LRESULT HandleLifecycleMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         case WM_CAPTURECHANGED: {
+            if (ctx) {
+                ctx->pending_settings_dropdown_key.clear();
+            }
             if (ctx && (ctx->marquee_active || ctx->marquee_pending)) {
                 ctx->marquee_active = false;
                 ctx->marquee_pending = false;
@@ -233,6 +237,10 @@ LRESULT HandleLifecycleMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         case WM_DESTROY: {
+            if (ctx->settings_dropdown_open) {
+                EndMenu();
+            }
+            ctx->pending_settings_dropdown_key.clear();
             if (ctx && ctx->alive_flag) {
                 ctx->alive_flag->store(false, std::memory_order_release);
             }
@@ -722,6 +730,28 @@ LRESULT HandleHoverDragWheelMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 }
                 return 0;
             }
+            if (!ctx->pending_settings_dropdown_key.empty()) {
+                const std::string pending_key = std::move(ctx->pending_settings_dropdown_key);
+                ctx->pending_settings_dropdown_key.clear();
+                if (ctx->view->IsSettingsCenterOpen()) {
+                    const int x = GET_X_LPARAM(lParam);
+                    const int y = GET_Y_LPARAM(lParam);
+                    const size_t scroll_offset = ctx->view->GetScrollOffset();
+                    const auto hit = ctx->view->HitTestPoint(x, y, scroll_offset);
+                    if (hit.type == HitTargetType::kSettingsItemControl && hit.task_id == pending_key) {
+                        const auto sv = ctx->view->BuildSettingsCenterView();
+                        for (const auto& itm : sv.visible_items) {
+                            if (itm.key == pending_key &&
+                                itm.control_type == SettingControlType::kDropdown &&
+                                itm.control_rect.Contains(x, y)) {
+                                ShowSettingsDropdownMenu(hwnd, ctx, pending_key, itm.control_rect);
+                                break;
+                            }
+                        }
+                    }
+                }
+                return 0;
+            }
             break;
         }
         case WM_MOUSEWHEEL: {
@@ -765,6 +795,11 @@ LRESULT HandleKeyboardShortcutMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_KEYDOWN: {
             bool ctrl_down = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (wParam == VK_ESCAPE && ctx->settings_dropdown_open) {
+                EndMenu();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (wParam == VK_ESCAPE && !ctx->conflict_dialog_task_id.empty()) {
                 ResolveConflictDialog(*ctx, ConflictPolicy::kFailIfExists);
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -806,6 +841,206 @@ LRESULT HandleKeyboardShortcutMessages(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     return 0;
 }
 
+void ShowSettingsDropdownMenu(HWND hwnd, Win32WindowContext* ctx, const std::string& key, const RectI& control_rect) {
+    if (!ctx || !ctx->view) return;
+    if (ctx->settings_dropdown_open) {
+        EndMenu();
+        return;
+    }
+
+    HMENU hMenu = CreatePopupMenu();
+    if (!hMenu) return;
+
+    struct DropdownOption {
+        std::wstring label;
+        std::string value;
+        bool checked{false};
+    };
+    std::vector<DropdownOption> options;
+    const auto& s = ctx->view->GetDraftSettings();
+
+    if (key == "theme") {
+        options = {
+            {L"System (follow Windows)", "system", s.theme == "system"},
+            {L"Light", "light", s.theme == "light"},
+            {L"Dark", "dark", s.theme == "dark" || s.theme == "coral_dark"},
+        };
+    } else if (key == "language") {
+        const auto& languages = LocalizationManager::Languages();
+        for (const auto& option : languages) {
+            options.push_back({Utf8ToW(option.native_name), option.locale, s.language == option.locale});
+        }
+    } else if (key == "theme_preset") {
+        for (const auto& preset : radium::ui::themes::kThemePresets) {
+            options.push_back({Utf8ToW(preset.display_name), std::string(preset.id), s.theme_preset == preset.id});
+        }
+    } else if (key == "conflict_policy") {
+        const auto pol = s.conflict_policy;
+        options = {
+            {L"Auto-Rename (Numbered Copy)", "auto_rename", pol == ConflictPolicy::kAutoRename},
+            {L"Overwrite Existing File", "overwrite", pol == ConflictPolicy::kOverwrite},
+            {L"Skip if Exists", "fail_if_exists", pol == ConflictPolicy::kFailIfExists},
+            {L"Ask When File Exists", "prompt", pol == ConflictPolicy::kPrompt},
+        };
+    } else if (key == "proxy_mode") {
+        const auto& pm = s.proxy_mode;
+        options = {
+            {L"Direct (No Proxy)", "direct", pm == "direct"},
+            {L"Use Windows System Proxy", "system", pm == "system"},
+            {L"Manual HTTP/SOCKS Proxy", "manual", pm == "manual"},
+        };
+    } else if (key == "default_connections_per_task") {
+        const uint32_t presets[] = {1, 2, 4, 8, 16, 24, 32, 64, 128};
+        for (uint32_t v : presets) {
+            std::wstring lbl = std::to_wstring(v) + L" Connections" + (v == 8 ? L" (Recommended)" : L"");
+            options.push_back({std::move(lbl), std::to_string(v), s.default_connections_per_task == v});
+        }
+    } else if (key == "max_concurrent_tasks") {
+        const uint32_t presets[] = {1, 2, 3, 4, 5, 6, 8, 10, 12, 16};
+        for (uint32_t v : presets) {
+            std::wstring lbl = std::to_wstring(v) + L" Tasks" + (v == 3 ? L" (Default)" : (v == 6 ? L" (Recommended)" : L""));
+            options.push_back({std::move(lbl), std::to_string(v), s.max_concurrent_tasks == v});
+        }
+    } else if (key == "max_auto_retries") {
+        const uint32_t presets[] = {0, 1, 2, 3, 5, 8, 10, 15, 20, 30, 50};
+        for (uint32_t v : presets) {
+            std::wstring lbl = (v == 0) ? L"0 (No Retries)" : (std::to_wstring(v) + L" Retries" + (v == 5 ? L" (Default)" : L""));
+            options.push_back({std::move(lbl), std::to_string(v), s.max_auto_retries == v});
+        }
+    } else if (key == "retry_interval_sec") {
+        const uint32_t presets[] = {5, 10, 15, 30, 60, 120};
+        for (uint32_t v : presets) {
+            std::wstring lbl = std::to_wstring(v) + L" Seconds" + (v == 15 ? L" (Default)" : L"");
+            options.push_back({std::move(lbl), std::to_string(v), s.retry_interval_sec == v});
+        }
+    } else if (key == "min_split_bytes") {
+        struct SplitDef { uint64_t bytes; const wchar_t* lbl; };
+        const SplitDef presets[] = {
+            {65536ULL, L"64 KiB"},
+            {131072ULL, L"128 KiB (Default)"},
+            {262144ULL, L"256 KiB"},
+            {524288ULL, L"512 KiB"},
+            {1048576ULL, L"1 MiB"},
+            {2097152ULL, L"2 MiB"},
+            {5242880ULL, L"5 MiB"},
+        };
+        for (const auto& p : presets) {
+            options.push_back({p.lbl, std::to_string(p.bytes), s.min_split_bytes == p.bytes});
+        }
+    } else if (key == "speed_limit_bps") {
+        struct SpDef { uint64_t bps; const wchar_t* lbl; };
+        const SpDef sp_presets[] = {
+            {0ULL, L"Unlimited"},
+            {1048576ULL, L"1 MB/s (8 Mbps)"},
+            {5242880ULL, L"5 MB/s (40 Mbps)"},
+            {10485760ULL, L"10 MB/s (80 Mbps)"},
+            {26214400ULL, L"25 MB/s (200 Mbps)"},
+            {52428800ULL, L"50 MB/s (400 Mbps)"},
+        };
+        for (const auto& p : sp_presets) {
+            options.push_back({p.lbl, std::to_string(p.bps), s.speed_limit_bps == p.bps});
+        }
+    } else if (key == "quota_max_mb") {
+        struct QuotaDef { uint64_t mb; const wchar_t* lbl; };
+        const QuotaDef q_presets[] = {
+            {0ULL, L"Unlimited"},
+            {1024ULL, L"1 GiB (1024 MiB)"},
+            {5120ULL, L"5 GiB (5120 MiB)"},
+            {10240ULL, L"10 GiB (10240 MiB)"},
+            {25600ULL, L"25 GiB (25600 MiB)"},
+            {51200ULL, L"50 GiB (51200 MiB)"},
+            {102400ULL, L"100 GiB (102400 MiB)"},
+        };
+        for (const auto& p : q_presets) {
+            options.push_back({p.lbl, std::to_string(p.mb), s.quota_max_mb == p.mb});
+        }
+    } else if (key == "stall_timeout_ms") {
+        const int timeouts[] = {1500, 3000, 5000, 10000, 15000};
+        for (int v : timeouts) {
+            std::wstring lbl = std::to_wstring(v / 1000) + L" Seconds" + (v == 3000 ? L" (Default)" : L"");
+            options.push_back({std::move(lbl), std::to_string(v), s.stall_timeout_ms == v});
+        }
+    } else if (key == "queue_completion_action") {
+        options = {
+            {L"None (Do Nothing)", "NONE", s.queue_completion_action == "NONE"},
+            {L"Put PC to Sleep", "SLEEP", s.queue_completion_action == "SLEEP"},
+            {L"Shutdown PC", "SHUTDOWN", s.queue_completion_action == "SHUTDOWN"},
+        };
+    } else if (key == "min_capture_size_bytes") {
+        struct CapDef { uint64_t bytes; const wchar_t* lbl; };
+        const CapDef presets[] = {
+            {0ULL, L"All Sizes (0 B)"},
+            {262144ULL, L"256 KiB"},
+            {524288ULL, L"512 KiB"},
+            {1048576ULL, L"1 MiB (Default)"},
+            {5242880ULL, L"5 MiB"},
+            {10485760ULL, L"10 MiB"},
+        };
+        for (const auto& p : presets) {
+            options.push_back({p.lbl, std::to_string(p.bytes), s.min_capture_size_bytes == p.bytes});
+        }
+    } else if (key == "torrent_proxy_type") {
+        options = {
+            {L"None (Direct)", "none", s.torrent_proxy_type == "none"},
+            {L"SOCKS5 Proxy", "socks5", s.torrent_proxy_type == "socks5"},
+            {L"HTTP Proxy", "http", s.torrent_proxy_type == "http"},
+        };
+    } else if (key == "sponsorblock_mode") {
+        options = {
+            {L"Off", "off", s.sponsorblock_mode == "off"},
+            {L"Mark as Chapters", "mark", s.sponsorblock_mode == "mark"},
+            {L"Skip During Mux", "skip", s.sponsorblock_mode == "skip"},
+        };
+    }
+
+    if (options.empty()) {
+        DestroyMenu(hMenu);
+        return;
+    }
+
+    for (size_t i = 0; i < options.size(); ++i) {
+        const UINT flags = MF_STRING | (options[i].checked ? MF_CHECKED : 0);
+        AppendMenuW(hMenu, flags, static_cast<UINT_PTR>(i + 1), options[i].label.c_str());
+    }
+
+    RECT ctrl_rc = ToWinRect(control_rect);
+    POINT pt{ctrl_rc.left, ctrl_rc.bottom + 2};
+    ClientToScreen(hwnd, &pt);
+
+    ctx->settings_dropdown_open = true;
+    ctx->active_settings_dropdown_key = key;
+    SetForegroundWindow(hwnd);
+    const int choice = TrackPopupMenu(
+        hMenu,
+        TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN,
+        pt.x, pt.y, 0, hwnd, nullptr);
+    DestroyMenu(hMenu);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    ctx->settings_dropdown_open = false;
+    ctx->active_settings_dropdown_key.clear();
+    ctx->last_settings_dropdown_key = key;
+    ctx->last_settings_dropdown_closed_ms = GetTickCount64();
+
+    if (choice >= 1 && static_cast<size_t>(choice - 1) < options.size()) {
+        const std::string& selected_val = options[static_cast<size_t>(choice - 1)].value;
+        if (key == "proxy_mode" && selected_val == "manual") {
+            const auto current = ctx->view->GetDraftSettings().proxy_server;
+            std::wstring proxy_value;
+            if (ShowSimpleInputDialogWin32(hwnd, L"Manual Proxy Server",
+                L"Enter the HTTP proxy host and port (for example 127.0.0.1:8080):",
+                Utf8ToW(current), proxy_value)) {
+                auto saved_proxy = ctx->view->SetDraftSettingByKey("proxy_server", WToUtf8(proxy_value));
+                if (saved_proxy.ok() && !proxy_value.empty()) {
+                    ctx->view->SetDraftSettingByKey("proxy_mode", "manual");
+                }
+            }
+        } else {
+            ctx->view->SetDraftSettingByKey(key, selected_val);
+        }
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
 bool HandleSettingsCenterExtraControls(HWND hwnd, Win32WindowContext* ctx, const HitTestResult& hit, const SettingItemView* clicked_itm) {
                     if (clicked_itm && clicked_itm->control_type == SettingControlType::kActionButton &&
                         hit.task_id == "debrid_set_key") {
@@ -830,177 +1065,8 @@ bool HandleSettingsCenterExtraControls(HWND hwnd, Win32WindowContext* ctx, const
                         return true;
                     }
                     if (clicked_itm && clicked_itm->control_type == SettingControlType::kDropdown) {
-                        RECT ctrl_rc = ToWinRect(clicked_itm->control_rect);
-                        POINT pt{ctrl_rc.left, ctrl_rc.bottom + 2};
-                        ClientToScreen(hwnd, &pt);
-                        HMENU hMenu = CreatePopupMenu();
-                        if (hit.task_id == "theme") {
-                            const auto& current_theme = ctx->view->GetDraftSettings().theme;
-                            AppendMenuW(hMenu, MF_STRING | (current_theme == "system" ? MF_CHECKED : 0), 1, L"System (follow Windows)");
-                            AppendMenuW(hMenu, MF_STRING | (current_theme == "light" ? MF_CHECKED : 0), 2, L"Light");
-                            AppendMenuW(hMenu, MF_STRING | (current_theme == "dark" || current_theme == "coral_dark" ? MF_CHECKED : 0), 3, L"Dark");
-                            int choice = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (choice == 1) ctx->view->SetDraftSettingByKey("theme", "system");
-                            else if (choice == 2) ctx->view->SetDraftSettingByKey("theme", "light");
-                            else if (choice == 3) ctx->view->SetDraftSettingByKey("theme", "dark");
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return true;
-                        } else if (hit.task_id == "conflict_policy") {
-                            auto pol = ctx->view->GetDraftSettings().conflict_policy;
-                            AppendMenuW(hMenu, MF_STRING | (pol == ConflictPolicy::kAutoRename ? MF_CHECKED : 0), 1, L"Auto-Rename (Numbered Copy)");
-                            AppendMenuW(hMenu, MF_STRING | (pol == ConflictPolicy::kOverwrite ? MF_CHECKED : 0), 2, L"Overwrite Existing File");
-                            AppendMenuW(hMenu, MF_STRING | (pol == ConflictPolicy::kFailIfExists ? MF_CHECKED : 0), 3, L"Skip if Exists");
-                            AppendMenuW(hMenu, MF_STRING | (pol == ConflictPolicy::kPrompt ? MF_CHECKED : 0), 4, L"Ask When File Exists");
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c == 1) ctx->view->SetDraftSettingByKey("conflict_policy", "auto_rename");
-                            else if (c == 2) ctx->view->SetDraftSettingByKey("conflict_policy", "overwrite");
-                            else if (c == 3) ctx->view->SetDraftSettingByKey("conflict_policy", "fail_if_exists");
-                            else if (c == 4) ctx->view->SetDraftSettingByKey("conflict_policy", "prompt");
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return true;
-                        } else if (hit.task_id == "proxy_mode") {
-                            auto pm = ctx->view->GetDraftSettings().proxy_mode;
-                            AppendMenuW(hMenu, MF_STRING | (pm == "direct" ? MF_CHECKED : 0), 1, L"Direct (No Proxy)");
-                            AppendMenuW(hMenu, MF_STRING | (pm == "system" ? MF_CHECKED : 0), 2, L"Use Windows System Proxy");
-                            AppendMenuW(hMenu, MF_STRING | (pm == "manual" ? MF_CHECKED : 0), 3, L"Manual HTTP/SOCKS Proxy");
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c == 1) ctx->view->SetDraftSettingByKey("proxy_mode", "direct");
-                            else if (c == 2) ctx->view->SetDraftSettingByKey("proxy_mode", "system");
-                            else if (c == 3) {
-                                auto current = ctx->view->GetDraftSettings().proxy_server;
-                                std::wstring proxy_value;
-                                if (ShowSimpleInputDialogWin32(hwnd, L"Manual Proxy Server",
-                                    L"Enter the HTTP proxy host and port (for example 127.0.0.1:8080):",
-                                    Utf8ToW(current), proxy_value)) {
-                                    auto saved_proxy = ctx->view->SetDraftSettingByKey("proxy_server", WToUtf8(proxy_value));
-                                    if (saved_proxy.ok() && !proxy_value.empty()) ctx->view->SetDraftSettingByKey("proxy_mode", "manual");
-                                }
-                            }
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return true;
-                        } else if (hit.task_id == "default_connections_per_task") {
-                            auto conns = ctx->view->GetDraftSettings().default_connections_per_task;
-                            const uint32_t presets[] = {1, 2, 4, 8, 16, 24, 32};
-                            for (size_t i = 0; i < 7; ++i) {
-                                std::wstring lbl = std::to_wstring(presets[i]) + L" Connections" + (presets[i] == 8 ? L" (Recommended)" : L"");
-                                AppendMenuW(hMenu, MF_STRING | (conns == presets[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(10 + i), lbl.c_str());
-                            }
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c >= 10 && c < 17) {
-                                ctx->view->SetDraftSettingByKey("default_connections_per_task", std::to_string(presets[c - 10]));
-                            }
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return true;
-                        } else if (hit.task_id == "max_concurrent_tasks") {
-                            auto mc = ctx->view->GetDraftSettings().max_concurrent_tasks;
-                            const uint32_t presets[] = {1, 2, 3, 4, 5, 6, 8, 10, 12, 16};
-                            for (size_t i = 0; i < 10; ++i) {
-                                std::wstring lbl = std::to_wstring(presets[i]) + L" Tasks" + (presets[i] == 3 ? L" (Default)" : (presets[i] == 6 ? L" (Recommended)" : L""));
-                                AppendMenuW(hMenu, MF_STRING | (mc == presets[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(20 + i), lbl.c_str());
-                            }
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c >= 20 && c < 30) {
-                                ctx->view->SetDraftSettingByKey("max_concurrent_tasks", std::to_string(presets[c - 20]));
-                            }
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return true;
-                        } else if (hit.task_id == "max_auto_retries") {
-                            auto retries = ctx->view->GetDraftSettings().max_auto_retries;
-                            const uint32_t presets[] = {0, 1, 2, 3, 5, 8, 10, 15, 20, 30, 50};
-                            for (size_t i = 0; i < 11; ++i) {
-                                std::wstring lbl = (presets[i] == 0) ? L"0 (No Retries)" : (std::to_wstring(presets[i]) + L" Retries" + (presets[i] == 5 ? L" (Default)" : L""));
-                                AppendMenuW(hMenu, MF_STRING | (retries == presets[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(80 + i), lbl.c_str());
-                            }
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c >= 80 && c < 91) {
-                                ctx->view->SetDraftSettingByKey("max_auto_retries", std::to_string(presets[c - 80]));
-                            }
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return true;
-                        } else if (hit.task_id == "retry_interval_sec") {
-                            auto sec = ctx->view->GetDraftSettings().retry_interval_sec;
-                            const uint32_t presets[] = {5, 10, 15, 30, 60, 120};
-                            for (size_t i = 0; i < 6; ++i) {
-                                std::wstring lbl = std::to_wstring(presets[i]) + L" Seconds" + (presets[i] == 15 ? L" (Default)" : L"");
-                                AppendMenuW(hMenu, MF_STRING | (sec == presets[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(100 + i), lbl.c_str());
-                            }
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c >= 100 && c < 106) {
-                                ctx->view->SetDraftSettingByKey("retry_interval_sec", std::to_string(presets[c - 100]));
-                            }
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return true;
-                        } else if (hit.task_id == "min_split_bytes") {
-                            auto msb = ctx->view->GetDraftSettings().min_split_bytes;
-                            const uint64_t presets[] = {65536ULL, 131072ULL, 262144ULL, 524288ULL, 1048576ULL, 2097152ULL, 5242880ULL};
-                            const wchar_t* lbls[] = {L"64 KiB", L"128 KiB (Default)", L"256 KiB", L"512 KiB", L"1 MiB", L"2 MiB", L"5 MiB"};
-                            for (size_t i = 0; i < 7; ++i) {
-                                AppendMenuW(hMenu, MF_STRING | (msb == presets[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(110 + i), lbls[i]);
-                            }
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c >= 110 && c < 117) {
-                                ctx->view->SetDraftSettingByKey("min_split_bytes", std::to_string(presets[c - 110]));
-                            }
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return true;
-                        } else if (hit.task_id == "speed_limit_bps") {
-                            auto sp = ctx->view->GetDraftSettings().speed_limit_bps;
-                            struct SpDef { uint64_t bps; const wchar_t* lbl; };
-                            const SpDef sp_presets[] = {
-                                {0ULL, L"Unlimited"},
-                                {1048576ULL, L"1 MB/s (8 Mbps)"},
-                                {5242880ULL, L"5 MB/s (40 Mbps)"},
-                                {10485760ULL, L"10 MB/s (80 Mbps)"},
-                                {26214400ULL, L"25 MB/s (200 Mbps)"},
-                                {52428800ULL, L"50 MB/s (400 Mbps)"}
-                            };
-                            for (size_t i = 0; i < 6; ++i) {
-                                AppendMenuW(hMenu, MF_STRING | (sp == sp_presets[i].bps ? MF_CHECKED : 0), static_cast<UINT_PTR>(30 + i), sp_presets[i].lbl);
-                            }
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c >= 30 && c < 36) {
-                                ctx->view->SetDraftSettingByKey("speed_limit_bps", std::to_string(sp_presets[c - 30].bps));
-                            }
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return true;
-                        } else if (hit.task_id == "stall_timeout_ms") {
-                            auto st = ctx->view->GetDraftSettings().stall_timeout_ms;
-                            const int timeouts[] = {1500, 3000, 5000, 10000, 15000};
-                            for (size_t i = 0; i < 5; ++i) {
-                                std::wstring lbl = std::to_wstring(timeouts[i] / 1000) + L" Seconds" + (timeouts[i] == 3000 ? L" (Default)" : L"");
-                                AppendMenuW(hMenu, MF_STRING | (st == timeouts[i] ? MF_CHECKED : 0), static_cast<UINT_PTR>(40 + i), lbl.c_str());
-                            }
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c >= 40 && c < 45) {
-                                ctx->view->SetDraftSettingByKey("stall_timeout_ms", std::to_string(timeouts[c - 40]));
-                            }
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return true;
-                        } else if (hit.task_id == "queue_completion_action") {
-                            auto qa = ctx->view->GetDraftSettings().queue_completion_action;
-                            AppendMenuW(hMenu, MF_STRING | (qa == "NONE" ? MF_CHECKED : 0), 51, L"None (Do Nothing)");
-                            AppendMenuW(hMenu, MF_STRING | (qa == "SLEEP" ? MF_CHECKED : 0), 52, L"Put PC to Sleep");
-                            AppendMenuW(hMenu, MF_STRING | (qa == "SHUTDOWN" ? MF_CHECKED : 0), 53, L"Shutdown PC");
-                            int c = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                            DestroyMenu(hMenu);
-                            if (c == 51) ctx->view->SetDraftSettingByKey("queue_completion_action", "NONE");
-                            else if (c == 52) ctx->view->SetDraftSettingByKey("queue_completion_action", "SLEEP");
-                            else if (c == 53) ctx->view->SetDraftSettingByKey("queue_completion_action", "SHUTDOWN");
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                            return true;
-                        } else {
-                            DestroyMenu(hMenu);
-                        }
+                        ShowSettingsDropdownMenu(hwnd, ctx, hit.task_id, clicked_itm->control_rect);
+                        return true;
                     }
     return false;
 }
@@ -1144,6 +1210,21 @@ LRESULT HandleSettingsCenterClick(HWND hwnd, UINT msg, Win32WindowContext* ctx, 
                             }
                             InvalidateRect(hwnd, nullptr, FALSE);
                         }
+                        return 0;
+                    }
+                    if (clicked_itm && clicked_itm->control_type == SettingControlType::kDropdown) {
+                        if (msg == WM_LBUTTONDBLCLK || !clicked_itm->control_rect.Contains(x, y)) {
+                            return 0;
+                        }
+                        if (ctx->settings_dropdown_open) {
+                            EndMenu();
+                            return 0;
+                        }
+                        if (ctx->last_settings_dropdown_key == hit.task_id &&
+                            (GetTickCount64() - ctx->last_settings_dropdown_closed_ms) < 250) {
+                            return 0;
+                        }
+                        ctx->pending_settings_dropdown_key = hit.task_id;
                         return 0;
                     }
                     if (HandleSettingsCenterExtraControls(hwnd, ctx, hit, clicked_itm)) return 0;
@@ -2269,7 +2350,7 @@ LRESULT HandleTimerTrayPaintClipboardMsg(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     return 0;
                 }
 
-                if (!ctx->conflict_dialog_task_id.empty()) {
+                if (meta_changed && ctx->conflict_dialog_task_id.empty()) {
                     RefreshConflictDialog(*ctx);
                 }
                 if (meta_changed) {

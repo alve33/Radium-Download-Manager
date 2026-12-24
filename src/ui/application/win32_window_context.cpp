@@ -437,6 +437,23 @@ void RefreshConflictDialog(Win32WindowContext& ctx) {
     if (!ctx.conflict_dialog_task_id.empty()) return;
     if (!ctx.pending_conflicts.empty()) {
         ActivatePendingConflict(ctx, ctx.pending_conflicts.front());
+        return;
+    }
+    if (!ctx.controller) return;
+    for (const auto& task : ctx.controller->ListTasks()) {
+        if (task.state == TaskState::kFailed &&
+            task.error_code == "ERR_FILE_EXISTS" &&
+            task.conflict_policy == ConflictPolicy::kPrompt) {
+            Win32WindowContext::PendingConflictItem item;
+            item.draft_task = task;
+            item.is_existing_controller_task = true;
+            item.report.target_path = PathSanitizer::PathToUtf8(
+                PathSanitizer::Utf8ToPath(task.save_dir) / PathSanitizer::Utf8ToPath(task.file_name));
+            item.report.overwrite_allowed = true;
+            item.report.kind = DownloadController::IncomingConflictKind::kExistsOnDisk;
+            EnqueueConflictPrompt(ctx, std::move(item));
+            return;
+        }
     }
 }
 

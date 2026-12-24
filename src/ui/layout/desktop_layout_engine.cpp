@@ -518,8 +518,11 @@ HitTestResult DesktopView::HitTestPoint(int x, int y, size_t scroll_offset) cons
         }
         if (sv.content_rect.Contains(x, y)) {
             for (size_t i = 0; i < sv.visible_items.size(); ++i) {
-                if (sv.visible_items[i].control_rect.Contains(x, y) || sv.visible_items[i].row_rect.Contains(x, y)) {
-                    return {HitTargetType::kSettingsItemControl, static_cast<int>(i), sv.visible_items[i].key, sv.visible_items[i].description};
+                const auto& item = sv.visible_items[i];
+                const bool hit_control = item.control_rect.Contains(x, y) ||
+                    (item.control_type == SettingControlType::kToggleSwitch && item.row_rect.Contains(x, y));
+                if (hit_control) {
+                    return {HitTargetType::kSettingsItemControl, static_cast<int>(i), item.key, item.description};
                 }
             }
         }

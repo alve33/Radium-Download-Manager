@@ -213,9 +213,9 @@ Result<void> DesktopView::SetDraftSettingByKey(std::string_view key, std::string
         m_draft_settings.default_download_dir = std::string(value_str);
     } else if (key == "default_connections_per_task") {
         uint64_t v = 0;
-        if (!parse_u64(value_str, v) || v < 1 || v > 32) {
+        if (!parse_u64(value_str, v) || v < 1 || v > 128) {
             m_settings_validation_key = std::string(key);
-            m_settings_validation_error = "Default connections per task must be between 1 and 32.";
+            m_settings_validation_error = "Default connections per task must be between 1 and 128.";
             return Result<void>::Err("ERR_SETTINGS_CONNECTIONS_RANGE", m_settings_validation_error);
         }
         m_draft_settings.default_connections_per_task = static_cast<uint32_t>(v);
@@ -397,6 +397,26 @@ Result<void> DesktopView::SetDraftSettingByKey(std::string_view key, std::string
         m_draft_settings.tail_race_enabled = parse_bool(value_str);
     } else if (key == "theme_preset") {
         m_draft_settings.theme_preset = std::string(value_str);
+    } else if (key == "prevent_sleep") {
+        m_draft_settings.prevent_sleep = parse_bool(value_str);
+    } else if (key == "monitor_clipboard") {
+        m_draft_settings.monitor_clipboard = parse_bool(value_str);
+    } else if (key == "enable_category_subfolders") {
+        m_draft_settings.enable_category_subfolders = parse_bool(value_str);
+    } else if (key == "mark_of_the_web") {
+        m_draft_settings.mark_of_the_web = parse_bool(value_str);
+    } else if (key == "av_strict_mode") {
+        m_draft_settings.av_strict_mode = parse_bool(value_str);
+    } else if (key == "enable_bot_check_fallback") {
+        m_draft_settings.enable_bot_check_fallback = parse_bool(value_str);
+    } else if (key == "quota_max_mb") {
+        uint64_t v = 0;
+        if (!parse_u64(value_str, v)) {
+            m_settings_validation_key = std::string(key);
+            m_settings_validation_error = "Daily download quota must be a non-negative integer (MiB).";
+            return Result<void>::Err("ERR_SETTINGS_QUOTA", m_settings_validation_error);
+        }
+        m_draft_settings.quota_max_mb = v;
     } else {
         return Result<void>::Err("ERR_SETTINGS_UNKNOWN_KEY", "Unknown setting key: " + std::string(key));
     }
@@ -427,15 +447,39 @@ Result<void> DesktopView::CycleOrToggleDraftSetting(std::string_view key) {
             m_draft_settings.conflict_policy = ConflictPolicy::kAutoRename;
         }
     } else if (key == "default_connections_per_task") {
-        const uint32_t presets[] = {1, 2, 4, 8, 16, 24, 32};
+        const uint32_t presets[] = {1, 2, 4, 8, 16, 24, 32, 64, 128};
+        constexpr size_t kPresetCount = sizeof(presets) / sizeof(presets[0]);
         uint32_t next = 8;
-        for (size_t i = 0; i < 7; ++i) {
+        for (size_t i = 0; i < kPresetCount; ++i) {
             if (m_draft_settings.default_connections_per_task == presets[i]) {
-                next = presets[(i + 1) % 7];
+                next = presets[(i + 1) % kPresetCount];
                 break;
             }
         }
         m_draft_settings.default_connections_per_task = next;
+    } else if (key == "prevent_sleep") {
+        m_draft_settings.prevent_sleep = !m_draft_settings.prevent_sleep;
+    } else if (key == "monitor_clipboard") {
+        m_draft_settings.monitor_clipboard = !m_draft_settings.monitor_clipboard;
+    } else if (key == "enable_category_subfolders") {
+        m_draft_settings.enable_category_subfolders = !m_draft_settings.enable_category_subfolders;
+    } else if (key == "mark_of_the_web") {
+        m_draft_settings.mark_of_the_web = !m_draft_settings.mark_of_the_web;
+    } else if (key == "av_strict_mode") {
+        m_draft_settings.av_strict_mode = !m_draft_settings.av_strict_mode;
+    } else if (key == "enable_bot_check_fallback") {
+        m_draft_settings.enable_bot_check_fallback = !m_draft_settings.enable_bot_check_fallback;
+    } else if (key == "quota_max_mb") {
+        const uint64_t qpresets[] = {0ULL, 1024ULL, 5120ULL, 10240ULL, 25600ULL, 51200ULL, 102400ULL};
+        constexpr size_t kQCount = sizeof(qpresets) / sizeof(qpresets[0]);
+        uint64_t next = 0ULL;
+        for (size_t i = 0; i < kQCount; ++i) {
+            if (m_draft_settings.quota_max_mb == qpresets[i]) {
+                next = qpresets[(i + 1) % kQCount];
+                break;
+            }
+        }
+        m_draft_settings.quota_max_mb = next;
     } else if (key == "speed_limit_bps") {
         const uint64_t presets[] = {0ULL, 1048576ULL, 5242880ULL, 10485760ULL, 26214400ULL, 52428800ULL};
         uint64_t next = 0ULL;
@@ -683,6 +727,18 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
     add_item("language", SettingsCategory::kGeneral, "Interface & Accessibility",
         "Language", "Choose the display language for Radium Download Manager.",
         SettingControlType::kDropdown, lang_label, "System default", false, s.language != saved.language);
+    add_item("prevent_sleep", SettingsCategory::kGeneral, "Startup & Window Behavior",
+        "Prevent Sleep During Downloads",
+        "Keep Windows awake while active downloads are in progress.",
+        SettingControlType::kToggleSwitch,
+        s.prevent_sleep ? "Enabled" : "Disabled", "Enabled",
+        s.prevent_sleep, s.prevent_sleep != saved.prevent_sleep);
+    add_item("monitor_clipboard", SettingsCategory::kGeneral, "Startup & Window Behavior",
+        "Monitor Clipboard for Links",
+        "Automatically detect downloadable URLs copied to the clipboard.",
+        SettingControlType::kToggleSwitch,
+        s.monitor_clipboard ? "Enabled" : "Disabled", "Disabled",
+        s.monitor_clipboard, s.monitor_clipboard != saved.monitor_clipboard);
     };
 
     // 2. Downloads & Queue
@@ -729,6 +785,20 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
         SettingControlType::kDropdown,
         s.queue_completion_action, "NONE",
         false, s.queue_completion_action != saved.queue_completion_action);
+    add_item(
+        "mark_of_the_web", SettingsCategory::kDownloads, "Security & Safety",
+        "Mark of the Web (SmartScreen)",
+        "Attach Windows Zone.Identifier metadata to downloaded files for SmartScreen protection.",
+        SettingControlType::kToggleSwitch,
+        s.mark_of_the_web ? "Enabled" : "Disabled", "Enabled",
+        s.mark_of_the_web, s.mark_of_the_web != saved.mark_of_the_web);
+    add_item(
+        "av_strict_mode", SettingsCategory::kDownloads, "Security & Safety",
+        "Strict Antivirus Verification",
+        "Fail a download if antivirus scanning errors or times out instead of marking it completed.",
+        SettingControlType::kToggleSwitch,
+        s.av_strict_mode ? "Enabled" : "Disabled", "Disabled",
+        s.av_strict_mode, s.av_strict_mode != saved.av_strict_mode);
     };
 
     // 3. Save Locations
@@ -740,6 +810,13 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
         SettingControlType::kFolderSelector,
         s.default_download_dir, def_dir,
         false, s.default_download_dir != saved.default_download_dir);
+    add_item(
+        "enable_category_subfolders", SettingsCategory::kSaveLocations, "Destination Folders",
+        "Organize into Category Subfolders",
+        "Automatically save files into subfolders based on file type category.",
+        SettingControlType::kToggleSwitch,
+        s.enable_category_subfolders ? "Enabled" : "Disabled", "Disabled",
+        s.enable_category_subfolders, s.enable_category_subfolders != saved.enable_category_subfolders);
     if (!s.site_rules.empty()) {
         add_item(
             "site_rules_count", SettingsCategory::kSaveLocations, "Site-Specific Rules",
@@ -756,7 +833,7 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
     add_item(
         "default_connections_per_task", SettingsCategory::kConnectionsAndSpeed, "Segmented HTTP Engine",
         "Default Connections per Task",
-        "Maximum dynamic work-stealing HTTP range connections spawned per file transfer (1–32).",
+        "Maximum dynamic work-stealing HTTP range connections spawned per file transfer (1–128).",
         SettingControlType::kDropdown,
         std::to_string(s.default_connections_per_task) + " connections", "8 connections",
         false, s.default_connections_per_task != saved.default_connections_per_task);
@@ -767,6 +844,20 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
         SettingControlType::kDropdown,
         FormatBandwidthLimit(s.speed_limit_bps), "Unlimited",
         false, s.speed_limit_bps != saved.speed_limit_bps);
+    add_item(
+        "quota_max_mb", SettingsCategory::kConnectionsAndSpeed, "Bandwidth Throttling",
+        "Download Data Quota",
+        "Pause new downloads once total downloaded data in the quota window reaches this limit (0 = Unlimited).",
+        SettingControlType::kDropdown,
+        s.quota_max_mb == 0 ? "Unlimited" : (std::to_string(s.quota_max_mb) + " MiB"), "Unlimited",
+        false, s.quota_max_mb != saved.quota_max_mb);
+    add_item(
+        "enable_bot_check_fallback", SettingsCategory::kConnectionsAndSpeed, "Connection Policy",
+        "Bot-Challenge Browser Impersonation",
+        "Automatically retry 403/412 bot-challenge responses using browser TLS impersonation.",
+        SettingControlType::kToggleSwitch,
+        s.enable_bot_check_fallback ? "Enabled" : "Disabled", "Enabled",
+        s.enable_bot_check_fallback, s.enable_bot_check_fallback != saved.enable_bot_check_fallback);
     add_item(
         "stall_timeout_ms", SettingsCategory::kConnectionsAndSpeed, "Advanced Transfer Tuning",
         "Segment Stall Timeout",

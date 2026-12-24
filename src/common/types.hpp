@@ -282,7 +282,6 @@ struct AppSettings {
     bool close_to_tray{true};
     bool start_minimized{false};
     bool reduced_motion{false};
-    bool sound_cues_enabled{true};
     bool show_completion_notification{true};
     bool av_strict_mode{false};                       // Fail task on scanner error/timeout rather than marking completed
 

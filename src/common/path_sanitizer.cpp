@@ -230,7 +230,22 @@ std::string PathSanitizer::SanitizeFileName(std::string_view raw_name, std::stri
     }
     auto colon_pos = s.find(':');
     if (colon_pos != std::string::npos) {
-        s = s.substr(0, colon_pos);
+        const std::string before = s.substr(0, colon_pos);
+        const std::string after = s.substr(colon_pos + 1);
+        const auto before_dot = before.find_last_of('.');
+        const bool before_has_ext = (before_dot != std::string::npos && before_dot > 0 &&
+                                     before.size() - before_dot <= 16);
+        std::string after_lower = after;
+        for (char& ch : after_lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        const bool is_ntfs_ads = before_has_ext ||
+                                 after_lower == "zone.identifier" ||
+                                 after_lower.find(":$data") != std::string::npos ||
+                                 after_lower == "$data";
+        if (is_ntfs_ads) {
+            s = before;
+        }
+        // Otherwise let the sanitization loop below replace ':' with '_'
+        // (e.g. Google Drive "CHE101C: Chemistry-....zip" -> "CHE101C_ Chemistry-....zip").
     }
 
     std::string cleaned;

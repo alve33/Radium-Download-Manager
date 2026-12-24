@@ -26,6 +26,19 @@ cmake --build --preset windows-x64-release
 ctest --test-dir build/radium-x64 -C Release --output-on-failure
 ```
 
+Local Windows app deploy (after editing C++ code, when testing the desktop app from `dist\Radium.exe`):
+
+```powershell
+Get-Process -Name "radium*" -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep -Milliseconds 300
+cmake --build build --config Release --target radium
+Copy-Item -Path "build\Release\radium.exe" -Destination "dist\Radium.exe" -Force
+(Get-FileHash "build\Release\radium.exe" -Algorithm SHA256).Hash
+(Get-FileHash "dist\Radium.exe" -Algorithm SHA256).Hash
+```
+
+Verify both SHA-256 hashes match before telling the user to relaunch `dist\Radium.exe`. (If `cmake` is not on `PATH`, use `C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe`.)
+
 When changing browser extension code:
 
 ```powershell

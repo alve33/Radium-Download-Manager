@@ -31,7 +31,6 @@ public:
         oss << "  \"browser_capture_enabled\": " << (s.browser_capture_enabled ? "true" : "false") << ",\n";
         oss << "  \"close_to_tray\": " << (s.close_to_tray ? "true" : "false") << ",\n";
         oss << "  \"start_minimized\": " << (s.start_minimized ? "true" : "false") << ",\n";
-        oss << "  \"sound_cues_enabled\": " << (s.sound_cues_enabled ? "true" : "false") << ",\n";
         oss << "  \"av_strict_mode\": " << (s.av_strict_mode ? "true" : "false") << ",\n";
         oss << "  \"max_auto_retries\": " << s.max_auto_retries << "\n";
         oss << "}\n";
@@ -83,9 +82,6 @@ public:
 
         auto min = ParseBoolField(json_str, "start_minimized");
         if (min.has_value()) s.start_minimized = *min;
-
-        auto sound = ParseBoolField(json_str, "sound_cues_enabled");
-        if (sound.has_value()) s.sound_cues_enabled = *sound;
 
         auto av = ParseBoolField(json_str, "av_strict_mode");
         if (av.has_value()) s.av_strict_mode = *av;
