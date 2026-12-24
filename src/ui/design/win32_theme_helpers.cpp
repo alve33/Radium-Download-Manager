@@ -151,13 +151,17 @@ void ApplyNativeEditTheme(HWND hwnd, bool use_dark) {
 }
 
 void SetWindowRightToLeft(HWND hwnd, bool right_to_left) {
-    SetProcessDefaultLayout(right_to_left ? LAYOUT_RTL : 0);
+    // Never apply process-wide LAYOUT_RTL or WS_EX_LAYOUTRTL on custom-painted
+    // windows: that horizontally mirrors the offscreen GDI backbuffer (flipping
+    // glyphs, icons, and filenames) and desynchronizes mouse hit-testing.
+    SetProcessDefaultLayout(0);
     if (!hwnd || !IsWindow(hwnd)) return;
     LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    const LONG_PTR rtl_flags = static_cast<LONG_PTR>(WS_EX_LAYOUTRTL) |
-                               static_cast<LONG_PTR>(WS_EX_RTLREADING) |
-                               static_cast<LONG_PTR>(WS_EX_RIGHT);
-    const LONG_PTR new_style = right_to_left ? (ex_style | rtl_flags) : (ex_style & ~rtl_flags);
+    const LONG_PTR cleared_flags = static_cast<LONG_PTR>(WS_EX_LAYOUTRTL) |
+                                   static_cast<LONG_PTR>(WS_EX_RIGHT);
+    const LONG_PTR rtl_reading = static_cast<LONG_PTR>(WS_EX_RTLREADING);
+    LONG_PTR new_style = ex_style & ~cleared_flags;
+    new_style = right_to_left ? (new_style | rtl_reading) : (new_style & ~rtl_reading);
     if (new_style != ex_style) {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,

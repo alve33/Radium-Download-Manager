@@ -904,7 +904,7 @@ void PaintToolbarControlsRegion(const PaintFrameContext& pf) {
                            filter_rc.right - DesignSystem::ScaleForDpi(18, m.dpi), filter_rc.bottom};
         SetTextColor(hdc, pal.text_primary.ToWin32ColorRef());
         std::wstring wcat = (view.GetSelectedCategory() == SidebarCategory::kAllDownloads)
-            ? (filt_compact ? L"All" : Utf8ToW(GetLocalizationManager().Translate("All Files")))
+            ? (filt_compact ? Utf8ToW(GetLocalizationManager().Translate("All")) : Utf8ToW(GetLocalizationManager().Translate("All Files")))
             : Utf8ToW(view.CategoryToLabel(view.GetSelectedCategory()));
         DrawTextW(hdc, wcat.c_str(), -1, &filter_txt_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         DrawCaretGlyphGdi(hdc, filter_rc.right - DesignSystem::ScaleForDpi(12, m.dpi),

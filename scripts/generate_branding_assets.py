@@ -76,7 +76,7 @@ def _cached_master(small=False, plated=True):
 
 def render_logo(size, small=None):
     if small is None:
-        small = size <= 24
+        small = False
     return _cached_master(small=small).resize(
         (size, size), Image.Resampling.LANCZOS)
 

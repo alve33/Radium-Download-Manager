@@ -671,6 +671,18 @@ std::vector<SettingItemView> DesktopView::BuildAllSettingItems() const {
     add_item("theme", SettingsCategory::kGeneral, "Interface & Accessibility",
         "Appearance", "Choose System to follow Windows automatically, or select Light or Dark.",
         SettingControlType::kDropdown, theme_label, "System", false, s.theme != saved.theme);
+    std::string lang_label = "System default";
+    if (s.language != "system") {
+        for (const auto& opt : LocalizationManager::Languages()) {
+            if (opt.locale == s.language) {
+                lang_label = opt.native_name;
+                break;
+            }
+        }
+    }
+    add_item("language", SettingsCategory::kGeneral, "Interface & Accessibility",
+        "Language", "Choose the display language for Radium Download Manager.",
+        SettingControlType::kDropdown, lang_label, "System default", false, s.language != saved.language);
     };
 
     // 2. Downloads & Queue

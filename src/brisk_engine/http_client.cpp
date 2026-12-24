@@ -1285,17 +1285,10 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
         DWORD read_buf_size = 524288; // 512 KiB socket read buffer
         WinHttpSetOption(hRequest, WINHTTP_OPTION_READ_BUFFER_SIZE, &read_buf_size, sizeof(read_buf_size));
 #if defined(WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL)
-        if (range_start.has_value()) {
-            // Force HTTP/1.1 per-connection TCP sockets for ranged segment workers
-            // so multiple workers do not multiplex onto a single HTTP/2 connection.
-            DWORD http_proto = 0;
-            WinHttpSetOption(hRequest, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http_proto, sizeof(http_proto));
-        } else {
-#if defined(WINHTTP_PROTOCOL_FLAG_HTTP2)
-            DWORD http_proto = WINHTTP_PROTOCOL_FLAG_HTTP2;
-            WinHttpSetOption(hRequest, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http_proto, sizeof(http_proto));
-#endif
-        }
+        // Use HTTP/1.1 for both ranged and non-ranged requests to avoid HTTP/2
+        // multiplexing stalls/timeouts on Cloudflare-fronted media CDNs.
+        DWORD http_proto = 0;
+        WinHttpSetOption(hRequest, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http_proto, sizeof(http_proto));
 #endif
 
         if (net_opts.enable_integrated_auth && !origin_changed) {
@@ -2306,8 +2299,7 @@ Result<HttpResponseMeta> HttpClient::PerformImpersonatedGet(
         curl_easy_setopt(curl, CURLOPT_URL, current_url.c_str());
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION,
-                         range_start.has_value() ? CURL_HTTP_VERSION_1_1 : CURL_HTTP_VERSION_2TLS);
+        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
         curl_easy_setopt(curl, CURLOPT_PIPEWAIT, 1L);
         curl_easy_setopt(curl, CURLOPT_SSL_ENABLE_ALPN, 1L);
         curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
