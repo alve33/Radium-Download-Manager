@@ -323,7 +323,7 @@ int main(int argc, char* argv[]) {
         if (!argv[i]) continue;
         std::string arg(argv[i]);
         if (arg == "--version") {
-            std::printf("radium-nmh 2.2.1\n");
+            std::printf("radium-nmh 2.2.2\n");
             return 0;
         }
         if (arg == "--safari") {

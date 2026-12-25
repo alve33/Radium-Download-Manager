@@ -210,6 +210,79 @@ bool HttpClient::CheckHostResolvesToPrivate(const std::string& host) {
     return is_private;
 }
 
+static bool IsHostDnsSinkholed(const std::string& host) {
+#ifdef _WIN32
+    static std::once_flag s_wsa_once;
+    std::call_once(s_wsa_once, []() {
+        WSADATA wsa{};
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+    });
+#endif
+    std::string h = ToLower(host);
+    if (h.empty() || h == "localhost" || h == "127.0.0.1" || h == "::1") return false;
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = nullptr;
+    if (getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 || !res) {
+        return false;
+    }
+    bool saw_any = false;
+    bool all_unspecified = true;
+    for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
+        saw_any = true;
+        if (p->ai_family == AF_INET) {
+            auto* sin = reinterpret_cast<struct sockaddr_in*>(p->ai_addr);
+            if (sin->sin_addr.s_addr != 0) {
+                all_unspecified = false;
+                break;
+            }
+        } else if (p->ai_family == AF_INET6) {
+            auto* sin6 = reinterpret_cast<struct sockaddr_in6*>(p->ai_addr);
+            const uint8_t* b = reinterpret_cast<const uint8_t*>(&sin6->sin6_addr);
+            bool zero = true;
+            for (int i = 0; i < 16; ++i) {
+                if (b[i] != 0) { zero = false; break; }
+            }
+            if (!zero) {
+                all_unspecified = false;
+                break;
+            }
+        } else {
+            all_unspecified = false;
+            break;
+        }
+    }
+    freeaddrinfo(res);
+    return saw_any && all_unspecified;
+}
+
+static std::string DohJsonEndpointFor(const std::string& doh_url) {
+    if (doh_url == "https://dns.google/dns-query") {
+        return "https://dns.google/resolve";
+    }
+    return doh_url;
+}
+
+static bool IsDohResolverHost(const std::string& host) {
+    const std::string h = ToLower(host);
+    return h == "cloudflare-dns.com" || h == "dns.google" || h == "dns.quad9.net";
+}
+
+static std::mutex s_auto_doh_cache_mu;
+static std::unordered_map<std::string, std::string> s_auto_doh_host_cache;
+
+static std::string LookupAutoDohHost(const std::string& host) {
+    std::lock_guard<std::mutex> lk(s_auto_doh_cache_mu);
+    auto it = s_auto_doh_host_cache.find(ToLower(host));
+    return (it != s_auto_doh_host_cache.end()) ? it->second : std::string{};
+}
+
+static void StoreAutoDohHost(const std::string& host, const std::string& doh_url) {
+    std::lock_guard<std::mutex> lk(s_auto_doh_cache_mu);
+    s_auto_doh_host_cache[ToLower(host)] = doh_url;
+}
+
 namespace {
 
 bool IsLoopbackHost(std::string_view host) {
@@ -833,7 +906,7 @@ std::string ResolvePacProxyForUrl(HINTERNET hExistingSession, const std::string&
     HINTERNET hSess = hExistingSession;
     bool owns_session = false;
     if (!hSess) {
-        hSess = WinHttpOpen(L"Radium/2.2.1", WINHTTP_ACCESS_TYPE_NO_PROXY,
+        hSess = WinHttpOpen(L"Radium/2.2.2", WINHTTP_ACCESS_TYPE_NO_PROXY,
                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         owns_session = (hSess != nullptr);
     }
@@ -966,7 +1039,67 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
                 std::chrono::steady_clock::now() - dns_check_start).count();
             net_opts.on_timing("Public-host safety DNS check", dns_check_ms);
         }
+        auto try_auto_doh = [&](const ParsedUrl& target_pu) -> std::optional<Result<HttpResponseMeta>> {
+#ifdef RADIUM_HAS_LIBCURL
+            if (!net_opts.doh_url.empty() || allow_loopback_redirect ||
+                target_pu.is_loopback_or_private || IsDohResolverHost(target_pu.host)) {
+                return std::nullopt;
+            }
+            const std::string cached_ep = LookupAutoDohHost(target_pu.host);
+            std::vector<std::string> endpoints;
+            if (!cached_ep.empty()) endpoints.push_back(cached_ep);
+            for (const char* ep : {"https://dns.google/dns-query", "https://cloudflare-dns.com/dns-query"}) {
+                if (cached_ep != ep) endpoints.emplace_back(ep);
+            }
+            std::string profile = "chrome";
+            if (auto preset = SiteHandlers::MatchIdentityPreset(target_pu.host, net_opts.identity_presets)) {
+                profile = preset->profile;
+            }
+            auto imp_headers = SiteHandlers::BuildBrowserImpersonationHeaders(profile, current_headers);
+            Result<HttpResponseMeta> last_err = Result<HttpResponseMeta>::Err("ERR_NET_DNS", "DoH fallback failed", true);
+            for (const auto& ep : endpoints) {
+                HttpNetworkOptions doh_opts = net_opts;
+                doh_opts.doh_url = ep;
+                auto doh_res = PerformImpersonatedGet(
+                    current_url, imp_headers, profile,
+                    range_start, range_end, timeout_ms, allow_loopback_redirect,
+                    cancel_flag, on_headers, on_chunk, doh_opts);
+                if (doh_res.ok()) {
+                    StoreAutoDohHost(target_pu.host, ep);
+                    return doh_res;
+                }
+                if (doh_res.error && doh_res.error->code == "ERR_CANCELED") {
+                    return doh_res;
+                }
+                if (doh_res.error && doh_res.error->code != "ERR_NET_UNSAFE_HOST" &&
+                    doh_res.error->code != "ERR_NET_DNS_FAILED" &&
+                    doh_res.error->code != "ERR_NET_TIMEOUT" &&
+                    doh_res.error->code != "ERR_NET_CONNECTION_RESET") {
+                    return doh_res;
+                }
+                last_err = std::move(doh_res);
+            }
+            return last_err;
+#else
+            (void)target_pu;
+            return std::nullopt;
+#endif
+        };
+
+        if (!allow_loopback_redirect && !pu.is_loopback_or_private &&
+            net_opts.doh_url.empty() && !IsDohResolverHost(pu.host) &&
+            !LookupAutoDohHost(pu.host).empty()) {
+            if (auto doh_res = try_auto_doh(pu)) {
+                return std::move(*doh_res);
+            }
+        }
         if (!allow_loopback_redirect && host_is_private) {
+            if (net_opts.doh_url.empty() && !pu.is_loopback_or_private &&
+                !IsDohResolverHost(pu.host) && IsHostDnsSinkholed(pu.host)) {
+                if (auto doh_res = try_auto_doh(pu)) {
+                    return std::move(*doh_res);
+                }
+            }
             return Result<HttpResponseMeta>::Err(
                 "ERR_NET_UNSAFE_HOST",
                 "Blocked fetch to loopback/private/internal address: " + current_url);
@@ -1378,12 +1511,24 @@ Result<HttpResponseMeta> HttpClient::PerformGet(
                 if (wres.error->code == "ERR_CANCELED") return Result<HttpResponseMeta>::Err("ERR_CANCELED", "Transfer canceled");
                 DWORD e = async_ctx->async_error.load();
                 cleanup_winhttp();
-                return e ? map_winhttp_err(e) : Result<HttpResponseMeta>::Err(wres.error->code, wres.error->message, true, true);
+                auto err_res = e ? map_winhttp_err(e) : Result<HttpResponseMeta>::Err(wres.error->code, wres.error->message, true, true);
+                if (err_res.error && err_res.error->code == "ERR_NET_DNS") {
+                    if (auto doh_res = try_auto_doh(pu)) {
+                        return std::move(*doh_res);
+                    }
+                }
+                return err_res;
             }
         } else {
             DWORD e = GetLastError();
             cleanup_winhttp();
-            return map_winhttp_err(e);
+            auto err_res = map_winhttp_err(e);
+            if (err_res.error && err_res.error->code == "ERR_NET_DNS") {
+                if (auto doh_res = try_auto_doh(pu)) {
+                    return std::move(*doh_res);
+                }
+            }
+            return err_res;
         }
         if (net_opts.on_timing) {
             net_opts.on_timing("WinHTTP send/connect/TLS", std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2247,8 +2392,29 @@ Result<HttpResponseMeta> HttpClient::PerformImpersonatedGet(
         }
         ParsedUrl pu = *parsed_res.value;
         bool host_is_private = pu.is_loopback_or_private;
+        std::vector<std::string> doh_resolved_ips;
         if (!host_is_private) {
             host_is_private = HttpClient::CheckHostResolvesToPrivate(pu.host);
+        }
+        if (!allow_loopback_redirect && host_is_private &&
+            !net_opts.doh_url.empty() && !pu.is_loopback_or_private &&
+            IsHostDnsSinkholed(pu.host)) {
+            auto json_doh = DohJsonEndpointFor(net_opts.doh_url);
+            auto doh_res = HttpClient::ResolveHostViaDoH(pu.host, json_doh, std::clamp(timeout_ms, 3000, 8000));
+            if (doh_res.ok()) {
+                for (const auto& ip : *doh_res.value) {
+                    std::string probe_url = (ip.find(':') != std::string::npos)
+                        ? ("http://[" + ip + "]/")
+                        : ("http://" + ip + "/");
+                    auto ip_pu = ParseUrl(probe_url);
+                    if (ip_pu.ok() && !ip_pu.value->is_loopback_or_private) {
+                        doh_resolved_ips.push_back(ip);
+                    }
+                }
+            }
+            if (!doh_resolved_ips.empty()) {
+                host_is_private = false;
+            }
         }
         if (!allow_loopback_redirect && host_is_private) {
             return Result<HttpResponseMeta>::Err(
@@ -2323,8 +2489,22 @@ Result<HttpResponseMeta> HttpClient::PerformImpersonatedGet(
         if (!net_opts.bind_interface_ip.empty() && !pu.is_loopback_or_private) {
             curl_easy_setopt(curl, CURLOPT_INTERFACE, net_opts.bind_interface_ip.c_str());
         }
-        if (!net_opts.doh_url.empty()) {
+        struct curl_slist* resolve_list = nullptr;
+        if (!doh_resolved_ips.empty()) {
+            std::string entry = pu.host + ":" + std::to_string(pu.port) + ":";
+            bool first_ip = true;
+            for (const auto& ip : doh_resolved_ips) {
+                if (!first_ip) entry.push_back(',');
+                entry += ip;
+                first_ip = false;
+            }
+            resolve_list = curl_slist_append(resolve_list, entry.c_str());
+            curl_easy_setopt(curl, CURLOPT_RESOLVE, resolve_list);
+            curl_easy_setopt(curl, CURLOPT_DOH_URL, nullptr);
+        } else if (!net_opts.doh_url.empty()) {
             curl_easy_setopt(curl, CURLOPT_DOH_URL, net_opts.doh_url.c_str());
+        } else {
+            curl_easy_setopt(curl, CURLOPT_DOH_URL, nullptr);
         }
         std::string pac_resolved_proxy;
         if (net_opts.proxy_mode == "manual" && !net_opts.proxy_server.empty()) {
@@ -2390,6 +2570,9 @@ Result<HttpResponseMeta> HttpClient::PerformImpersonatedGet(
         curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &cancel_flag);
 
         CURLcode res = curl_easy_perform(curl);
+        curl_easy_setopt(curl, CURLOPT_RESOLVE, nullptr);
+        curl_easy_setopt(curl, CURLOPT_DOH_URL, nullptr);
+        if (resolve_list) curl_slist_free_all(resolve_list);
         if (hdr_list) curl_slist_free_all(hdr_list);
         ImpersonationPool::Instance().Release(curl);
 
@@ -2511,7 +2694,7 @@ Result<std::vector<std::string>> HttpClient::ResolveHostViaDoH(
     std::vector<std::string> merged;
     uint32_t min_ttl = 300;
     std::atomic<bool> cancel_flag{false};
-    for (const char* qtype : {"AAAA", "A"}) {
+    for (const char* qtype : {"A", "AAAA"}) {
         std::string query_url = doh::BuildDohQueryUrl(doh_url, host, qtype);
         std::string body;
         std::map<std::string, std::string> hdrs{{"Accept", "application/dns-json"}};

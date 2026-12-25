@@ -24,7 +24,7 @@
 
 <p align="center" dir="ltr">
   <a href="https://github.com/alve33/Radium-Download-Manager/releases/latest"><img alt="أحدث إصدار" src="https://img.shields.io/github/v/release/alve33/Radium-Download-Manager?style=flat-square"></a>
-  <a href="https://github.com/alve33/Radium-Download-Manager/releases/latest"><img alt="تنزيل لنظام Windows" src="https://img.shields.io/badge/Download-Windows%20x64%20(v2.2.1)-0078D4?style=flat-square&logo=windows11"></a>
+  <a href="https://github.com/alve33/Radium-Download-Manager/releases/latest"><img alt="تنزيل لنظام Windows" src="https://img.shields.io/badge/Download-Windows%20x64%20(v2.2.2)-0078D4?style=flat-square&logo=windows11"></a>
   <img alt="اللغة: C++20" src="https://img.shields.io/badge/Language-ISO%20C%2B%2B20-00599C?style=flat-square&logo=c%2B%2B">
   <img alt="الواجهة: Win32 أصلية" src="https://img.shields.io/badge/UI-Native%20Win32-22c55e?style=flat-square">
   <img alt="الإضافة: Manifest V3" src="https://img.shields.io/badge/Extension-Manifest%20V3-eab308?style=flat-square&logo=googlechrome">
@@ -105,11 +105,11 @@ Radium مدير تنزيلات خفيف وفائق السرعة لنظامي Win
 <a id="downloads--installation"></a>
 ## التنزيل والتثبيت
 
-أحدث إصدار منشور هو **[v2.2.1](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.1)**.
+أحدث إصدار منشور هو **[v2.2.2](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.2)**.
 
 <p align="center">
-  <a href="https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-Setup-x64-2.2.1.exe">
-    <img alt="تنزيل لنظام Windows 10/11 (x64)" src="https://img.shields.io/badge/Download%20for%20Windows%2010%2F11%20(x64)-v2.2.1%20Standard%20Installer-0078D4?style=for-the-badge&logo=windows11&logoColor=white" height="46">
+  <a href="https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-Setup-x64-2.2.2.exe">
+    <img alt="تنزيل لنظام Windows 10/11 (x64)" src="https://img.shields.io/badge/Download%20for%20Windows%2010%2F11%20(x64)-v2.2.2%20Standard%20Installer-0078D4?style=for-the-badge&logo=windows11&logoColor=white" height="46">
   </a>
 </p>
 
@@ -122,15 +122,15 @@ Radium مدير تنزيلات خفيف وفائق السرعة لنظامي Win
 
 | الحزمة | المعمارية | الصيغة | الوصف |
 | :--- | :---: | :---: | :--- |
-| **Radium Portable Full** | x64 | [أرشيف ZIP](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-v2.2.1-Windows-x64-Full.zip) | حزمة محمولة تتضمن أداتي البث N_m3u8DL-RE وFFmpeg |
-| **Radium Portable Core** | x64 | [أرشيف ZIP](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-v2.2.1-Windows-x64-Core.zip) | الحزمة الأساسية؛ يلزم توفير أدوات البث بشكل منفصل |
-| **Radium Core Installer** | x64 | [مُثبِّت (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-Setup-x64-Core-2.2.1.exe) | مُثبِّت خفيف دون ملفات البث المدمجة |
-| **Radium Installer (ARM64)** | ARM64 | [مُثبِّت (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-Setup-ARM64-2.2.1.exe) | مُثبِّت أصلي لنظام Windows 10 / 11 على معمارية ARM |
-| **Radium Portable Full (ARM64)** | ARM64 | [أرشيف ZIP](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-v2.2.1-Windows-ARM64-Full.zip) | حزمة محمولة تتضمن أدوات البث لمعمارية ARM64 |
-| **Radium MSIX (x64 / ARM64 / Bundle)** | x64 / ARM64 | [MSIX (.msix / .msixbundle)](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.1) | حزم MSIX غير موقّعة جاهزة للمتجر (تتطلب شهادة موثوقة أو المتجر) |
-| **Browser Extension (Manual ZIP)** | متعددة المتصفحات | [radium-extension.zip](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/radium-extension.zip) | إضافة Manifest V3 مستقلة لـ Chrome وBrave وEdge وFirefox |
+| **Radium Portable Full** | x64 | [أرشيف ZIP](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-v2.2.2-Windows-x64-Full.zip) | حزمة محمولة تتضمن أداتي البث N_m3u8DL-RE وFFmpeg |
+| **Radium Portable Core** | x64 | [أرشيف ZIP](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-v2.2.2-Windows-x64-Core.zip) | الحزمة الأساسية؛ يلزم توفير أدوات البث بشكل منفصل |
+| **Radium Core Installer** | x64 | [مُثبِّت (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-Setup-x64-Core-2.2.2.exe) | مُثبِّت خفيف دون ملفات البث المدمجة |
+| **Radium Installer (ARM64)** | ARM64 | [مُثبِّت (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-Setup-ARM64-2.2.2.exe) | مُثبِّت أصلي لنظام Windows 10 / 11 على معمارية ARM |
+| **Radium Portable Full (ARM64)** | ARM64 | [أرشيف ZIP](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-v2.2.2-Windows-ARM64-Full.zip) | حزمة محمولة تتضمن أدوات البث لمعمارية ARM64 |
+| **Radium MSIX (x64 / ARM64 / Bundle)** | x64 / ARM64 | [MSIX (.msix / .msixbundle)](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.2) | حزم MSIX غير موقّعة جاهزة للمتجر (تتطلب شهادة موثوقة أو المتجر) |
+| **Browser Extension (Manual ZIP)** | متعددة المتصفحات | [radium-extension.zip](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/radium-extension.zip) | إضافة Manifest V3 مستقلة لـ Chrome وBrave وEdge وFirefox |
 
-تتوفر قيم التحقق التشفيرية لجميع الملفات التنفيذية المنشورة في [SHA256SUMS.txt](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/SHA256SUMS.txt).
+تتوفر قيم التحقق التشفيرية لجميع الملفات التنفيذية المنشورة في [SHA256SUMS.txt](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/SHA256SUMS.txt).
 
 </details>
 

@@ -1,7 +1,7 @@
 # Radium Download Manager — Repository Truth Audit
 
 **Audit Date:** 2026-12-21  
-**Repository:** `alve33/Radium-Download-Manager` (`main`, latest tag `v2.2.1`)  
+**Repository:** `alve33/Radium-Download-Manager` (`main`, latest tag `v2.2.2`)  
 **Generated From:** Actual working-tree state (`git ls-files`, `CMakeLists.txt`, `CMakePresets.json`, `.github/workflows/`, `src/`, `tests/`, `benchmarks/RESULTS.md`, and `gh repo view`).
 
 > **Scope Rule:** This document records what exists and is provably wired in the repository today. It does not rely on README marketing claims alone.
@@ -41,7 +41,7 @@ Every top-level file and directory in the repository root is classified below.
 | `.editorconfig` | file | yes | build tooling | Formatting conventions |
 | `.gitattributes` | file | yes | build tooling | Line-ending rules |
 | `.gitignore` | file | yes | build tooling | Ignore rules |
-| `.gitlab-ci.yml` | file | yes | legacy | Stale mirror CI (`RADIUM_AUTHORITATIVE_VERSION: "2.0.0"` vs `VERSION` `2.2.1`) |
+| `.gitlab-ci.yml` | file | yes | legacy | Stale mirror CI (`RADIUM_AUTHORITATIVE_VERSION: "2.0.0"` vs `VERSION` `2.2.2`) |
 | `.gitmodules` | file | yes | build tooling | 3 submodules (`brisk`, `cat-catch`, `N_m3u8DL-RE`) |
 | `AGENTS.md` | file | yes | documentation | AI coding agent rules (added in Phase 0; referenced by `CONTRIBUTING.md` & `README.md`) |
 | `CHANGELOG.md` | file | yes | documentation | Release history |
@@ -59,7 +59,7 @@ Every top-level file and directory in the repository root is classified below.
 | `SECURITY.md` | file | yes | documentation | Security reporting policy |
 | `THIRD_PARTY_NOTICES.md` | file | yes | documentation | Third-party component license disclosures |
 | `vcpkg.json` | file | yes | build tooling | Manifest dependencies: `libtorrent`, `curl[http2,ssl]` |
-| `VERSION` | file | yes | build tooling | Authoritative version string (`2.2.1`) |
+| `VERSION` | file | yes | build tooling | Authoritative version string (`2.2.2`) |
 
 ---
 

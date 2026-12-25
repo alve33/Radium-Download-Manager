@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "radium-download-manager",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "builtin-baseline": "128b6e2fda15c95abecae4d5185bdb97510e2903",
   "dependencies": [
     "libtorrent",

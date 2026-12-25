@@ -73,7 +73,7 @@ def main():
     print("             RADIUM DOWNLOAD MANAGER BENCHMARK SUMMARY  ")
     print("========================================================")
     print(f"Platform:               {metrics.get('host_platform', platform.system())}")
-    print(f"Product:                {metrics.get('product_name', 'Radium Download Manager')} v{metrics.get('version', '2.2.1')}")
+    print(f"Product:                {metrics.get('product_name', 'Radium Download Manager')} v{metrics.get('version', '2.2.2')}")
     print(f"Combined Core Binaries: {metrics.get('combined_core_binaries_kb', 'N/A')} KB (Budget: <= 3072 KB)")
     print(f"Cold Startup Latency:   {metrics.get('cold_startup_list_median_ms', 'N/A')} ms (Budget: <= 150 ms)")
     print(f"Idle Daemon RSS:        {metrics.get('idle_daemon_rss_mb', 'N/A')} MB (Budget: <= 25 MB)")

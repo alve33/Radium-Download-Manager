@@ -22,7 +22,7 @@
 
 <p align="center">
   <a href="https://github.com/alve33/Radium-Download-Manager/releases/latest"><img alt="最新リリース" src="https://img.shields.io/github/v/release/alve33/Radium-Download-Manager?style=flat-square"></a>
-  <a href="https://github.com/alve33/Radium-Download-Manager/releases/latest"><img alt="Windows 向けダウンロード" src="https://img.shields.io/badge/Download-Windows%20x64%20(v2.2.1)-0078D4?style=flat-square&logo=windows11"></a>
+  <a href="https://github.com/alve33/Radium-Download-Manager/releases/latest"><img alt="Windows 向けダウンロード" src="https://img.shields.io/badge/Download-Windows%20x64%20(v2.2.2)-0078D4?style=flat-square&logo=windows11"></a>
   <img alt="言語: C++20" src="https://img.shields.io/badge/Language-ISO%20C%2B%2B20-00599C?style=flat-square&logo=c%2B%2B">
   <img alt="UI: ネイティブ Win32" src="https://img.shields.io/badge/UI-Native%20Win32-22c55e?style=flat-square">
   <img alt="拡張機能: Manifest V3" src="https://img.shields.io/badge/Extension-Manifest%20V3-eab308?style=flat-square&logo=googlechrome">
@@ -103,11 +103,11 @@ Radium は、重くて広告だらけの従来ツールを置き換えるため�
 <a id="downloads--installation"></a>
 ## ダウンロードとインストール
 
-最新の公開リリースは **[v2.2.1](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.1)** です。
+最新の公開リリースは **[v2.2.2](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.2)** です。
 
 <p align="center">
-  <a href="https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-Setup-x64-2.2.1.exe">
-    <img alt="Windows 10/11 (x64) 向けダウンロード" src="https://img.shields.io/badge/Download%20for%20Windows%2010%2F11%20(x64)-v2.2.1%20Standard%20Installer-0078D4?style=for-the-badge&logo=windows11&logoColor=white" height="46">
+  <a href="https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-Setup-x64-2.2.2.exe">
+    <img alt="Windows 10/11 (x64) 向けダウンロード" src="https://img.shields.io/badge/Download%20for%20Windows%2010%2F11%20(x64)-v2.2.2%20Standard%20Installer-0078D4?style=for-the-badge&logo=windows11&logoColor=white" height="46">
   </a>
 </p>
 
@@ -120,15 +120,15 @@ Radium は、重くて広告だらけの従来ツールを置き換えるため�
 
 | パッケージ | アーキテクチャ | 形式 | 説明 |
 | :--- | :---: | :---: | :--- |
-| **Radium Portable Full** | x64 | [ZIP アーカイブ](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-v2.2.1-Windows-x64-Full.zip) | N_m3u8DL-RE および FFmpeg ストリームワーカー同梱のポータブル版 |
-| **Radium Portable Core** | x64 | [ZIP アーカイブ](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-v2.2.1-Windows-x64-Core.zip) | コア構成（ストリームツールは別途用意が必要） |
-| **Radium Core Installer** | x64 | [セットアップ (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-Setup-x64-Core-2.2.1.exe) | ストリーム用バイナリを含まない軽量インストーラー |
-| **Radium Installer (ARM64)** | ARM64 | [セットアップ (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-Setup-ARM64-2.2.1.exe) | Windows 10 / 11 on ARM 向けネイティブインストーラー |
-| **Radium Portable Full (ARM64)** | ARM64 | [ZIP アーカイブ](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-v2.2.1-Windows-ARM64-Full.zip) | ARM64 用ストリームツール同梱のポータブル版 |
-| **Radium MSIX (x64 / ARM64 / Bundle)** | x64 / ARM64 | [MSIX (.msix / .msixbundle)](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.1) | 未署名のストア対応 MSIX パッケージ（信頼済み証明書またはストアが必要） |
-| **Browser Extension (Manual ZIP)** | クロスブラウザ | [radium-extension.zip](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/radium-extension.zip) | Chrome、Brave、Edge、Firefox 向けスタンドアロン Manifest V3 拡張機能 |
+| **Radium Portable Full** | x64 | [ZIP アーカイブ](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-v2.2.2-Windows-x64-Full.zip) | N_m3u8DL-RE および FFmpeg ストリームワーカー同梱のポータブル版 |
+| **Radium Portable Core** | x64 | [ZIP アーカイブ](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-v2.2.2-Windows-x64-Core.zip) | コア構成（ストリームツールは別途用意が必要） |
+| **Radium Core Installer** | x64 | [セットアップ (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-Setup-x64-Core-2.2.2.exe) | ストリーム用バイナリを含まない軽量インストーラー |
+| **Radium Installer (ARM64)** | ARM64 | [セットアップ (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-Setup-ARM64-2.2.2.exe) | Windows 10 / 11 on ARM 向けネイティブインストーラー |
+| **Radium Portable Full (ARM64)** | ARM64 | [ZIP アーカイブ](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-v2.2.2-Windows-ARM64-Full.zip) | ARM64 用ストリームツール同梱のポータブル版 |
+| **Radium MSIX (x64 / ARM64 / Bundle)** | x64 / ARM64 | [MSIX (.msix / .msixbundle)](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.2) | 未署名のストア対応 MSIX パッケージ（信頼済み証明書またはストアが必要） |
+| **Browser Extension (Manual ZIP)** | クロスブラウザ | [radium-extension.zip](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/radium-extension.zip) | Chrome、Brave、Edge、Firefox 向けスタンドアロン Manifest V3 拡張機能 |
 
-公開されているすべてのリリースバイナリの暗号学的チェックサムは [SHA256SUMS.txt](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/SHA256SUMS.txt) で確認できます。
+公開されているすべてのリリースバイナリの暗号学的チェックサムは [SHA256SUMS.txt](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/SHA256SUMS.txt) で確認できます。
 
 </details>
 

@@ -116,7 +116,7 @@ public:
 
     application::FeaturePackDescriptor Descriptor() const override {
         return application::FeaturePackDescriptor{
-            "specialized_url_packs", "2.2.1", 80,
+            "specialized_url_packs", "2.2.2", 80,
             R"({"enableDebrid":true,"enableMirrors":true})",
             "specialized_pack_card"
         };
@@ -164,7 +164,7 @@ public:
     bool IsEnabled() const noexcept override { return m_enabled; }
     application::FeaturePackDescriptor Descriptor() const override {
         return application::FeaturePackDescriptor{
-            "debrid_manager", "2.2.1", 70,
+            "debrid_manager", "2.2.2", 70,
             R"({"providers":["realdebrid","alldebrid","premiumize","torbox","megadebrid"]})",
             "debrid_card"
         };

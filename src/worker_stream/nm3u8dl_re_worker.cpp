@@ -32,6 +32,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -487,32 +488,91 @@ bool FetchBytes(
     }
 
     out_bytes.clear();
-    std::atomic<bool> cancel{false};
-    bool has_cl = false;
-    uint64_t expected_cl = 0;
-    auto res = radium::brisk::HttpClient::PerformGet(
-        url_or_path,
-        headers,
-        std::nullopt,
-        std::nullopt,
-        timeout_ms,
-        allow_loopback,
-        cancel,
-        [&](const radium::brisk::HttpResponseMeta& meta) -> bool {
-            out_resolved_url = meta.final_url;
-            if (out_status) *out_status = meta.status_code;
-            if (out_retry_after_sec) *out_retry_after_sec = meta.retry_after_sec;
-            has_cl = meta.has_content_length;
-            expected_cl = meta.content_length;
-            return true;
-        },
-        [&](const uint8_t* data, size_t len) -> bool {
-            out_bytes.insert(out_bytes.end(), data, data + len);
-            return true;
-        });
-    if (!res.ok()) return false;
-    if (has_cl && out_bytes.size() != expected_cl) return false;
-    return true;
+    std::string cached_doh_url;
+    std::string host_key;
+    if (!allow_loopback && (url_or_path.rfind("http://", 0) == 0 || url_or_path.rfind("https://", 0) == 0)) {
+        if (auto pu = radium::brisk::HttpClient::ParseUrl(url_or_path); pu.ok() && !pu.value->is_loopback_or_private) {
+            host_key = ToLower(pu.value->host);
+        }
+    }
+
+    static std::mutex s_doh_host_mu;
+    static std::unordered_map<std::string, std::string> s_doh_host_cache;
+    if (!host_key.empty()) {
+        std::lock_guard<std::mutex> lk(s_doh_host_mu);
+        auto it = s_doh_host_cache.find(host_key);
+        if (it != s_doh_host_cache.end()) {
+            cached_doh_url = it->second;
+        }
+    }
+
+    auto try_get = [&](const std::string& doh_url, radium::Result<radium::brisk::HttpResponseMeta>& out_res) -> bool {
+        out_bytes.clear();
+        std::atomic<bool> cancel{false};
+        bool has_cl = false;
+        uint64_t expected_cl = 0;
+        radium::brisk::HttpNetworkOptions net_opts;
+        net_opts.doh_url = doh_url;
+        out_res = radium::brisk::HttpClient::PerformGet(
+            url_or_path,
+            headers,
+            std::nullopt,
+            std::nullopt,
+            timeout_ms,
+            allow_loopback,
+            cancel,
+            [&](const radium::brisk::HttpResponseMeta& meta) -> bool {
+                out_resolved_url = meta.final_url;
+                if (out_status) *out_status = meta.status_code;
+                if (out_retry_after_sec) *out_retry_after_sec = meta.retry_after_sec;
+                has_cl = meta.has_content_length;
+                expected_cl = meta.content_length;
+                return true;
+            },
+            [&](const uint8_t* data, size_t len) -> bool {
+                out_bytes.insert(out_bytes.end(), data, data + len);
+                return true;
+            },
+            net_opts);
+        if (!out_res.ok()) return false;
+        if (has_cl && out_bytes.size() != expected_cl) return false;
+        return true;
+    };
+
+    radium::Result<radium::brisk::HttpResponseMeta> res = radium::Result<radium::brisk::HttpResponseMeta>::Err("ERR_INIT", "");
+    if (try_get(cached_doh_url, res)) {
+        return true;
+    }
+
+    const std::string err_code = res.error ? res.error->code : "";
+    const bool doh_eligible = !host_key.empty() &&
+        (err_code == "ERR_NET_UNSAFE_HOST" ||
+         err_code == "ERR_NET_DNS" ||
+         err_code == "ERR_NET_DNS_FAILED" ||
+         err_code == "ERR_NET_CONNECT" ||
+         err_code == "ERR_NET_CONNECTION_RESET" ||
+         err_code == "ERR_NET_TIMEOUT");
+    if (doh_eligible) {
+        static constexpr const char* kFallbackDohEndpoints[] = {
+            "https://cloudflare-dns.com/dns-query",
+            "https://dns.google/dns-query"
+        };
+        for (const char* ep : kFallbackDohEndpoints) {
+            if (cached_doh_url == ep) continue;
+            if (try_get(ep, res)) {
+                std::lock_guard<std::mutex> lk(s_doh_host_mu);
+                s_doh_host_cache[host_key] = ep;
+                return true;
+            }
+        }
+    }
+
+    if (res.error && !res.error->message.empty()) {
+        static std::mutex s_cerr_mu;
+        std::lock_guard<std::mutex> lk(s_cerr_mu);
+        std::cerr << "WARN: Fetch failed [" << res.error->code << "] " << res.error->message << "\n";
+    }
+    return false;
 }
 
 bool FetchBytesWithRetry(
@@ -1328,6 +1388,7 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
                 if (!l.empty()) lines.push_back(l);
             }
             uint32_t vid_idx = 0, aud_idx = 0, sub_idx = 0;
+            uint32_t variant_attempts = 0;
             for (size_t i = 0; i < lines.size(); ++i) {
                 const std::string& ln = lines[i];
                 if (ln.rfind("#EXT-X-KEY:", 0) == 0 || ln.rfind("#EXT-X-SESSION-KEY:", 0) == 0) {
@@ -1372,6 +1433,7 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
                 } else if (ln.rfind("#EXT-X-STREAM-INF:", 0) == 0) {
                     auto attrs = ParseM3u8Attributes(ln.substr(18));
                     if (i + 1 < lines.size() && lines[i + 1].front() != '#') {
+                        ++variant_attempts;
                         std::string var_url = ResolveUrl(base_url, lines[i + 1]);
                         std::vector<uint8_t> var_bytes;
                         std::string var_res_url;
@@ -1396,6 +1458,10 @@ bool ExtractManifestInfo(const WorkerOptions& opts, ManifestMeta& meta) {
                         meta.tracks.push_back(std::move(tr));
                     }
                 }
+            }
+            if (variant_attempts > 0 && meta.tracks.empty()) {
+                std::cerr << "ERROR: Failed to fetch any HLS variant playlist (" << variant_attempts << " attempted)\n";
+                return false;
             }
         } else {
             TrackItem tr;

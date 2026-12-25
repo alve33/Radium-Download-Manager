@@ -64,11 +64,11 @@ jobs:
             if ($rawRef -match '^v?(\d+\.\d+\.\d+.*)$') {
               $ver = $Matches[1]
             } else {
-              throw "Invalid version tag format: '$rawRef'. Expected semantic version like 'v2.2.1' or '2.2.1'."
+              throw "Invalid version tag format: '$rawRef'. Expected semantic version like 'v2.2.2' or '2.2.2'."
             }
           } else {
             $versionFile = "VERSION"
-            $ver = "2.2.1"
+            $ver = "2.2.2"
             if (Test-Path $versionFile) {
               $ver = (Get-Content $versionFile -Raw).Trim()
             } elseif (Test-Path "CMakeLists.txt") {
@@ -462,7 +462,7 @@ jobs:
             }
           } else {
             $versionFile = "VERSION"
-            $ver = "2.2.1"
+            $ver = "2.2.2"
             if (Test-Path $versionFile) {
               $ver = (Get-Content $versionFile -Raw).Trim()
             } elseif (Test-Path "CMakeLists.txt") {
@@ -486,15 +486,19 @@ jobs:
               ''
           )
           $configured = $false
+          $vcpkgArgs = @()
+          if ($env:VCPKG_ROOT -and (Test-Path "$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake")) {
+              $vcpkgArgs = @("-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake")
+          }
           foreach ($gen in $generators) {
               Write-Host "Trying CMake generator: '$gen' for ARM64..."
               if (Test-Path "build") { Remove-Item -Recurse -Force "build" }
               if ($gen -eq '') {
-                  cmake -B build -A ARM64 -DCMAKE_BUILD_TYPE=Release
+                  cmake -B build -A ARM64 -DCMAKE_BUILD_TYPE=Release @vcpkgArgs
               } elseif ($gen -eq 'Ninja') {
-                  cmake -B build -G "Ninja" -DCMAKE_BUILD_TYPE=Release
+                  cmake -B build -G "Ninja" -DCMAKE_BUILD_TYPE=Release @vcpkgArgs
               } else {
-                  cmake -B build -G "$gen" -A ARM64 -DCMAKE_BUILD_TYPE=Release
+                  cmake -B build -G "$gen" -A ARM64 -DCMAKE_BUILD_TYPE=Release @vcpkgArgs
               }
               if ($LASTEXITCODE -eq 0) {
                   $configured = $true

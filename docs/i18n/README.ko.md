@@ -22,7 +22,7 @@
 
 <p align="center">
   <a href="https://github.com/alve33/Radium-Download-Manager/releases/latest"><img alt="최신 릴리스" src="https://img.shields.io/github/v/release/alve33/Radium-Download-Manager?style=flat-square"></a>
-  <a href="https://github.com/alve33/Radium-Download-Manager/releases/latest"><img alt="Windows용 다운로드" src="https://img.shields.io/badge/Download-Windows%20x64%20(v2.2.1)-0078D4?style=flat-square&logo=windows11"></a>
+  <a href="https://github.com/alve33/Radium-Download-Manager/releases/latest"><img alt="Windows용 다운로드" src="https://img.shields.io/badge/Download-Windows%20x64%20(v2.2.2)-0078D4?style=flat-square&logo=windows11"></a>
   <img alt="언어: C++20" src="https://img.shields.io/badge/Language-ISO%20C%2B%2B20-00599C?style=flat-square&logo=c%2B%2B">
   <img alt="UI: 네이티브 Win32" src="https://img.shields.io/badge/UI-Native%20Win32-22c55e?style=flat-square">
   <img alt="확장 프로그램: Manifest V3" src="https://img.shields.io/badge/Extension-Manifest%20V3-eab308?style=flat-square&logo=googlechrome">
@@ -103,11 +103,11 @@ Radium은 무겁고 광고가 가득한 기존 프로그램을 대체하기 위�
 <a id="downloads--installation"></a>
 ## 다운로드 및 설치
 
-최신 공식 릴리스는 **[v2.2.1](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.1)**입니다.
+최신 공식 릴리스는 **[v2.2.2](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.2)**입니다.
 
 <p align="center">
-  <a href="https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-Setup-x64-2.2.1.exe">
-    <img alt="Windows 10/11 (x64)용 다운로드" src="https://img.shields.io/badge/Download%20for%20Windows%2010%2F11%20(x64)-v2.2.1%20Standard%20Installer-0078D4?style=for-the-badge&logo=windows11&logoColor=white" height="46">
+  <a href="https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-Setup-x64-2.2.2.exe">
+    <img alt="Windows 10/11 (x64)용 다운로드" src="https://img.shields.io/badge/Download%20for%20Windows%2010%2F11%20(x64)-v2.2.2%20Standard%20Installer-0078D4?style=for-the-badge&logo=windows11&logoColor=white" height="46">
   </a>
 </p>
 
@@ -120,15 +120,15 @@ Radium은 무겁고 광고가 가득한 기존 프로그램을 대체하기 위�
 
 | 패키지 | 아키텍처 | 형식 | 설명 |
 | :--- | :---: | :---: | :--- |
-| **Radium Portable Full** | x64 | [ZIP 아카이브](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-v2.2.1-Windows-x64-Full.zip) | N_m3u8DL-RE 및 FFmpeg 스트림 워커가 포함된 포터블 패키지 |
-| **Radium Portable Core** | x64 | [ZIP 아카이브](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-v2.2.1-Windows-x64-Core.zip) | 코어 패키지(스트림 도구는 별도 준비 필요) |
-| **Radium Core Installer** | x64 | [설치 파일 (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-Setup-x64-Core-2.2.1.exe) | 스트림 바이너리가 제외된 경량 설치 프로그램 |
-| **Radium Installer (ARM64)** | ARM64 | [설치 파일 (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-Setup-ARM64-2.2.1.exe) | Windows 10 / 11 on ARM용 네이티브 설치 프로그램 |
-| **Radium Portable Full (ARM64)** | ARM64 | [ZIP 아카이브](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-v2.2.1-Windows-ARM64-Full.zip) | ARM64 스트림 도구가 포함된 포터블 패키지 |
-| **Radium MSIX (x64 / ARM64 / Bundle)** | x64 / ARM64 | [MSIX (.msix / .msixbundle)](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.1) | 서명되지 않은 스토어 규격 MSIX 패키지(신뢰할 수 있는 인증서 또는 스토어 필요) |
-| **Browser Extension (Manual ZIP)** | 크로스 브라우저 | [radium-extension.zip](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/radium-extension.zip) | Chrome, Brave, Edge, Firefox용 독립 Manifest V3 확장 프로그램 |
+| **Radium Portable Full** | x64 | [ZIP 아카이브](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-v2.2.2-Windows-x64-Full.zip) | N_m3u8DL-RE 및 FFmpeg 스트림 워커가 포함된 포터블 패키지 |
+| **Radium Portable Core** | x64 | [ZIP 아카이브](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-v2.2.2-Windows-x64-Core.zip) | 코어 패키지(스트림 도구는 별도 준비 필요) |
+| **Radium Core Installer** | x64 | [설치 파일 (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-Setup-x64-Core-2.2.2.exe) | 스트림 바이너리가 제외된 경량 설치 프로그램 |
+| **Radium Installer (ARM64)** | ARM64 | [설치 파일 (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-Setup-ARM64-2.2.2.exe) | Windows 10 / 11 on ARM용 네이티브 설치 프로그램 |
+| **Radium Portable Full (ARM64)** | ARM64 | [ZIP 아카이브](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-v2.2.2-Windows-ARM64-Full.zip) | ARM64 스트림 도구가 포함된 포터블 패키지 |
+| **Radium MSIX (x64 / ARM64 / Bundle)** | x64 / ARM64 | [MSIX (.msix / .msixbundle)](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.2) | 서명되지 않은 스토어 규격 MSIX 패키지(신뢰할 수 있는 인증서 또는 스토어 필요) |
+| **Browser Extension (Manual ZIP)** | 크로스 브라우저 | [radium-extension.zip](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/radium-extension.zip) | Chrome, Brave, Edge, Firefox용 독립 Manifest V3 확장 프로그램 |
 
-배포된 모든 릴리스 바이너리의 암호화 체크섬은 [SHA256SUMS.txt](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/SHA256SUMS.txt)에서 확인할 수 있습니다.
+배포된 모든 릴리스 바이너리의 암호화 체크섬은 [SHA256SUMS.txt](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/SHA256SUMS.txt)에서 확인할 수 있습니다.
 
 </details>
 

@@ -32,6 +32,11 @@
 #include <thread>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <sddl.h>
 #else
@@ -176,6 +181,212 @@ std::string EscapeMuxPath(const std::filesystem::path& p) {
     }
     return out;
 }
+
+bool IsYtDlpDnsError(std::string_view err) {
+    return err.find("getaddrinfo failed") != std::string_view::npos ||
+           err.find("Errno 11004") != std::string_view::npos ||
+           err.find("Errno 11001") != std::string_view::npos ||
+           err.find("Failed to resolve") != std::string_view::npos ||
+           err.find("Name or service not known") != std::string_view::npos;
+}
+
+#ifdef _WIN32
+// Ephemeral loopback-only HTTP CONNECT proxy that resolves target hostnames via DoH
+// (verified public IPs only) so yt-dlp works on networks where UDP/53 DNS is sinkholed.
+class LocalDohConnectProxy {
+public:
+    LocalDohConnectProxy() = default;
+    ~LocalDohConnectProxy() { Stop(); }
+    LocalDohConnectProxy(const LocalDohConnectProxy&) = delete;
+    LocalDohConnectProxy& operator=(const LocalDohConnectProxy&) = delete;
+
+    bool Start() {
+        static std::once_flag s_wsa_once;
+        std::call_once(s_wsa_once, []() {
+            WSADATA wsa{};
+            WSAStartup(MAKEWORD(2, 2), &wsa);
+        });
+        listen_sock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listen_sock_ == INVALID_SOCKET) return false;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (bind(listen_sock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            Stop();
+            return false;
+        }
+        int len = sizeof(addr);
+        if (getsockname(listen_sock_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+            Stop();
+            return false;
+        }
+        port_ = ntohs(addr.sin_port);
+        if (listen(listen_sock_, 16) != 0) {
+            Stop();
+            return false;
+        }
+        running_.store(true);
+        accept_thread_ = std::thread([this]() { AcceptLoop(); });
+        return true;
+    }
+
+    void Stop() {
+        running_.store(false);
+        if (listen_sock_ != INVALID_SOCKET) {
+            closesocket(listen_sock_);
+            listen_sock_ = INVALID_SOCKET;
+        }
+        if (accept_thread_.joinable()) {
+            accept_thread_.join();
+        }
+    }
+
+    std::string ProxyUrl() const {
+        return "http://127.0.0.1:" + std::to_string(port_);
+    }
+
+private:
+    static SOCKET ConnectViaDoh(const std::string& host, uint16_t port) {
+        std::vector<std::string> candidate_ips;
+        for (const char* ep : {"https://dns.google/resolve", "https://cloudflare-dns.com/dns-query"}) {
+            auto res = brisk::HttpClient::ResolveHostViaDoH(host, ep, 5000);
+            if (res.ok() && !res.value->empty()) {
+                for (const auto& ip : *res.value) {
+                    std::string probe = (ip.find(':') != std::string::npos)
+                        ? ("http://[" + ip + "]/")
+                        : ("http://" + ip + "/");
+                    auto pu = brisk::HttpClient::ParseUrl(probe);
+                    if (pu.ok() && !pu.value->is_loopback_or_private) {
+                        candidate_ips.push_back(ip);
+                    }
+                }
+                if (!candidate_ips.empty()) break;
+            }
+        }
+        for (const auto& ip : candidate_ips) {
+            addrinfo hints{};
+            hints.ai_family = (ip.find(':') != std::string::npos) ? AF_INET6 : AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
+            hints.ai_flags = AI_NUMERICHOST;
+            addrinfo* ai = nullptr;
+            const std::string port_str = std::to_string(port);
+            if (getaddrinfo(ip.c_str(), port_str.c_str(), &hints, &ai) != 0 || !ai) {
+                if (ai) freeaddrinfo(ai);
+                continue;
+            }
+            SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            if (s != INVALID_SOCKET) {
+                DWORD tv = 8000;
+                setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+                setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+                if (connect(s, ai->ai_addr, static_cast<int>(ai->ai_addrlen)) == 0) {
+                    tv = 60000;
+                    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+                    freeaddrinfo(ai);
+                    return s;
+                }
+                closesocket(s);
+            }
+            freeaddrinfo(ai);
+        }
+        return INVALID_SOCKET;
+    }
+
+    static void Relay(SOCKET from_s, SOCKET to_s) {
+        char buf[16384];
+        for (;;) {
+            int n = recv(from_s, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            int sent = 0;
+            while (sent < n) {
+                int w = send(to_s, buf + sent, n - sent, 0);
+                if (w <= 0) return;
+                sent += w;
+            }
+        }
+        shutdown(to_s, SD_SEND);
+    }
+
+    void HandleClient(SOCKET client) {
+        DWORD tv = 10000;
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        std::string req;
+        char buf[4096];
+        while (req.find("\r\n\r\n") == std::string::npos && req.size() < 16384) {
+            int n = recv(client, buf, sizeof(buf), 0);
+            if (n <= 0) { closesocket(client); return; }
+            req.append(buf, static_cast<size_t>(n));
+        }
+        const auto line_end = req.find("\r\n");
+        if (line_end == std::string::npos) { closesocket(client); return; }
+        std::istringstream iss(req.substr(0, line_end));
+        std::string method, target;
+        iss >> method >> target;
+        if (method != "CONNECT") {
+            const char* resp = "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n";
+            send(client, resp, static_cast<int>(strlen(resp)), 0);
+            closesocket(client);
+            return;
+        }
+        std::string host = target;
+        uint16_t port = 443;
+        if (!target.empty() && target.front() == '[') {
+            auto rb = target.find(']');
+            if (rb != std::string::npos) {
+                host = target.substr(1, rb - 1);
+                if (rb + 2 < target.size() && target[rb + 1] == ':') {
+                    port = static_cast<uint16_t>(std::strtoul(target.substr(rb + 2).c_str(), nullptr, 10));
+                }
+            }
+        } else {
+            auto colon = target.rfind(':');
+            if (colon != std::string::npos) {
+                host = target.substr(0, colon);
+                port = static_cast<uint16_t>(std::strtoul(target.substr(colon + 1).c_str(), nullptr, 10));
+            }
+        }
+        if (host.empty() || port == 0) {
+            const char* resp = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+            send(client, resp, static_cast<int>(strlen(resp)), 0);
+            closesocket(client);
+            return;
+        }
+        SOCKET remote = ConnectViaDoh(host, port);
+        if (remote == INVALID_SOCKET) {
+            const char* resp = "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n";
+            send(client, resp, static_cast<int>(strlen(resp)), 0);
+            closesocket(client);
+            return;
+        }
+        const char* ok_resp = "HTTP/1.1 200 Connection Established\r\n\r\n";
+        send(client, ok_resp, static_cast<int>(strlen(ok_resp)), 0);
+        tv = 60000;
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        std::thread t1([client, remote]() { Relay(client, remote); });
+        Relay(remote, client);
+        if (t1.joinable()) t1.join();
+        closesocket(remote);
+        closesocket(client);
+    }
+
+    void AcceptLoop() {
+        while (running_.load()) {
+            SOCKET client = accept(listen_sock_, nullptr, nullptr);
+            if (client == INVALID_SOCKET) {
+                if (!running_.load()) break;
+                continue;
+            }
+            std::thread([this, client]() { HandleClient(client); }).detach();
+        }
+    }
+
+    SOCKET listen_sock_{INVALID_SOCKET};
+    uint16_t port_{0};
+    std::atomic<bool> running_{false};
+    std::thread accept_thread_;
+};
+#endif
 
 // Verifies that muxed MP4/MKV output file is non-empty and starts with valid container magic bytes
 } // namespace
@@ -3873,6 +4084,45 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
             }
         }
 
+#ifdef _WIN32
+        // Fallback retry 0: If yt-dlp failed with DNS resolution error (e.g. UDP/53 sinkhole),
+        // retry through a loopback-only DoH HTTP CONNECT proxy and keep it alive for subsequent retries.
+        LocalDohConnectProxy doh_proxy;
+        std::string doh_proxy_url;
+        auto inject_doh_proxy = [&](std::vector<std::string>& args) {
+            if (doh_proxy_url.empty()) return;
+            for (const auto& a : args) {
+                if (a == "--proxy") return;
+            }
+            if (!args.empty()) {
+                args.insert(args.end() - 1, {"--proxy", doh_proxy_url});
+            } else {
+                args.push_back("--proxy");
+                args.push_back(doh_proxy_url);
+            }
+        };
+        if ((yt_exit != 0 || !has_output) && !cancel_requested.load() && !pause_requested.load() &&
+            IsYtDlpDnsError(last_yt_err)) {
+            if (doh_proxy.Start()) {
+                doh_proxy_url = doh_proxy.ProxyUrl();
+                RADIUM_LOG_WARN("Nm3u8dlAdapter", "yt-dlp hit DNS error; retrying via local DoH CONNECT proxy");
+                std::vector<std::string> doh_args = yt_args;
+                inject_doh_proxy(doh_args);
+                yt_tracks.clear();
+                last_yt_err.clear();
+                yt_exit = run_ytdlp_proc(doh_args);
+                actual_output = find_output_file();
+                has_output = !actual_output.empty();
+                if (has_output) {
+                    if (auto hls_res = maybe_switch_to_hls(actual_output)) {
+                        doh_proxy.Stop();
+                        return *hls_res;
+                    }
+                }
+            }
+        }
+#endif
+
         // Fallback retry 1: If extraction failed and cookies were used, retry without cookies
         if ((yt_exit != 0 || !has_output) && !cancel_requested.load() && !pause_requested.load() && has_cookies) {
             RADIUM_LOG_WARN("Nm3u8dlAdapter", "yt-dlp failed with cookies (exit=" + std::to_string(yt_exit) +
@@ -3885,6 +4135,9 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                 }
                 no_cookie_args.push_back(yt_args[i]);
             }
+#ifdef _WIN32
+            inject_doh_proxy(no_cookie_args);
+#endif
             yt_tracks.clear();
             last_yt_err.clear();
             yt_exit = run_ytdlp_proc(no_cookie_args);
@@ -3896,7 +4149,8 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
         if ((yt_exit != 0 || !has_output) && !cancel_requested.load() && !pause_requested.load()) {
             bool is_unrecoverable_auth = (last_yt_err.find("confirm you're not a bot") != std::string::npos ||
                                           last_yt_err.find("Sign in to confirm") != std::string::npos ||
-                                          last_yt_err.find("Private video") != std::string::npos);
+                                          last_yt_err.find("Private video") != std::string::npos ||
+                                          last_yt_err.find("Unsupported URL:") != std::string::npos);
             if (!is_unrecoverable_auth) {
                 // If specific requested format was not available, try default best format selector
                 std::string retry_fmt = (last_yt_err.find("Requested format is not available") != std::string::npos)
@@ -3945,6 +4199,9 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                     fallback_args.push_back(rt->name + ":" + rt->path.string());
                 }
                 fallback_args.push_back(!watch_url.empty() ? watch_url : task.url);
+#ifdef _WIN32
+                inject_doh_proxy(fallback_args);
+#endif
 
                 yt_tracks.clear();
                 last_yt_err.clear();
@@ -3953,6 +4210,9 @@ Result<std::filesystem::path> Nm3u8dlReAdapter::ExecuteYouTubeExtraction(
                 has_output = !actual_output.empty();
             }
         }
+#ifdef _WIN32
+        doh_proxy.Stop();
+#endif
 
         if (std::filesystem::exists(yt_cookies_file, ec)) {
             std::ofstream cfs(yt_cookies_file, std::ios::binary | std::ios::trunc);
