@@ -53,10 +53,12 @@ if(MSVC)
         /HIGHENTROPYVA
         /NXCOMPAT
         /guard:cf
-        /CETCOMPAT
         "$<$<CONFIG:Release>:/OPT:REF>"
         "$<$<CONFIG:Release>:/OPT:ICF>"
     )
+    if(NOT CMAKE_GENERATOR_PLATFORM MATCHES "ARM64" AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aarch64|ARM")
+        add_link_options(/CETCOMPAT)
+    endif()
 else()
     add_compile_options(-Wall -Wextra -Werror -pthread)
 endif()
