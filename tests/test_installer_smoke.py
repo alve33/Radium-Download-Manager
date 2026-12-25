@@ -222,15 +222,19 @@ def main():
         # Step 2: Verify Installed Binaries and Assets
         print("\n[Step 2/8] Auditing Installed Files and Worker Binaries...")
         tools_subdir = "win-arm64" if args.arch.upper() == "ARM64" else "win-x64"
+        local_app_data = Path(os.environ.get("LOCALAPPDATA", ""))
+        ext_dir = local_app_data / "Radium" / "extension"
+        if not (ext_dir / "manifest.json").is_file():
+            ext_dir = install_dir / "extension"
         required_files = [
             install_dir / "radium.exe" if (install_dir / "radium.exe").exists() else install_dir / "flux.exe",
             install_dir / "radium-nmh.exe" if (install_dir / "radium-nmh.exe").exists() else install_dir / "flux-nmh.exe",
             install_dir / "tools" / tools_subdir / "N_m3u8DL-RE.exe",
             install_dir / "tools" / tools_subdir / "ffmpeg.exe",
             install_dir / "tools" / tools_subdir / "yt-dlp.exe",
-            install_dir / "extension" / "manifest.json",
-            install_dir / "extension" / "js" / "background.js",
-            install_dir / "extension" / "popup.html",
+            ext_dir / "manifest.json",
+            ext_dir / "js" / "background.js",
+            ext_dir / "popup.html",
             install_dir / "manifests" / "com.radium.downloadmanager.chromium.json",
             install_dir / "manifests" / "com.radium.downloadmanager.firefox.json",
             install_dir / "manifests" / "com.flux.downloadmanager.chromium.json",
@@ -245,7 +249,11 @@ def main():
         for rf in required_files:
             if not rf.is_file():
                 raise AssertionError(f"Required installed file missing: {rf}")
-            print(f"  [OK] {rf.relative_to(install_dir)} ({rf.stat().st_size:,} bytes)")
+            try:
+                disp = str(rf.relative_to(install_dir))
+            except ValueError:
+                disp = str(rf)
+            print(f"  [OK] {disp} ({rf.stat().st_size:,} bytes)")
 
         # Verify PE headers
         verify_pe_header(install_dir / "radium.exe" if (install_dir / "radium.exe").exists() else install_dir / "flux.exe", expected_subsystem=2, expected_arch=args.arch)  # GUI
