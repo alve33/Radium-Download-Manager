@@ -3427,8 +3427,10 @@ bool TestDesktopViewSpeculativeCompletionAndSync() {
     std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir / "dl", ec);
 
-    // 256 KB payload served over loopback with slight latency so DesktopView caches kDownloading first
+    // 256 KB payload served over loopback with valid MP4 ftyp header and slight latency so DesktopView caches kDownloading first
     std::string payload(256 * 1024, 'V');
+    constexpr char kMp4Ftyp[24] = {0,0,0,0x18,'f','t','y','p','i','s','o','m',0,0,0,0,'i','s','o','m','m','p','4','1'};
+    payload.replace(0, sizeof(kMp4Ftyp), kMp4Ftyp, sizeof(kMp4Ftyp));
     radium::test::LabFaults faults;
     faults.range_latency_ms = 80;
     radium::test::LabServer server(payload, faults);
@@ -3588,6 +3590,8 @@ bool TestSpeculativeAdoptionScenariosAndCancel() {
     std::filesystem::create_directories(dir / "dl", ec);
 
     std::string payload(128 * 1024, 'A');
+    constexpr char kMp4Ftyp[24] = {0,0,0,0x18,'f','t','y','p','i','s','o','m',0,0,0,0,'i','s','o','m','m','p','4','1'};
+    payload.replace(0, sizeof(kMp4Ftyp), kMp4Ftyp, sizeof(kMp4Ftyp));
     radium::test::LabServer fast_server(payload, {});
     TEST_ASSERT(fast_server.Start(), "Fast LabServer started");
 
