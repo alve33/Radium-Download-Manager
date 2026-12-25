@@ -13,8 +13,8 @@ body:
     id: version
     attributes:
       label: Radium Version
-      description: Release version and package type (e.g. v2.2.1 x64 Installer / Portable / ARM64)
-      placeholder: v2.2.1 (x64 Installer)
+      description: Release version and package type (e.g. v2.2.2 x64 Installer / Portable / ARM64)
+      placeholder: v2.2.2 (x64 Installer)
     validations:
       required: true
 

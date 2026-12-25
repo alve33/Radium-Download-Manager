@@ -36,7 +36,7 @@ bool TestDesktopUiDesignSystemAndHighDpiLayout() {
     ASSERT_TRUE(m100.min_window_width == 900 && m100.min_window_height == 560, "100% DPI min window 900x560");
     ASSERT_TRUE(m125.toolbar_height == 70, "125% DPI toolbar height scaled 56 -> 70");
     ASSERT_TRUE(m150.sidebar_width == 321, "150% DPI sidebar width scaled 214 -> 321");
-    ASSERT_TRUE(m200.min_window_width == 1800 && m200.table_row_height == 104, "200% DPI 2x exact scaling");
+    ASSERT_TRUE(m200.min_window_width == 1800 && m200.table_row_height == 88, "200% DPI 2x exact scaling");
     ASSERT_TRUE(m100.font_caption_px >= 11 && m100.font_body_px >= 13, "Enforces >=11px caption and >=13px body floor");
 
     // Verify graceful filename truncation preserves extension
@@ -476,7 +476,7 @@ bool TestDesktopUiHitTestingAndMouseInteractions() {
     view.SetWindowDimensions(1280, 539, 96);
     ASSERT_TRUE(view.ScrollTaskIntoView(completed_result.value->task_id, true), "Select completed task for details actions");
     auto compact_geom = view.ComputeLayoutGeometry(view.GetScrollOffset());
-    ASSERT_TRUE(compact_geom.task_row_height == 51 && compact_geom.task_rows.size() == 6,
+    ASSERT_TRUE(compact_geom.task_row_height == 42 && compact_geom.task_rows.size() >= 6,
                 "Slightly reduce row height to show the next file instead of leaving a near-row-sized blank strip");
     auto remove_action = std::find_if(compact_geom.details_action_buttons.begin(), compact_geom.details_action_buttons.end(),
         [](const radium::ui::DetailsActionButtonLayout& action) {

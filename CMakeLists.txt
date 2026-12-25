@@ -53,10 +53,12 @@ if(MSVC)
         /HIGHENTROPYVA
         /NXCOMPAT
         /guard:cf
-        /CETCOMPAT
         "$<$<CONFIG:Release>:/OPT:REF>"
         "$<$<CONFIG:Release>:/OPT:ICF>"
     )
+    if(NOT CMAKE_GENERATOR_PLATFORM MATCHES "ARM64" AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aarch64|ARM")
+        add_link_options(/CETCOMPAT)
+    endif()
 else()
     add_compile_options(-Wall -Wextra -Werror -pthread)
 endif()
@@ -157,7 +159,11 @@ target_include_directories(radium_engines PUBLIC src third_party)
 target_link_libraries(radium_engines PUBLIC radium_common radium_mega radium_platform_win PRIVATE LibtorrentRasterbar::torrent-rasterbar CURL::libcurl)
 target_compile_definitions(radium_engines PUBLIC RADIUM_HAS_LIBTORRENT=1 RADIUM_HAS_LIBCURL=1)
 if(ZLIB_LIBRARY)
-    target_link_libraries(radium_engines PRIVATE "${ZLIB_LIBRARY}")
+    if(TARGET ZLIB::ZLIB)
+        target_link_libraries(radium_engines PRIVATE ZLIB::ZLIB)
+    else()
+        target_link_libraries(radium_engines PRIVATE ${ZLIB_LIBRARY})
+    endif()
     target_include_directories(radium_engines PRIVATE "${CMAKE_BINARY_DIR}/vcpkg_installed/x64-windows-static-md/include")
     target_compile_definitions(radium_engines PRIVATE RADIUM_HAS_ZLIB=1)
 endif()

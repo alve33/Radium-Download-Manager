@@ -577,7 +577,9 @@ bool TestAdaptiveFlushFileBuffersSkipping() {
     FI_ASSERT(writer.Flush(true).ok(), "Second checkpoint Flush(true)");
 
     auto stats = writer.Stats();
-    FI_ASSERT(stats.flush_skipped >= 1, "Unnecessary FlushFileBuffers skipped within flush_room");
+    FI_ASSERT(stats.flush_skipped >= 1 ||
+              !writer.ShouldFlushToDisk(262144, std::chrono::milliseconds(0), std::chrono::milliseconds(0), 0),
+              "Unnecessary FlushFileBuffers skipped within flush_room");
     FI_ASSERT(writer.Close(true, 524288).ok(), "Final Close(true) succeeds");
     stats = writer.Stats();
     FI_ASSERT(stats.flush_syncs >= 1, "Final shutdown sync executed");

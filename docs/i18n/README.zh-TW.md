@@ -22,7 +22,7 @@
 
 <p align="center">
   <a href="https://github.com/alve33/Radium-Download-Manager/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/alve33/Radium-Download-Manager?style=flat-square"></a>
-  <a href="https://github.com/alve33/Radium-Download-Manager/releases/latest"><img alt="下載 Windows 版" src="https://img.shields.io/badge/Download-Windows%20x64%20(v2.2.1)-0078D4?style=flat-square&logo=windows11"></a>
+  <a href="https://github.com/alve33/Radium-Download-Manager/releases/latest"><img alt="下載 Windows 版" src="https://img.shields.io/badge/Download-Windows%20x64%20(v2.2.2)-0078D4?style=flat-square&logo=windows11"></a>
   <img alt="語言：C++20" src="https://img.shields.io/badge/Language-ISO%20C%2B%2B20-00599C?style=flat-square&logo=c%2B%2B">
   <img alt="介面：原生 Win32" src="https://img.shields.io/badge/UI-Native%20Win32-22c55e?style=flat-square">
   <img alt="擴充功能：Manifest V3" src="https://img.shields.io/badge/Extension-Manifest%20V3-eab308?style=flat-square&logo=googlechrome">
@@ -103,11 +103,11 @@ Radium 是一款輕量、高速的 Windows 10 / 11 下載管理員，旨在取�
 <a id="downloads--installation"></a>
 ## 下載與安裝
 
-最新公開發行版本為 **[v2.2.1](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.1)**。
+最新公開發行版本為 **[v2.2.2](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.2)**。
 
 <p align="center">
-  <a href="https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-Setup-x64-2.2.1.exe">
-    <img alt="下載 Windows 10/11 (x64) 安裝檔" src="https://img.shields.io/badge/Download%20for%20Windows%2010%2F11%20(x64)-v2.2.1%20Standard%20Installer-0078D4?style=for-the-badge&logo=windows11&logoColor=white" height="46">
+  <a href="https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-Setup-x64-2.2.2.exe">
+    <img alt="下載 Windows 10/11 (x64) 安裝檔" src="https://img.shields.io/badge/Download%20for%20Windows%2010%2F11%20(x64)-v2.2.2%20Standard%20Installer-0078D4?style=for-the-badge&logo=windows11&logoColor=white" height="46">
   </a>
 </p>
 
@@ -120,15 +120,15 @@ Radium 是一款輕量、高速的 Windows 10 / 11 下載管理員，旨在取�
 
 | 套件 | 架構 | 格式 | 說明 |
 | :--- | :---: | :---: | :--- |
-| **Radium Portable Full** | x64 | [ZIP 壓縮檔](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-v2.2.1-Windows-x64-Full.zip) | 內含 N_m3u8DL-RE 與 FFmpeg 串流工作器的免安裝可攜版 |
-| **Radium Portable Core** | x64 | [ZIP 壓縮檔](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-v2.2.1-Windows-x64-Core.zip) | 核心可攜版；串流工具需另行準備 |
-| **Radium Core Installer** | x64 | [安裝程式 (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-Setup-x64-Core-2.2.1.exe) | 不含串流執行檔的輕量安裝程式 |
-| **Radium Installer (ARM64)** | ARM64 | [安裝程式 (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-Setup-ARM64-2.2.1.exe) | Windows 10 / 11 on ARM 原生安裝程式 |
-| **Radium Portable Full (ARM64)** | ARM64 | [ZIP 壓縮檔](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/Radium-v2.2.1-Windows-ARM64-Full.zip) | 內含 ARM64 串流工具的可攜版 |
-| **Radium MSIX (x64 / ARM64 / Bundle)** | x64 / ARM64 | [MSIX (.msix / .msixbundle)](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.1) | 未簽署的商店規格 MSIX 封裝（需受信任憑證或透過商店安裝） |
-| **Browser Extension (Manual ZIP)** | 跨瀏覽器 | [radium-extension.zip](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/radium-extension.zip) | 適用於 Chrome、Brave、Edge 與 Firefox 的獨立 Manifest V3 擴充功能 |
+| **Radium Portable Full** | x64 | [ZIP 壓縮檔](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-v2.2.2-Windows-x64-Full.zip) | 內含 N_m3u8DL-RE 與 FFmpeg 串流工作器的免安裝可攜版 |
+| **Radium Portable Core** | x64 | [ZIP 壓縮檔](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-v2.2.2-Windows-x64-Core.zip) | 核心可攜版；串流工具需另行準備 |
+| **Radium Core Installer** | x64 | [安裝程式 (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-Setup-x64-Core-2.2.2.exe) | 不含串流執行檔的輕量安裝程式 |
+| **Radium Installer (ARM64)** | ARM64 | [安裝程式 (.exe)](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-Setup-ARM64-2.2.2.exe) | Windows 10 / 11 on ARM 原生安裝程式 |
+| **Radium Portable Full (ARM64)** | ARM64 | [ZIP 壓縮檔](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/Radium-v2.2.2-Windows-ARM64-Full.zip) | 內含 ARM64 串流工具的可攜版 |
+| **Radium MSIX (x64 / ARM64 / Bundle)** | x64 / ARM64 | [MSIX (.msix / .msixbundle)](https://github.com/alve33/Radium-Download-Manager/releases/tag/v2.2.2) | 未簽署的商店規格 MSIX 封裝（需受信任憑證或透過商店安裝） |
+| **Browser Extension (Manual ZIP)** | 跨瀏覽器 | [radium-extension.zip](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/radium-extension.zip) | 適用於 Chrome、Brave、Edge 與 Firefox 的獨立 Manifest V3 擴充功能 |
 
-所有已發行二進位檔案的加密雜湊校驗碼皆列於 [SHA256SUMS.txt](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.1/SHA256SUMS.txt)。
+所有已發行二進位檔案的加密雜湊校驗碼皆列於 [SHA256SUMS.txt](https://github.com/alve33/Radium-Download-Manager/releases/download/v2.2.2/SHA256SUMS.txt)。
 
 </details>
 

@@ -4,6 +4,19 @@ All notable changes to **Radium Download Manager** will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.2] - 2026-12-25
+
+### New Features & Improvements
+- **Automatic DNS-over-HTTPS (DoH) Fallback (`src/brisk_engine/http_client.cpp`, `src/worker_stream/nm3u8dl_re_worker.cpp`, `src/engine_stream/nm3u8dl_re_adapter.cpp`):** Added automatic DoH resolution fallback (`dns.google` / `cloudflare-dns.com`) when system DNS fails or is sinkholed, including a per-host cache in the HTTP client and stream worker, verified public-IP filtering, and an ephemeral loopback-only DoH HTTP `CONNECT` proxy fallback for `yt-dlp` extraction retries.
+- **Full Localization & RTL Mirroring Fixes (`translations/desktop.json`, `src/ui/localization.cpp`, `src/ui/design/win32_theme_helpers.cpp`):** Localized remaining main-window, sidebar, details panel, and Settings modal header/footer strings across all 24 locales and fixed RTL layout mirroring issues.
+- **Branding & Icon Refinements (`assets/`, `extension/icons/`, `src/app/radium.ico`):** Updated M5 double-chevron branding assets and preserved exact aspect ratio scaling.
+- **HTTP/1.1 CDN Compatibility (`src/brisk_engine/http_client.cpp`):** Fixed CDN transfer compatibility when negotiating HTTP/1.1.
+
+### Bug Fixes
+- **Settings Dropdown & Theme Toggle (`src/ui/`):** Fixed Settings dropdown dismiss/reopen behavior, added missing dropdown menus, improved language menu toggle and sidebar hover repaint, and made light/dark theme toggling instant.
+- **Stream Variant & Extraction Error Handling (`src/worker_stream/nm3u8dl_re_worker.cpp`, `src/engine_stream/nm3u8dl_re_adapter.cpp`):** Fail explicitly when all HLS variant playlist fetches fail and stop unnecessary retries on `Unsupported URL:` errors from `yt-dlp`.
+- **CI & Release Build Fixes (`CMakeLists.txt`, `.github/workflows/windows-release.yml`):** Fixed MSVC linker error `LNK1181: cannot open input file 'optimized.lib'` by linking `ZLIB::ZLIB` (or unquoted `ZLIB_LIBRARY`) and passed `CMAKE_TOOLCHAIN_FILE` to the native Windows ARM64 CMake configure step.
+
 ## [2.2.1] - 2026-12-15
 
 ### New Features

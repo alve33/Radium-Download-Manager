@@ -573,7 +573,6 @@ bool TestUniversal11Outof10QualityAndPolish() {
     original_settings.max_concurrent_tasks = 8;
     original_settings.default_connections_per_task = 16;
     original_settings.speed_limit_bps = 5 * 1024 * 1024;
-    original_settings.sound_cues_enabled = true;
     original_settings.theme = "coral_dark";
     original_settings.language = "fr";
 
@@ -585,7 +584,6 @@ bool TestUniversal11Outof10QualityAndPolish() {
     assert(deserialized.value->max_concurrent_tasks == 8);
     assert(deserialized.value->default_connections_per_task == 16);
     assert(deserialized.value->speed_limit_bps == 5 * 1024 * 1024);
-    assert(deserialized.value->sound_cues_enabled == true);
     assert(deserialized.value->theme == "coral_dark");
     assert(deserialized.value->language == "fr");
 
