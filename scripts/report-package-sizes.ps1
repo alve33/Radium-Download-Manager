@@ -317,7 +317,7 @@ if ($fullInstallerSize) {
 }
 
 if ($fullZipSize) {
-    $zipTargetBytes = 26214400 # 25.0 MB target for portable zip
+    $zipTargetBytes = 41943040 # 40.0 MB target for portable zip (includes static-md libtorrent/curl + workers)
     Write-Host "  Target Ceiling (Full ZIP)  : $(Format-Bytes $zipTargetBytes) (25.0 MB)" -ForegroundColor White
     Write-Host "  Actual Full ZIP Size       : $(Format-Bytes $fullZipSize) ($fullZipSize bytes)" -ForegroundColor White
     if ($fullZipSize -le $zipTargetBytes) {

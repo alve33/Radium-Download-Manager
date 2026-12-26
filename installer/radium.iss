@@ -152,6 +152,7 @@ Name: "autostart"; Description: "Start Radium minimized in system tray on Window
 ; Core application binaries
 Source: "{#SourceDir}\{#MyAppExeName}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Components: core; Flags: ignoreversion
 Source: "{#SourceDir}\{#MyAppNmhName}"; DestDir: "{app}"; DestName: "{#MyAppNmhName}"; Components: core; Flags: ignoreversion
+Source: "{#SourceDir}\*.dll"; DestDir: "{app}"; Components: core; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\translations\desktop.json"; DestDir: "{app}\translations"; Components: core; Flags: ignoreversion
 
 #ifndef CoreOnly

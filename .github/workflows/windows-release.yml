@@ -116,7 +116,10 @@ jobs:
           $configured = $false
           $vcpkgArgs = @()
           if ($env:VCPKG_ROOT -and (Test-Path "$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake")) {
-              $vcpkgArgs = @("-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake")
+              $vcpkgArgs = @(
+                  "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake",
+                  "-DVCPKG_TARGET_TRIPLET=x64-windows-static-md"
+              )
           }
           foreach ($gen in ($candidates | Select-Object -Unique)) {
               Write-Host "Attempting CMake configuration with generator: '$gen'..."
@@ -488,7 +491,10 @@ jobs:
           $configured = $false
           $vcpkgArgs = @()
           if ($env:VCPKG_ROOT -and (Test-Path "$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake")) {
-              $vcpkgArgs = @("-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake")
+              $vcpkgArgs = @(
+                  "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake",
+                  "-DVCPKG_TARGET_TRIPLET=arm64-windows-static-md"
+              )
           }
           foreach ($gen in $generators) {
               Write-Host "Trying CMake generator: '$gen' for ARM64..."
