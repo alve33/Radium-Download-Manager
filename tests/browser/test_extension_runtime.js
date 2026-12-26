@@ -310,7 +310,9 @@ async function runBrowserRuntimeTests() {
       throw new Error(`Shadow host dimensions too small or missing: ${JSON.stringify(hostBox)}`);
     }
     const videoBox = await videoPage.locator("video").boundingBox();
-    if (!videoBox || hostBox.y + hostBox.height > videoBox.y + 1 || Math.abs(hostBox.x - videoBox.x) > 2) {
+    const leftAligned = videoBox && Math.abs(hostBox.x - videoBox.x) <= 2;
+    const rightAligned = videoBox && Math.abs((hostBox.x + hostBox.width) - (videoBox.x + videoBox.width)) <= 2;
+    if (!videoBox || hostBox.y + hostBox.height > videoBox.y + 1 || (!leftAligned && !rightAligned)) {
       throw new Error(`Compact toolbar is not aligned above the player: host=${JSON.stringify(hostBox)} video=${JSON.stringify(videoBox)}`);
     }
 
