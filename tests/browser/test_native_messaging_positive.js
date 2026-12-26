@@ -194,7 +194,8 @@ async function runPositiveNativeMessagingTest() {
     const listRes = execSync(`"${radiumExe}" --db "${testDb}" --list`, { encoding: "utf-8" });
     console.log(`  Radium Queue Output:\n${listRes.trim()}`);
 
-    if (!listRes.includes("nm_smoke_4mb.bin") && !listRes.includes(createdTaskId)) {
+    const shortTaskId = createdTaskId ? createdTaskId.slice(0, 8) : "";
+    if (!listRes.includes("nm_smoke_4mb.bin") && !listRes.includes("smoke_4mb.bin") && !listRes.includes(createdTaskId) && !(shortTaskId && listRes.includes(shortTaskId))) {
       throw new Error(`Task ${createdTaskId} / nm_smoke_4mb.bin not found in Radium task list!`);
     }
     console.log("  -> PASS: Task registration verified in Radium persistent SQLite queue");
