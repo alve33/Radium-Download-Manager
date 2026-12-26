@@ -9,8 +9,10 @@ Guidance for AI coding assistants and automated contributors working in this rep
 3. **No direct SQLite outside storage:** UI, IPC, CLI, Remote, and feature modules must never include `sqlite3.h` or `storage/sqlite_store.hpp`.
 4. **No secret leaks:** Never log cookies, `Authorization` headers, API keys, or credentials. Keep tokens out of process command lines.
 5. **Version authority:** `VERSION` is the single source of truth. Run `python scripts/generate_config.py --check` when touching versioned files.
+6. **No pull requests unless explicitly asked:** Do not create branches or open GitHub pull requests on your own. Commit and push directly only when instructed (and verify changes locally before pushing instead of looping on remote CI runs).
+7. **Releases require a `v*` tag:** Merging to `main` does not publish a GitHub Release; `windows-release.yml` only runs `publish-release` on `refs/tags/v*`.
 
-## Required Checks Before Opening a PR
+## Required Checks Before Pushing
 
 ```powershell
 python scripts/check_wiring.py
