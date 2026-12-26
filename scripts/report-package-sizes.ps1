@@ -317,7 +317,7 @@ if ($fullInstallerSize) {
 }
 
 if ($fullZipSize) {
-    $zipTargetBytes = 26214400 # 25.0 MB target for portable zip
+    $zipTargetBytes = 41943040 # 40.0 MB target for portable zip (includes static-md libtorrent/curl + workers)
     Write-Host "  Target Ceiling (Full ZIP)  : $(Format-Bytes $zipTargetBytes) (25.0 MB)" -ForegroundColor White
     Write-Host "  Actual Full ZIP Size       : $(Format-Bytes $fullZipSize) ($fullZipSize bytes)" -ForegroundColor White
     if ($fullZipSize -le $zipTargetBytes) {
@@ -339,10 +339,10 @@ if ($ffmpegSize -gt 25MB) {
         throw "Budget Audit FAILED: Bloated FFmpeg detected ($(Format-Bytes $ffmpegSize)). Minimal worker profile required."
     }
 }
-if ($nm3u8dlSize -gt 5MB) {
-    Write-Host "  [WARNING] Bloated N_m3u8DL-RE detected ($(Format-Bytes $nm3u8dlSize) > 5 MB native profile)!" -ForegroundColor Red
+if ($nm3u8dlSize -gt 25MB) {
+    Write-Host "  [WARNING] Bloated N_m3u8DL-RE detected ($(Format-Bytes $nm3u8dlSize) > 25 MB static native profile)!" -ForegroundColor Red
     if ($FailOnExceeded) {
-        throw "Budget Audit FAILED: Upstream .NET N_m3u8DL-RE detected ($(Format-Bytes $nm3u8dlSize)). Native C++ worker required."
+        throw "Budget Audit FAILED: Bloated N_m3u8DL-RE detected ($(Format-Bytes $nm3u8dlSize)). Static native C++ worker required."
     }
 }
 

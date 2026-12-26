@@ -51,15 +51,28 @@ jobs:
     name: Update alve33/scoop-bucket
     needs: resolve-release
     runs-on: ubuntu-latest
-    if: ${{ secrets.WINGET_TOKEN != '' }}
+    env:
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
     steps:
+      - name: Check token availability
+        id: tok
+        run: |
+          if [ -z "$WINGET_TOKEN" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "WINGET_TOKEN not configured; skipping Scoop bucket update."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout alve33/scoop-bucket
+        if: steps.tok.outputs.enabled == 'true'
         uses: actions/checkout@v7
         with:
           repository: alve33/scoop-bucket
           token: ${{ secrets.WINGET_TOKEN }}
 
       - name: Update bucket/radium.json
+        if: steps.tok.outputs.enabled == 'true'
         env:
           VER: ${{ needs.resolve-release.outputs.version }}
           X64_SHA: ${{ needs.resolve-release.outputs.x64_zip_sha256 }}
@@ -80,6 +93,7 @@ jobs:
           mv bucket/radium.json.tmp bucket/radium.json
 
       - name: Commit & Push Scoop Manifest
+        if: steps.tok.outputs.enabled == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -95,20 +109,35 @@ jobs:
     name: Update alve33/winget-pkgs & Open PR via wingetcreate
     needs: resolve-release
     runs-on: windows-latest
-    if: ${{ secrets.WINGET_TOKEN != '' }}
+    env:
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
     steps:
+      - name: Check token availability
+        id: tok
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINGET_TOKEN)) {
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host "WINGET_TOKEN not configured; skipping WinGet PR update."
+          } else {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
       - name: Sync Fork Master with microsoft/winget-pkgs
+        if: steps.tok.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
         run: |
           gh repo sync alve33/winget-pkgs -b master
 
       - name: Download wingetcreate
+        if: steps.tok.outputs.enabled == 'true'
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri "https://aka.ms/wingetcreate/latest" -OutFile "wingetcreate.exe"
 
       - name: Update Manifest & Submit PR to microsoft/winget-pkgs
+        if: steps.tok.outputs.enabled == 'true'
         shell: pwsh
         env:
           VER: ${{ needs.resolve-release.outputs.version }}

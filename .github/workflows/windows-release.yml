@@ -116,7 +116,10 @@ jobs:
           $configured = $false
           $vcpkgArgs = @()
           if ($env:VCPKG_ROOT -and (Test-Path "$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake")) {
-              $vcpkgArgs = @("-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake")
+              $vcpkgArgs = @(
+                  "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake",
+                  "-DVCPKG_TARGET_TRIPLET=x64-windows-static-md"
+              )
           }
           foreach ($gen in ($candidates | Select-Object -Unique)) {
               Write-Host "Attempting CMake configuration with generator: '$gen'..."
@@ -162,8 +165,8 @@ jobs:
           if ((Get-Item $ffPath).Length -gt 25MB) {
             throw "FFmpeg exceeds 25 MB minimal budget! Monolithic upstream build detected."
           }
-          if ((Get-Item $nmPath).Length -gt 5MB) {
-            throw "N_m3u8DL-RE exceeds 5 MB native worker budget! Upstream .NET build detected."
+          if ((Get-Item $nmPath).Length -gt 25MB) {
+            throw "N_m3u8DL-RE exceeds 25 MB static native worker budget!"
           }
 
       - name: Verify PE32+ Binaries & Subsystems
@@ -488,7 +491,10 @@ jobs:
           $configured = $false
           $vcpkgArgs = @()
           if ($env:VCPKG_ROOT -and (Test-Path "$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake")) {
-              $vcpkgArgs = @("-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake")
+              $vcpkgArgs = @(
+                  "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake",
+                  "-DVCPKG_TARGET_TRIPLET=arm64-windows-static-md"
+              )
           }
           foreach ($gen in $generators) {
               Write-Host "Trying CMake generator: '$gen' for ARM64..."

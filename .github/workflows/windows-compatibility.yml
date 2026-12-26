@@ -64,8 +64,11 @@ jobs:
         shell: powershell
         run: |
           $tc = @()
-          if ($env:VCPKG_ROOT) {
-            $tc = @("-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake")
+          if ($env:VCPKG_ROOT -and (Test-Path "$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake")) {
+            $tc = @(
+              "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake",
+              "-DVCPKG_TARGET_TRIPLET=x64-windows-static-md"
+            )
           }
           cmake -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release @tc
 
@@ -73,14 +76,14 @@ jobs:
         run: |
           cmake --build build --config Release --target radium radium-cli radium-nmh N_m3u8DL-RE radium_http_engine_tests radium_stream_engine_tests radium_torrent_engine_tests radium_ipc_tests radium_storage_tests radium_ui_model_tests radium_core_tests radium_fault_injection_tests radium_mega_tests radium_architecture_tests radium_remote_security_tests radium_brisk_repair_route_tests radium_stream_prefetch_proxy_tests radium_zip_selective_extract_tests radium_mdm_parity_tests radium_fuzz_smoke_tests
 
-      - name: Run Full CTest Suite (Build Runner)
-        run: |
-          ctest --test-dir build -C Release --output-on-failure
-
       - name: Provision Upstream Stream Workers
         shell: powershell
         run: |
           powershell -ExecutionPolicy Bypass -File scripts/fetch-workers.ps1 -TargetDir tools/win-x64
+
+      - name: Run Full CTest Suite (Build Runner)
+        run: |
+          ctest --test-dir build -C Release --output-on-failure
 
       - name: Compile Inno Setup Installers
         shell: powershell
