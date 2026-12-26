@@ -224,7 +224,9 @@ def run_test_suite(radium_bin: Path, nmh_bin: Path) -> dict:
     try:
         proc = subprocess.run([str(radium_bin), "--version"], capture_output=True, text=True, check=True)
         out = (proc.stdout + "\n" + proc.stderr).strip()
-        has_ver = ("Radium" in out or "Flux" in out) and ("1.0" in out or "0.3" in out)
+        version_file = Path(__file__).resolve().parent.parent / "VERSION"
+        expected_ver = version_file.read_text(encoding="utf-8").strip() if version_file.exists() else "2.2.2"
+        has_ver = ("Radium" in out or "Flux" in out) and (expected_ver in out or "v" + expected_ver in out)
         record("TC-CORE-01: Application Startup & Version Check", has_ver, f"Version banner: {out.splitlines()[0]}")
     except Exception as e:
         record("TC-CORE-01: Application Startup & Version Check", False, str(e))

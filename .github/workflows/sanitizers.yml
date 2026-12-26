@@ -65,6 +65,11 @@ jobs:
             radium_ipc_tests `
             radium_storage_tests
 
+      - name: Provision Upstream Stream Workers
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts/fetch-workers.ps1 -TargetDir tools/win-x64
+
       - name: Run ASan test targets
         shell: pwsh
         env:
