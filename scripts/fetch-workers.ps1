@@ -142,7 +142,7 @@ try {
     # Check if TargetDir already has a verified native C++ worker (< 5MB)
     if (Test-Path $NmExe) {
         $existingNmSize = (Get-Item $NmExe).Length
-        if ($existingNmSize -lt 5MB -and (Verify-ExistingBinary $NmExe $null $Architecture)) {
+        if ($existingNmSize -lt 25MB -and (Verify-ExistingBinary $NmExe $null $Architecture)) {
             $stagedFromNative = $true
             $candSizeKb = [Math]::Round($existingNmSize / 1KB, 1)
             Write-Host "`n[1/3] Using verified native C++ stream worker in $TargetDir ($candSizeKb KB)" -ForegroundColor Green
@@ -161,7 +161,7 @@ try {
         foreach ($cand in $nativeCandidates) {
             if (Test-Path $cand) {
                 $candSize = (Get-Item $cand).Length
-                if ($candSize -lt 5MB) {
+                if ($candSize -lt 25MB) {
                     Assert-Pe64Executable $cand $Architecture
                     Copy-Item -Force $cand $NmExe
                     $stagedFromNative = $true

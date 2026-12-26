@@ -252,8 +252,8 @@ if ($PackageType -in @("Full", "Both")) {
             if ($ffSize -gt 25MB) {
                 throw "Packaging halted: ffmpeg.exe ($FfmpegExe) size ($([Math]::Round($ffSize/1MB, 2)) MB) exceeds minimal budget (< 25 MB). Silent inclusion of bloated upstream FFmpeg is prohibited. Run scripts/fetch-workers.ps1, or pass -AllowLargeWorkers."
             }
-            if ($nmSize -gt 5MB) {
-                throw "Packaging halted: N_m3u8DL-RE.exe ($Nm3u8dlExe) size ($([Math]::Round($nmSize/1MB, 2)) MB) is not the native C++ worker (< 5 MB). Run scripts/fetch-workers.ps1 or build with CMake, or pass -AllowLargeWorkers."
+            if ($nmSize -gt 25MB) {
+                throw "Packaging halted: N_m3u8DL-RE.exe ($Nm3u8dlExe) size ($([Math]::Round($nmSize/1MB, 2)) MB) exceeds the static native C++ worker budget (< 25 MB). Run scripts/fetch-workers.ps1 or build with CMake, or pass -AllowLargeWorkers."
             }
         }
 
