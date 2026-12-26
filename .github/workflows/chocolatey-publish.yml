@@ -41,8 +41,13 @@ jobs:
           path: dist/choco/*.nupkg
 
       - name: Push to Chocolatey Community Repository
-        if: ${{ secrets.CHOCOLATEY_API_KEY != '' }}
         shell: pwsh
+        env:
+          CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:CHOCOLATEY_API_KEY)) {
+            Write-Host "CHOCOLATEY_API_KEY secret is not configured; skipping publish."
+            exit 0
+          }
           $nupkg = Get-ChildItem dist/choco/*.nupkg | Select-Object -First 1 -ExpandProperty FullName
-          choco push $nupkg --source https://push.chocolatey.org/ --api-key "${{ secrets.CHOCOLATEY_API_KEY }}"
+          choco push $nupkg --source https://push.chocolatey.org/ --api-key "$env:CHOCOLATEY_API_KEY"

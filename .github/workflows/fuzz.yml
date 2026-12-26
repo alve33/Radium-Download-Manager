@@ -10,14 +10,21 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Set up MSVC Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
       - name: Configure CMake (with vcpkg toolchain when available)
         shell: pwsh
         run: |
-          $toolchain = ""
+          $vcpkgArgs = @()
           if ($env:VCPKG_ROOT -and (Test-Path "$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake")) {
-            $toolchain = "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake"
+            $vcpkgArgs = @(
+              "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake",
+              "-DVCPKG_TARGET_TRIPLET=x64-windows-static-md"
+            )
           }
-          cmake -B build -DCMAKE_BUILD_TYPE=Release $toolchain
+          cmake -B build -A x64 -DCMAKE_BUILD_TYPE=Release @vcpkgArgs
       - name: Build Architecture & 14-Target Fuzz Smoke Suites
         run: |
           cmake --build build --config Release --target radium_architecture_tests radium_fuzz_smoke_tests --parallel
