@@ -363,26 +363,38 @@ function positionOverlayHost(video, hostEl, fallbackDoc = null) {
   const isOffscreen = (rect.bottom !== undefined && rect.bottom < 28) || (rect.right !== undefined && rect.right < 48);
 
   const viewport = doc && doc.defaultView ? doc.defaultView : (typeof window !== "undefined" ? window : null);
-  const maxLeft = Math.max(8, (viewport && viewport.innerWidth ? viewport.innerWidth : 1920) - (hostEl.offsetWidth || 240) - 8);
-  const maxTop = Math.max(8, (viewport && viewport.innerHeight ? viewport.innerHeight : 1080) - (hostEl.offsetHeight || 40) - 8);
+  const viewportW = (viewport && viewport.innerWidth ? viewport.innerWidth : 1920);
+  const viewportH = (viewport && viewport.innerHeight ? viewport.innerHeight : 1080);
+  const hostW = hostEl.offsetWidth || 240;
+  const maxLeft = Math.max(8, viewportW - hostW - 8);
+  const maxRight = Math.max(8, viewportW - hostW - 8);
+  const maxTop = Math.max(8, viewportH - (hostEl.offsetHeight || 40) - 8);
   const fbHomepage = isFacebookHomepage(doc, viewport);
   const rectLeft = Number.isFinite(rect.left) ? rect.left : 20;
   const rectTop = Number.isFinite(rect.top) ? rect.top : 20;
   const rectRight = Number.isFinite(rect.right) ? rect.right : (rectLeft + (Number.isFinite(rect.width) ? rect.width : 640));
-  // Anchor just ABOVE the player top-left corner (outside the video frame).
+  // Anchor just ABOVE the player top-right corner (outside the video frame).
   const overlayH = hostEl.offsetHeight || 30;
-  const defaultLeft = fbHomepage ? Math.round(rectRight + 8) : Math.round(rectLeft);
   const defaultTop = fbHomepage ? Math.round(rectTop) : Math.round(rectTop - overlayH - 4);
-  // Manual placement persists across player movement and fullscreen transitions.
-  const desiredLeft = hostEl.__radiumManualPosition ? hostEl.__radiumManualPosition.left : defaultLeft;
   const desiredTop = hostEl.__radiumManualPosition ? hostEl.__radiumManualPosition.top : defaultTop;
-  const leftPx = Math.max(8, Math.min(maxLeft, desiredLeft));
   const topPx = Math.max(8, Math.min(maxTop, desiredTop));
+  // Manual placement persists across player movement and fullscreen transitions.
+  let horizCss;
+  if (hostEl.__radiumManualPosition) {
+    const leftPx = Math.max(8, Math.min(maxLeft, hostEl.__radiumManualPosition.left));
+    horizCss = `left:${leftPx}px;right:auto;`;
+  } else if (fbHomepage) {
+    const leftPx = Math.max(8, Math.min(maxLeft, Math.round(rectRight + 8)));
+    horizCss = `left:${leftPx}px;right:auto;`;
+  } else {
+    const rightPx = Math.max(8, Math.min(maxRight, Math.round(viewportW - rectRight)));
+    horizCss = `right:${rightPx}px;left:auto;`;
+  }
 
   const visCss = isFullscreen || (!hostEl.__radiumManualPosition && (isCollapsed || isOffscreen))
     ? "display:none;visibility:hidden;opacity:0;pointer-events:none;"
     : "display:inline-flex;opacity:1;visibility:visible;pointer-events:auto;";
-  const nextCss = `position:fixed;top:${topPx}px;left:${leftPx}px;z-index:2147483647;${visCss}`;
+  const nextCss = `position:fixed;top:${topPx}px;${horizCss}z-index:2147483647;${visCss}`;
   if (hostEl.__radiumLastCss !== nextCss) {
     hostEl.__radiumLastCss = nextCss;
     hostEl.style.cssText = nextCss;
@@ -715,7 +727,7 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
         box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
         font-family: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
         transform: scale(0.9);
-        transform-origin: top left;
+        transform-origin: top right;
       }
       .radium-drag-handle {
         color: #A7A8AF;
@@ -815,7 +827,10 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
       ev.preventDefault();
       ev.stopPropagation();
       const startX = ev.clientX, startY = ev.clientY;
-      const startLeft = parseInt(hostEl.style.left, 10) || 8;
+      const hostRect = typeof hostEl.getBoundingClientRect === "function" ? hostEl.getBoundingClientRect() : null;
+      const startLeft = (hostEl.style.left && hostEl.style.left !== "auto")
+        ? (parseInt(hostEl.style.left, 10) || 8)
+        : (hostRect && Number.isFinite(hostRect.left) ? Math.round(hostRect.left) : 8);
       const startTop = parseInt(hostEl.style.top, 10) || 8;
       const move = (moveEvent) => {
         isDragging = true;
@@ -825,6 +840,7 @@ function scanAndAttachVideoOverlays(doc, onDownloadClick, minWidth = 240, minHei
         const left = Math.max(8, Math.min(maxLeft, startLeft + moveEvent.clientX - startX));
         const top = Math.max(8, Math.min(maxTop, startTop + moveEvent.clientY - startY));
         hostEl.__radiumManualPosition = { left, top };
+        hostEl.style.right = "auto";
         hostEl.style.left = `${left}px`;
         hostEl.style.top = `${top}px`;
         hostEl.style.display = "inline-flex";

@@ -226,7 +226,8 @@ async function runTests() {
   assert.strictEqual(obsResult.activeOverlays.length, 1, "Overlay attached to visible <video>");
   assert.strictEqual(obsResult.activeOverlays[0].hostEl.shadowMode, "closed", "Uses closed Shadow DOM");
   assert(obsResult.activeOverlays[0].hostEl.style.cssText.includes("top:8px"), "Player toolbar anchors just above the player top edge (max(8, 40-30-4))");
-  assert(obsResult.activeOverlays[0].hostEl.style.cssText.includes("left:50px"), "Player toolbar aligns with the player left edge (50)");
+  assert(obsResult.activeOverlays[0].hostEl.style.cssText.includes("right:1070px"), "Player toolbar aligns with the player right edge (1920-850)");
+  assert(obsResult.activeOverlays[0].hostEl.style.cssText.includes("left:auto"), "Player toolbar clears left positioning when anchored to right");
 
   // Simulate entering fullscreen (1920x1080 at 0,0) and verify overlay hides completely, then restores on exit
   fakeDoc.fullscreenElement = fakeDoc.body;
@@ -1084,8 +1085,9 @@ async function runTests() {
 
   const toolbarHost = { style: {} };
   positionOverlayHost({ getBoundingClientRect: () => ({ width: 640, height: 360, top: 200, bottom: 560, left: 100, right: 740 }) }, toolbarHost);
-  assert.ok(toolbarHost.style.cssText.includes("top:166px"), "Player toolbar anchors just above the video top-left (200-30-4)");
-  assert.ok(toolbarHost.style.cssText.includes("left:100px"), "Player toolbar aligns with the player left edge (100)");
+  assert.ok(toolbarHost.style.cssText.includes("top:166px"), "Player toolbar anchors just above the video top-right (200-30-4)");
+  assert.ok(toolbarHost.style.cssText.includes("right:1180px"), "Player toolbar aligns with the player right edge (1920-740)");
+  assert.ok(toolbarHost.style.cssText.includes("left:auto"), "Player toolbar clears left positioning when anchored to right");
   const contentScript = fs.readFileSync(path.join(__dirname, "../extension/js/content-script.js"), "utf8");
   assert.ok(contentScript.includes("padding:4px 9px") && contentScript.includes("font:600 11px"), "Player download control uses compact styling");
   console.log("  -> PASS");
@@ -1153,6 +1155,7 @@ async function runTests() {
   positionOverlayHost(mockFsVideo, fsHost);
   assert.ok(fsHost.style.cssText.includes("display:inline-flex"), "Overlay is restored after exiting fullscreen");
   assert.ok(contentScript.includes("transform: scale(0.9)"), "Overlay is scaled to 90%");
+  assert.ok(contentScript.includes("transform-origin: top right"), "Overlay scales from top-right corner so right edge stays flush");
   fsHost.__radiumManualPosition = { left: 320, top: 180 };
   positionOverlayHost({ getBoundingClientRect: () => ({ width: 640, height: 360, top: 500, bottom: 860, left: 700, right: 1340 }) }, fsHost);
   assert.ok(fsHost.style.cssText.includes("top:180px") && fsHost.style.cssText.includes("left:320px"), "Automatic positioning preserves manually selected coordinates");
@@ -1187,14 +1190,14 @@ async function runTests() {
   fbLocation.pathname = "/reel/1234567890";
   fbLocation.href = "https://www.facebook.com/reel/1234567890";
   positionOverlayHost(fbVideo, fbHost);
-  assert.ok(fbHost.style.cssText.includes("left:500px") && fbHost.style.cssText.includes("top:216px"),
-    "Facebook Reels anchors just above player top-left after SPA navigation");
+  assert.ok(fbHost.style.cssText.includes("right:740px") && fbHost.style.cssText.includes("top:216px"),
+    "Facebook Reels anchors just above player top-right after SPA navigation");
 
   fbLocation.pathname = "/watch/";
   fbLocation.href = "https://www.facebook.com/watch/?v=123";
   positionOverlayHost(fbVideo, fbHost);
-  assert.ok(fbHost.style.cssText.includes("left:500px") && fbHost.style.cssText.includes("top:216px"),
-    "Facebook Watch anchors just above player top-left");
+  assert.ok(fbHost.style.cssText.includes("right:740px") && fbHost.style.cssText.includes("top:216px"),
+    "Facebook Watch anchors just above player top-right");
 
   fbLocation.pathname = "/";
   fbLocation.href = "https://www.facebook.com/?sk=h_chr";
@@ -2014,7 +2017,7 @@ runTests().catch((err) => {
       const mainVideo = { duration: 1200, muted: false, closest: () => null };
       assert.strictEqual(csModule.isLikelyAdVideo(mainVideo, { width: 960, height: 540 }, "https://cdn.example.com/movie.mp4"), false, "Accept main 960x540 video");
 
-      // 3. Player-anchored positioning (inside top-left with +10px margin)
+      // 3. Player-anchored positioning (above player top-right edge)
       const mockPlayer = {
         getBoundingClientRect: () => ({ left: 100, top: 80, right: 900, bottom: 530, width: 800, height: 450 }),
         closest: () => null,
@@ -2022,8 +2025,9 @@ runTests().catch((err) => {
       };
       const mockHost = { style: { cssText: "" }, offsetWidth: 180, offsetHeight: 34, parentElement: null };
       csModule.positionOverlayHost(mockPlayer, mockHost, mockPlayer.ownerDocument);
-      assert.ok(mockHost.style.cssText.includes("top:42px;"), "Overlay must anchor just above player top-left (80-34-4=42px)");
-      assert.ok(mockHost.style.cssText.includes("left:100px;"), "Overlay must align with player left (100px)");
+      assert.ok(mockHost.style.cssText.includes("top:42px;"), "Overlay must anchor just above player top-right (80-34-4=42px)");
+      assert.ok(mockHost.style.cssText.includes("right:1020px;"), "Overlay must align with player right (1920-900=1020px)");
+      assert.ok(mockHost.style.cssText.includes("left:auto;"), "Overlay must clear left when anchored to right");
       assert.ok(mockHost.style.cssText.includes("z-index:2147483647;"), "Overlay must stay above ads/overlays");
 
       // 4. Pre-play metadata & script hints (lexotic.com / pornid.xxx)
