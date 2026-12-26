@@ -5,9 +5,14 @@ on:
     branches: [ main, master ]
   pull_request:
 
+concurrency:
+  group: fuzz-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows-fuzz-smoke:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - name: Set up MSVC Developer Command Prompt
@@ -34,6 +39,7 @@ jobs:
 
   linux-asan-ubsan-fuzz:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: Install Clang & libFuzzer
