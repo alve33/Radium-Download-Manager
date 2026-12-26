@@ -47,7 +47,7 @@ jobs:
             )
           }
           cmake -S . -B build-asan -A x64 `
-            -DCMAKE_CXX_FLAGS="/fsanitize=address /Zi" `
+            -DCMAKE_CXX_FLAGS="/fsanitize=address /Zi /D_DISABLE_STL_ANNOTATION" `
             -DCMAKE_C_FLAGS="/fsanitize=address /Zi" `
             -DCMAKE_EXE_LINKER_FLAGS="/DEBUG" `
             @vcpkgArgs

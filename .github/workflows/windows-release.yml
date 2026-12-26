@@ -11,13 +11,48 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
+  # =========================================================================
+  # JOB 0: Fast Preflight Gate (< 1 min) — fail fast before slow C++ builds
+  # =========================================================================
+  preflight:
+    name: Fast Preflight Checks (Wiring, i18n, Docs, Extension)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+
+      - name: Run Config, Wiring, Translations, Docs & Extension Checks
+        run: |
+          python3 scripts/generate_config.py --check
+          python3 scripts/check_wiring.py
+          python3 scripts/check_translations.py
+          python3 scripts/check_docs_claims.py
+          node tests/test_extension_detection.js
+
   # =========================================================================
   # JOB 1: Build Targets, Run In-Tree Regression Tests & Assemble Packages
   # =========================================================================
   build-and-package-x64:
     name: Build & In-Tree Verification (Windows x64)
+    needs: [preflight]
     runs-on: windows-2022
+    timeout-minutes: 60
     outputs:
       version: ${{ steps.version.outputs.version }}
 
@@ -424,7 +459,9 @@ jobs:
   # =========================================================================
   build-and-package-arm64:
     name: Build & In-Tree Verification (Native Windows ARM64)
+    needs: [preflight]
     runs-on: windows-11-arm
+    timeout-minutes: 60
     outputs:
       version: ${{ steps.version.outputs.version }}
 
